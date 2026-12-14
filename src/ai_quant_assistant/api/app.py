@@ -1690,6 +1690,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 snapshot = {
                     "checked_at": report.get("checked_at"),
+                    "technical_warmup_start": report.get("technical_warmup_start"),
                     "ready": report.get("ready"),
                     "complete": report.get("complete"),
                     "blocker_count": len(report.get("blockers") or []),

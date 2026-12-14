@@ -296,3 +296,17 @@ def test_workbench_exposes_visual_factor_lab_and_discloses_research_bias(tmp_pat
     assert "可信历史指数成分" in home.text
     assert metadata.json()["factor_lab"] == "/api/v1/factor-lab"
     assert metadata.json()["universe"] == "/api/v1/universe/overview"
+
+
+def test_segment_and_walk_forward_include_boundary_return():
+    dates = pd.bdate_range("2024-01-01", periods=6)
+    nav = pd.DataFrame({
+        "date": dates, "portfolio_nav": [1., 1., 1., 1.10, 1.10, 1.10],
+        "benchmark_nav": [1., 1., 1., .98, .98, .98],
+    })
+    part = FactorLabService._segment_metrics(nav, {"start_date": dates[3], "end_date": dates[-1]})
+    assert part["total_return"] == pytest.approx(.10)
+    assert part["benchmark_return"] == pytest.approx(-.02)
+    fold, = FactorLabService._walk_forward(nav, 1, "test")
+    assert fold["test_start"] == "2024-01-04"
+    assert fold["test_return"] == pytest.approx(.10)

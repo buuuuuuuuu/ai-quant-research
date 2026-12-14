@@ -799,7 +799,7 @@ class ResearchReadiness:
             "technical_warmup_start": str(market_start) if kind == "daily_signal" else None,
             "technical_warmup_trading_days": warmup_required if kind == "daily_signal" else None,
             "technical_warmup_explanation": (
-                f"研究从 {start} 开始。当前规则最长窗口及交叉前值需要读取 {market_start} 之后的"
+                f"研究从 {start} 开始。指标从 {market_start} 起计算，含预热和交叉前值共需"
                 f" {warmup_required} 个可验证交易日；预热期只计算指标，不会在研究开始日前产生交易。"
                 if kind == "daily_signal"
                 else None

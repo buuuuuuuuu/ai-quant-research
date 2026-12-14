@@ -261,8 +261,8 @@ class FactorLabService:
     @staticmethod
     def _segment_metrics(nav: pd.DataFrame, segment: dict[str, Any]) -> dict[str, Any]:
         dates = pd.to_datetime(nav["date"])
-        frame = nav.loc[(dates >= segment["start_date"]) & (dates <= segment["end_date"])].copy()
-        if frame.empty:
+        indexes = np.flatnonzero((dates >= segment["start_date"]) & (dates <= segment["end_date"]))
+        if not len(indexes):
             return {
                 "total_return": None,
                 "benchmark_return": None,
@@ -270,6 +270,8 @@ class FactorLabService:
                 "sharpe_ratio": None,
                 "max_drawdown": None,
             }
+        # Attribute returns to the closing day. The extra observation is only a base.
+        frame = nav.iloc[max(0, indexes[0] - 1) : indexes[-1] + 1]
         metrics = performance_metrics(frame)
         return {**metrics, "benchmark_return": metrics["benchmark_total_return"]}
 
@@ -280,7 +282,7 @@ class FactorLabService:
         for fold in range(1, len(boundaries) - 1):
             train = nav.iloc[: boundaries[fold]]
             test = nav.iloc[boundaries[fold] : boundaries[fold + 1]]
-            if len(train) < 2 or len(test) < 2:
+            if len(train) < 2 or test.empty:
                 continue
             rows.append(
                 {
@@ -294,7 +296,7 @@ class FactorLabService:
                         train["portfolio_nav"].iloc[-1] / train["portfolio_nav"].iloc[0] - 1
                     ),
                     "test_return": float(
-                        test["portfolio_nav"].iloc[-1] / test["portfolio_nav"].iloc[0] - 1
+                        test["portfolio_nav"].iloc[-1] / train["portfolio_nav"].iloc[-1] - 1
                     ),
                 }
             )
@@ -427,6 +429,7 @@ class FactorLabService:
         yearly = self._yearly_summary(ic_series)
         diagnostics = {
             "performance_methodology": methodology(),
+            "segment_return_rule": "v2: first return uses preceding close when available",
             "factor_analytics": analytics_methodology,
             "point_in_time_rule": "published_at strictly before signal-day 15:00",
             "forward_return_rule": "next trading day open to next rebalance execution open",

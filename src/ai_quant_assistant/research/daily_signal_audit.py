@@ -18,7 +18,7 @@ from ai_quant_assistant.storage.schema import SCHEMA_VERSION
 ACCOUNT_AUDIT_VERSION = "daily-signal-account-audit-v1"
 FACTOR_CATALOG_VERSION = "daily-signal-presentation-v1"
 REPORT_TEMPLATE_VERSION = "daily-signal-report-v2-audit"
-EXECUTION_RULE_VERSION = "daily-signal-v1-close-confirm-next-open"
+EXECUTION_RULE_VERSION = "daily-signal-v2-raw-sizing-bounded-warmup"
 AUDIT_ABSOLUTE_TOLERANCE = 1e-6
 AUDIT_RELATIVE_TOLERANCE = 1e-10
 
@@ -312,8 +312,21 @@ def build_reproducibility(
             ),
         }
 
+    inputs = {}
+    for symbol, bars in prices.groupby("symbol", sort=True):
+        inputs[str(symbol)] = {
+            **coverage(bars),
+            "raw_source_batch_ids": sorted(
+                str(v) for v in bars.get("raw_source_batch_id", pd.Series()).dropna().unique()
+            ),
+            "csv_sha256": hashlib.sha256(
+                bars.to_csv(index=False, date_format="%Y-%m-%d", lineterminator="\n").encode()
+            ).hexdigest(),
+        }
+
     return {
         "run_id": run_id,
+        "market_inputs_by_symbol": inputs,
         "parameter_sha256": digest({
             **{key: value for key, value in spec.items() if key != "preflight_snapshot"},
             "stock_pool": {key: value for key, value in pool.items() if key != "resolved_at"}

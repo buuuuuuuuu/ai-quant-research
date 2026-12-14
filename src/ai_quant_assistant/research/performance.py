@@ -110,11 +110,11 @@ def performance_frames(nav: pd.DataFrame) -> dict[str, pd.DataFrame]:
     monthly = monthly.reset_index()
     monthly["month"] = monthly["month"].dt.strftime("%Y-%m")
     window = returns.rolling(63, min_periods=63)
-    std = window.std(ddof=1).replace(0, np.nan)
+    std = window.std(ddof=1)
     rolling = pd.DataFrame(
         {
             "date": returns.index,
-            "rolling_sharpe": (window.mean() / std * np.sqrt(252)).to_numpy(),
+            "rolling_sharpe": (window.mean() / std.replace(0, np.nan) * np.sqrt(252)).to_numpy(),
             "rolling_volatility": (std * np.sqrt(252)).to_numpy(),
         }
     )

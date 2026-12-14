@@ -9,6 +9,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from ai_quant_assistant.reports.chart_assets import NAV_KEYS, assets, chart_rows
+from ai_quant_assistant.reports.excel import write_detail
 from ai_quant_assistant.reports.presentation import display_money, install_filters
 from ai_quant_assistant.research.performance import report_context
 
@@ -71,7 +72,7 @@ class FactorBacktestReportWriter:
                 ("positions", positions),
                 ("factor_selections", selections),
             ):
-                frame.to_excel(writer, sheet_name=name, index=False)
+                write_detail(writer, frame, name, f"{name}.csv")
             for sheet in writer.book.worksheets:
                 sheet.freeze_panes = "A2"
                 if sheet.max_column and sheet.max_row:

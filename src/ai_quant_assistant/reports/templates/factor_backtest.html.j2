@@ -46,7 +46,7 @@
   <div class="table-scroll"><table><thead><tr><th>执行日</th><th>股票</th><th>方向</th><th>状态</th><th>数量</th><th>价格</th><th>成本</th><th>原因</th></tr></thead><tbody>
   {% for row in trades %}<tr><td>{{ row.date }}</td><td>{{ row.symbol }}</td><td>{{ row.side }}</td><td>{{ row.status }}</td><td>{{ row.shares }}</td><td>{{ row.price }}</td><td>{{ row.cost|money }}</td><td>{{ row.reason or '-' }}</td></tr>{% endfor %}
   </tbody></table></div>
-  <p class="muted">约束：T+1、100 股整数买入、一字涨跌停与停牌阻断、佣金/滑点/卖出印花税。免费数据源可能修订历史数据；本报告不构成投资建议。</p>
+  <p class="muted">约束：T+1、{{ spec.lot_size }} 股整手买入、开盘涨停不买入、开盘跌停不卖出、缺少开盘价或未复权前收时阻断、佣金/滑点/卖出印花税。涨跌停按板块估算，开盘价不能证明实际成交量。免费数据源可能修订历史数据；本报告不构成投资建议。</p>
 {% include "performance.html.j2" %}
 {% include "report-charts.html.j2" %}
 </main></body></html>

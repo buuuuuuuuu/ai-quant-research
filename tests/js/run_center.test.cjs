@@ -846,6 +846,17 @@ test("daily timeline links only saved identities and preserves missing values", 
   assert.doesNotMatch(html, />0</);
 });
 
+test("daily timeline distinguishes adjusted signal price from sizing and explains zero lots", () => {
+  const signal = { symbol: "000001", action: "buy", signal_price: 201.2, sizing_close: 100.6,
+    planned_shares: 0, status: "insufficient_cash_or_round_lot" };
+  const html = ui.renderDailyTimeline([{ signal, order: null }]);
+  assert.match(html, /信号收盘价 201\.2/);
+  assert.match(html, /计划股数参考价（未复权收盘） 100\.6/);
+  assert.match(html, /计划数量不足一手，未提交订单/);
+  assert.doesNotMatch(html, /没有保存未成交原因/);
+  assert.match(ui.renderDailyTimeline([{ signal: { action: "buy" } }]), /未复权收盘） 未记录/);
+});
+
 test("completed data plan restores its frozen pool before automatic recheck", async () => {
   const params = {
     symbols: null,

@@ -8,6 +8,7 @@ import pandas as pd
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from openpyxl.styles import Font, PatternFill
 
+from ai_quant_assistant.reports.excel import write_detail
 from ai_quant_assistant.reports.presentation import IC_EXPLANATION, install_filters
 
 
@@ -38,7 +39,7 @@ class FactorLabReportWriter:
         paths["excel"] = directory / "factor_lab.xlsx"
         with pd.ExcelWriter(paths["excel"], engine="openpyxl") as writer:
             for name, frame in frames.items():
-                frame.to_excel(writer, sheet_name=name[:31], index=False)
+                write_detail(writer, frame, name[:31], f"{name}.csv")
             for sheet in writer.book.worksheets:
                 sheet.freeze_panes = "A2"
                 for cell in sheet[1]:

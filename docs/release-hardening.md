@@ -1,10 +1,14 @@
 # 生产发布加固与恢复手册（M4-B）
 
+## 当前发布流程（Schema v22）
+
+更新脚本从目标提交的 `storage/schema.py` 读取版本。首次切换到新版脚本时，先在干净的源码目录快进到已经通过 CI 的主线，再执行下方 Git 更新步骤。历史迁移说明仅适用于对应版本。
+
 ## M9-C / Schema v15
 
 升级前停写并创建、验证 v14 备份；新代码执行 data init 后当前/预期版本为 15。新迁移仅增加计划表，
 不联网、不改历史。回滚前保全新增数据，再用已验证备份恢复；不要直接让旧代码管理 v15 计划。
-update-production-from-git.sh 默认预期版本为 15，未修改监听或认证。开发任务不自动部署生产。
+开发任务不自动部署生产。
 
 ## M9-A / Schema v13 升级注意
 
@@ -26,6 +30,8 @@ v11→v12 迁移新增公告事件、逐字段证据、事件提取运行和事�
 启动服务。旧版本程序不要再指向已升级的 v12 数据库。事件提取继续使用 v11 的 DuckDB
 access lock 和 `.operations.lock` 顺序，不需要 Redis、Celery、外部数据库或额外密钥。
 
+## Git 更新步骤
+
 合并并确认 `main` CI 通过后，可在服务器源码目录执行受保护的 Git 更新脚本：
 
 ```bash
@@ -38,16 +44,17 @@ bash deploy/scripts/update-production-from-git.sh
 ```
 
 默认源码目录为 `/root/code/ai-quant-research`，生产目录为 `/opt/ai-quant/app`，更新来源为
-`origin/main`，目标 Schema 为 v12。也可显式传入这三个参数：
+`origin/main`，目标 Schema 取自锁定的提交。也可显式传入第三个参数，要求版本精确匹配：
 
 ```bash
 bash deploy/scripts/update-production-from-git.sh \
-  /root/code/ai-quant-research main 12
+  /root/code/ai-quant-research main 22
 ```
 
-脚本拒绝脏工作树和非快进 `main`，先停止所有 DuckDB 写入并创建、验证升级前备份，再将
-准确的远端提交交给安装脚本。只有部署提交、Schema、M8-B 表、Web 健康检查及升级后备份
-全部通过才恢复定时器；任一步失败都会再次停止相关单元并显示已验证的升级前备份 ID。
+脚本在停止服务前检查两个工作树、拉取远端提交、核对版本、快进源码并检查安装脚本语法。
+预检失败时服务保持原状。停写后先创建并验证备份，再安装锁定的提交。仅在部署提交、
+Schema、M8/M9 表、Web 健康接口的状态和升级后备份都通过检查后恢复定时器。
+停写后失败时需检查日志及已验证的升级前备份，确认数据兼容性后再人工恢复服务。
 
 ## M8-A.1 / Schema v11 升级注意
 

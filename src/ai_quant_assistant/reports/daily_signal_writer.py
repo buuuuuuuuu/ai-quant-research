@@ -9,6 +9,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from openpyxl.styles import Font, PatternFill
 
 from ai_quant_assistant.reports.chart_assets import NAV_KEYS, assets, chart_rows, price_series
+from ai_quant_assistant.reports.excel import write_detail
 from ai_quant_assistant.reports.presentation import (
     TERM_CATALOG,
     install_filters,
@@ -25,6 +26,7 @@ FRAME_COLUMNS = {
         "action",
         "status",
         "signal_price",
+        "sizing_close",
         "candidate_eligible",
         "candidate_score",
         "candidate_rank",
@@ -41,6 +43,7 @@ FRAME_COLUMNS = {
         "status",
         "shares",
         "signal_price",
+        "sizing_close",
         "execution_price",
         "notional",
         "cost",
@@ -341,9 +344,12 @@ class DailySignalReportWriter:
                     "account_audit": "每日账户核对",
                     "indicator_series": "价格指标",
                 }.get(name, name)
-                frame.to_excel(writer, sheet_name=sheet_name, index=False)
+                csv_name = "candidate_selections.csv" if name == "candidates" else f"{name}.csv"
+                write_detail(writer, frame, sheet_name, csv_name)
             pd.DataFrame(
-                [{"field": key, "value": value} for key, value in reproducibility.items()]
+                [{"field": key, "value": "详见 reproducibility.json"
+                  if key == "market_inputs_by_symbol" else value}
+                 for key, value in reproducibility.items()]
             ).to_excel(writer, sheet_name="运行来源", index=False)
             pd.DataFrame(trust_summary.get("per_symbol") or [], columns=[
                 "symbol", "buy_count", "sell_count", "buy_notional", "sell_notional", "total_cost"

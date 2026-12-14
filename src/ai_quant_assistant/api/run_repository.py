@@ -77,6 +77,21 @@ SIGNAL_DOWNLOAD_FILES = {
 }
 
 
+def _records_with_evidence(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+    # Historical OR rules could serialize NaN inside a JSON string. Keep plain codes.
+    if "rule_evidence" in frame:
+        for row in rows:
+            raw = row["rule_evidence"]
+            if isinstance(raw, str) and ("NaN" in raw or "Infinity" in raw):
+                try:
+                    parsed = json.loads(raw, parse_constant=lambda _: None)
+                    row["rule_evidence"] = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+                except ValueError:
+                    continue
+    return rows
+
+
 class BacktestRunRepository:
     def __init__(self, artifact_dir: Path) -> None:
         self.root = (artifact_dir / "backtests").resolve()
@@ -126,7 +141,10 @@ class BacktestRunRepository:
     ) -> list[dict[str, Any]]:
         if not path.is_file() or path.stat().st_size == 0:
             return []
-        frame = pd.read_csv(path)
+        try:
+            frame = pd.read_csv(path, dtype={"symbol": str})
+        except pd.errors.EmptyDataError:
+            return []  # Older no-position runs contain a single newline.
         if downsample and len(frame) > limit:
             indexes = pd.Series(range(len(frame))).iloc[
                 [round(item) for item in pd.Series(range(limit)) * (len(frame) - 1) / (limit - 1)]
@@ -134,8 +152,7 @@ class BacktestRunRepository:
             frame = frame.iloc[indexes.to_numpy()]
         elif len(frame) > limit:
             frame = frame.tail(limit)
-        frame = frame.astype(object).where(pd.notna(frame), None)
-        return frame.to_dict(orient="records")
+        return _records_with_evidence(frame)
 
     def detail(self, run_id: str) -> dict[str, Any]:
         directory = self.run_dir(run_id)
@@ -348,8 +365,7 @@ class DailySignalRunRepository(BacktestRunRepository):
                 frame = pd.concat([frame, selected], ignore_index=True).tail(limit)
         if frame.empty:
             return []
-        frame = frame.astype(object).where(pd.notna(frame), None)
-        return frame.to_dict(orient="records")
+        return _records_with_evidence(frame)
 
     def price_signals(
         self, run_id: str, symbol: str, *, limit: int = 1_200, window: str = "all"
@@ -470,11 +486,11 @@ class DailySignalRunRepository(BacktestRunRepository):
                     matching_date |= chunk[key].astype(str).str[:10].eq(day)
             matching &= matching_date
             selected = chunk.loc[matching]
-            for row in selected.to_dict(orient="records"):
+            for row in _records_with_evidence(selected):
                 if len(rows) == DailySignalRunRepository.MAX_DAY_EVENTS:
                     overflow = True
                     break
-                rows.append({key: None if pd.isna(value) else value for key, value in row.items()})
+                rows.append(row)
             if overflow:
                 break
         return rows, overflow

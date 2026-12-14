@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 source_dir="${1:-/root/code/ai-quant-research}"
 branch="${2:-main}"
-expected_schema_version="${3:-17}"
+expected_schema_version="${3:-}"
 remote="${AI_QUANT_GIT_REMOTE:-origin}"
 app_dir="${AI_QUANT_APP_DIR:-/opt/ai-quant/app}"
 state_dir="${AI_QUANT_STATE_DIR:-/var/lib/ai-quant}"
@@ -108,11 +108,11 @@ if [[ "$(id -u)" != "0" ]]; then
   printf '%s\n' 'This updater must run as root.' >&2
   exit 1
 fi
-if [[ ! "$expected_schema_version" =~ ^[0-9]+$ ]]; then
+if [[ -n "$expected_schema_version" && ! "$expected_schema_version" =~ ^[0-9]+$ ]]; then
   printf 'Expected schema version must be an integer: %s\n' "$expected_schema_version" >&2
   exit 1
 fi
-for command in git systemctl runuser curl uv; do
+for command in git systemctl runuser curl uv sed; do
   if ! command -v "$command" >/dev/null 2>&1; then
     printf 'Required command is not installed: %s\n' "$command" >&2
     exit 1
@@ -130,42 +130,62 @@ if [[ ! -f "$env_file" ]]; then
   printf 'Production environment file does not exist: %s\n' "$env_file" >&2
   exit 1
 fi
-if [[ -n "$(git -C "$source_dir" status --porcelain)" ]]; then
-  printf 'Source checkout has local changes; deployment aborted: %s\n' "$source_dir" >&2
-  git -C "$source_dir" status --short >&2
+for checkout in "$source_dir" "$app_dir"; do
+  changes="$(git -C "$checkout" status --porcelain)"
+  if [[ -n "$changes" ]]; then
+    printf 'Checkout has local changes; deployment aborted: %s\n%s\n' "$checkout" "$changes" >&2
+    exit 1
+  fi
+done
+
+# Resolve the exact release before touching any service, even on single-branch clones.
+git check-ref-format --branch "$branch" >/dev/null
+log "Fetching $remote/$branch"
+git -C "$source_dir" fetch "$remote" "refs/heads/$branch:refs/remotes/$remote/$branch"
+remote_commit="$(git -C "$source_dir" rev-parse --verify "refs/remotes/$remote/$branch^{commit}")"
+schema_file="src/ai_quant_assistant/storage/schema.py"
+target_schema="$(git -C "$source_dir" show "$remote_commit:$schema_file" |
+  sed -nE 's/^SCHEMA_VERSION[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p')"
+if [[ ! "$target_schema" =~ ^[0-9]+$ ]]; then
+  log "Cannot determine target schema from $remote_commit"
   exit 1
 fi
+if [[ -n "$expected_schema_version" && "$expected_schema_version" != "$target_schema" ]]; then
+  log "Target schema $target_schema does not match requested $expected_schema_version"
+  exit 1
+fi
+expected_schema_version="$target_schema"
 
-log "Preflight passed; source=$source_dir branch=$branch app=$app_dir"
 old_status="$(run_ai data status)"
 old_schema_version="$(json_field schema_version <<<"$old_status")"
-if ((old_schema_version > expected_schema_version)); then
-  log "Database schema $old_schema_version is newer than requested $expected_schema_version"
+if [[ ! "$old_schema_version" =~ ^[0-9]+$ ]] || ((old_schema_version > expected_schema_version)); then
+  log "Cannot upgrade database schema $old_schema_version to $expected_schema_version"
   exit 1
 fi
 log "Current production schema is v$old_schema_version"
-
-log "Stopping Web, synchronization, backup, and monitor writers"
-stop_writers
-pre_upgrade_backup_id="$(create_verified_backup pre-upgrade)"
-
-log "Fetching $remote/$branch"
-git -C "$source_dir" fetch --prune "$remote" "$branch"
-git -C "$source_dir" switch "$branch"
-git -C "$source_dir" merge --ff-only "$remote/$branch"
+if git -C "$source_dir" show-ref --verify --quiet "refs/heads/$branch"; then
+  git -C "$source_dir" switch "$branch"
+else
+  git -C "$source_dir" switch -c "$branch" "$remote_commit"
+fi
+git -C "$source_dir" merge --ff-only "$remote_commit"
 source_commit="$(git -C "$source_dir" rev-parse HEAD)"
-remote_commit="$(git -C "$source_dir" rev-parse "$remote/$branch")"
 if [[ "$source_commit" != "$remote_commit" ]]; then
   log "Local $branch is not exactly $remote/$branch; refusing to deploy"
   exit 1
 fi
-log "Pinned release commit: $source_commit"
 
 installer="$source_dir/deploy/scripts/install-production.sh"
-if [[ ! -x "$installer" && ! -f "$installer" ]]; then
+if [[ ! -f "$installer" ]]; then
   log "Production installer is missing: $installer"
   exit 1
 fi
+bash -n "$installer"
+log "Pinned release commit: $source_commit (schema v$expected_schema_version)"
+log "Stopping Web, synchronization, backup, and monitor writers"
+stop_writers
+pre_upgrade_backup_id="$(create_verified_backup pre-upgrade)"
+
 log "Installing the pinned commit and applying database migrations"
 bash "$installer" "$source_dir" "$source_commit"
 
@@ -213,14 +233,16 @@ systemctl start ai-quant-web.service
 
 health_response=""
 for _attempt in $(seq 1 30); do
-  if health_response="$(curl --fail --silent --show-error "$health_url")"; then
+  if health_response="$(curl --fail --silent --show-error --max-time 5 "$health_url")" &&
+      [[ "$(json_field status <<<"$health_response" 2>/dev/null)" == "ok" ]]; then
     break
   fi
+  health_response=""
   sleep 2
 done
 if [[ -z "$health_response" ]]; then
   log "Web health check did not succeed: $health_url"
-  exit 1
+  false
 fi
 log "Web health check passed: $health_response"
 

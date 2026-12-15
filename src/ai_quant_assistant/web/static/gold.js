@@ -54,6 +54,7 @@
         ? dayAt(time).slice(0, 4) : dayAt(time).slice(5),
     },
   });
+  window.ztThemeChart?.(plot, chart);
   const lineOptions = {
     color: "#916115", lineWidth: 2, lastValueVisible: false, priceLineVisible: false,
     pointMarkersVisible: (last - first) <= 7 * daySeconds,

@@ -2,8 +2,8 @@
 window.WorkbenchCharts = (() => {
   const active = new WeakMap();
   const navLines = [
-    {key: "portfolio_nav", label: "策略净值", color: "#24523b"},
-    {key: "benchmark_nav", label: "基准净值", color: "#99712f"},
+    {key: "portfolio_nav", label: "策略净值", color: window.ztThemeChart ? "#3575ff" : "#24523b"},
+    {key: "benchmark_nav", label: "基准净值", color: window.ztThemeChart ? "#8997ac" : "#99712f"},
   ];
 
   function clear(host) {
@@ -74,9 +74,18 @@ window.WorkbenchCharts = (() => {
       })].join(" · ");
     }
 
+    let hint;
+    if (host.id === "zt-chart") {
+      hint = document.createElement("span");
+      hint.className = "zt-hint";
+      hint.setAttribute("aria-hidden","true");
+      hint.hidden = true;
+      plot.append(hint);
+    }
     let pinned = null;
     let scale;
     function pin(index, notify = true) {
+      if (hint) hint.hidden = true;
       pinned = index;
       range.value = String(index);
       range.setAttribute("aria-valuetext", describe(times[index]));
@@ -111,13 +120,17 @@ window.WorkbenchCharts = (() => {
       crosshair: {mode: lib.CrosshairMode.Normal},
       localization: {locale: "zh-CN", timeFormatter: dayAt, priceFormatter: axisFormatter || (v => axisFormat.format(v))},
       handleScroll: {vertTouchDrag: false},
-      timeScale: {timeVisible: intraday, secondsVisible: false, tickMarkFormatter: intraday ? labelTime : undefined, minBarSpacing: 0.01, fixLeftEdge: true, fixRightEdge: true},
+      timeScale: {timeVisible: intraday, secondsVisible: false, tickMarkFormatter: intraday ? labelTime :
+        (time, type) => type === 0 ? dayAt(time).slice(0, 4) : type === 1 ? dayAt(time).slice(0, 7) : dayAt(time).slice(5),
+        minBarSpacing: 0.01, fixLeftEdge: true, fixRightEdge: true},
     });
+    window.ztThemeChart?.(plot, chart);
     active.set(host, chart);
     // Anchor every reported date, including leading/trailing rows with missing values.
     chart.addSeries(lib.LineSeries, {visible: false, priceScaleId: "dates"})
       .setData(times.map(time => ({time, value: 1})));
-    lines.forEach(({color, histogram}, column) => {
+    lines.forEach(({color, histogram, area}, column) => {
+      if (window.ztThemeChart && color === "#24523b") color = "#159d87";
       if (histogram) {
         chart.addSeries(lib.HistogramSeries, {color, priceLineVisible: false, lastValueVisible: false})
           .setData(times.map(time => {
@@ -129,7 +142,8 @@ window.WorkbenchCharts = (() => {
       let segment = [];
       function flush() {
         if (!segment.length) return;
-        chart.addSeries(lib.LineSeries, {
+        chart.addSeries(area ? lib.AreaSeries : lib.LineSeries, {
+          ...(area ? {lineColor:color, topColor:"rgba(45,112,255,.29)", bottomColor:"rgba(45,112,255,.01)"} : {}),
           color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
           pointMarkersVisible: segment.length === 1,
         }).setData(segment);
@@ -155,6 +169,19 @@ window.WorkbenchCharts = (() => {
     }
     scale = chart.timeScale();
     scale.fitContent();
+    controller.timeScale = scale;
+    controller.syncWith = other => {
+      const peer = other?.timeScale;
+      if (!peer) return;
+      const follow = target => range => {
+        if (!range || !plot.isConnected) return;
+        const visible = target.getVisibleLogicalRange();
+        if (!visible || Math.abs(range.from - visible.from) > .01 || Math.abs(range.to - visible.to) > .01)
+          target.setVisibleLogicalRange(range);
+      };
+      scale.subscribeVisibleLogicalRangeChange(follow(peer));
+      peer.subscribeVisibleLogicalRangeChange(follow(scale));
+    };
     const credit = document.createElement("a");
     credit.href = "https://www.tradingview.com/";
     credit.textContent = "TradingView Lightweight Charts™";
@@ -162,7 +189,16 @@ window.WorkbenchCharts = (() => {
     chart.subscribeClick(({time}) => {
       if (byDate.has(time)) pin(times.indexOf(time));
     });
-    chart.subscribeCrosshairMove(({time}) => {
+    chart.subscribeCrosshairMove(({time, point}) => {
+      if (hint) {
+        hint.hidden = pinned !== null || !point || !byDate.has(time);
+        if (!hint.hidden) {
+          hint.textContent = describe(time);
+          const x = point.x + 12 + hint.offsetWidth < plot.clientWidth ? point.x + 12 : point.x - hint.offsetWidth - 12;
+          hint.style.left = Math.max(0, x) + "px";
+          hint.style.top = Math.max(0, point.y - hint.offsetHeight - 12) + "px";
+        }
+      }
       if (pinned === null) output.textContent = describe(byDate.has(time) ? time : times[Number(range.value)]);
     });
     plot.addEventListener("keydown", event => {

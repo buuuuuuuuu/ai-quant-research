@@ -69,6 +69,7 @@ from ai_quant_assistant.api.schemas import (
 )
 from ai_quant_assistant.api.security_master_tasks import SecurityMasterTaskManager
 from ai_quant_assistant.api.stock_pool_tasks import StockPoolSyncTaskManager
+from ai_quant_assistant.api.terminal import terminal_router
 from ai_quant_assistant.config import Settings
 from ai_quant_assistant.documents import (
     DocumentEventService,
@@ -336,6 +337,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     )
     app.include_router(managed_stock_router(managed_stock_tasks, resolved_settings.web_username))
+    app.include_router(terminal_router(
+        database, resolved_settings.cache_dir, run_repository, daily_signal_repository
+    ))
     app.include_router(gold_router(
         resolved_settings.cache_dir, templates, asset_version, resolved_settings.web_username
     ))

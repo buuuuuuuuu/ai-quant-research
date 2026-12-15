@@ -280,6 +280,14 @@ class RunCenter:
             self._decode(dict(zip(columns, row, strict=True)), detail) for row in cursor.fetchall()
         ]
 
+    def latest_backtests(self):
+        with self.database.connect(read_only=True) as connection:
+            return self._rows(
+                connection,
+                "WHERE kind IN ('daily_signal','factor_backtest') "
+                "AND status='succeeded' AND run_id IS NOT NULL", [], 1, 3,
+            )
+
     def list(self, *, kind=None, status=None, page=1, page_size=20):
         if kind is not None and kind not in KINDS:
             raise ValueError("未知研究类型")

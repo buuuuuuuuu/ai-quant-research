@@ -1,0 +1,28 @@
+<div class="page-heading zt-heading">
+  <h1>研究工作台</h1><time id="zt-date"></time>
+  <div><a href="/system#operations" title="进入系统管理，选择要同步的数据">⟳　同步数据</a><a href="/backtests">＋ 新建回测</a></div>
+</div>
+<div class="zt-home">
+  <section id="zt-quotes" class="zt-box" aria-label="本地收盘行情">读取本地行情…</section>
+  <div class="zt-split">
+    <section class="zt-box" id="zt-trend">
+      <div class="zt-row"><h2>行情走势</h2><select id="zt-instrument" aria-label="选择品种"></select>
+        <div id="zt-periods" aria-label="查看区间">
+          {% for days, name in [('7','近7天'),('30','近1月'),('90','近3月'),('365','近1年'),('all','全部')] %}
+          <button type="button" data-days="{{ days }}">{{ name }}</button>
+          {% endfor %}
+        </div>
+        <button id="zt-expand" type="button" aria-label="展开图表" title="展开图表">⤢</button>
+      </div>
+      <div id="zt-price"></div>
+      <div id="zt-chart" class="workbench-time-chart" aria-live="polite"></div>
+    </section>
+    <section id="watch" class="zt-box">
+      <div class="zt-row"><h2>自选行情</h2><a href="/data/pools" title="管理默认股票池">默认股票池 ＋</a></div>
+      <div id="zt-stocks">读取股票池…</div>
+    </section>
+  </div>
+  <section class="zt-box"><div class="zt-row"><h2>最近回测</h2><a href="/backtests/history">全部记录 →</a></div>
+    <div id="zt-recent">读取已完成的回测…</div>
+  </section>
+</div>

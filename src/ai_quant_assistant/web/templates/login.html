@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>登录 · 澄明 A 股研究工作台</title>
+  <title>登录 · 涨停 A 股研究工作台</title>
   <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
   <link rel="stylesheet" href="/assets/ui-foundation.css?v={{ asset_version }}">
 </head>
 <body class="login-body">
   <main class="login-shell">
     <section class="panel login-panel">
-      <p class="eyebrow">PRIVATE RESEARCH WORKSPACE</p>
-      <h1>进入澄明研究工作台</h1>
+      <p class="eyebrow"><svg width="38" height="28" viewBox="0 0 38 28" aria-hidden="true"><path d="M4 23L16 11M21 17L34 4" stroke="currentColor" stroke-width="7" stroke-linecap="round"/></svg>私人研究空间</p>
+      <h1>进入涨停研究工作台</h1>
       <p class="muted">请输入服务器配置的研究工作台账号和密码。</p>
       {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
       <form method="post" action="/login">

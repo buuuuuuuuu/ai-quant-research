@@ -23,6 +23,18 @@ from ai_quant_assistant.research.daily_signal_audit import (
     build_indicator_series,
     build_reproducibility,
 )
+from ai_quant_assistant.research.execution import opening_block
+from ai_quant_assistant.research.performance import (
+    methodology,
+    performance_metrics,
+    save_performance,
+)
+from ai_quant_assistant.research.technical_indicators import (
+    TA_KINDS,
+    add_indicators,
+    evaluate,
+    required_observations,
+)
 from ai_quant_assistant.storage.research_run_index import register_run
 from ai_quant_assistant.storage.snapshots import write_json
 
@@ -53,36 +65,22 @@ class DailySignalStrategyService:
         return str(day.to_period("M" if frequency == "monthly" else "Q"))
 
     @staticmethod
-    def _limit(symbol: str) -> float:
-        if symbol.startswith(("4", "8", "92")):
-            return 0.30
-        if symbol.startswith(("300", "301", "688")):
-            return 0.20
-        return 0.10
-
-    @classmethod
-    def _opening_block(cls, symbol: str, side: str, row: pd.Series) -> str:
-        previous = row.get("previous_execution_close")
-        price = row.get("execution_open")
-        if pd.isna(price) or float(price) <= 0 or pd.isna(previous) or float(previous) <= 0:
-            return "missing_raw_open_or_previous_close"
-        limit = cls._limit(symbol)
-        ratio = float(price) / float(previous) - 1
-        tolerance = 0.002
-        if side == "buy" and ratio >= limit - tolerance:
-            return "opening_at_upper_price_limit"
-        if side == "sell" and ratio <= -limit + tolerance:
-            return "opening_at_lower_price_limit"
-        return ""
+    def _opening_block(symbol: str, side: str, row: pd.Series) -> str:
+        return opening_block(symbol, side, row.execution_open, row.previous_execution_close)
 
     @staticmethod
     def _rule_values(
         rule: DailySignalRule, frame: pd.DataFrame, day: pd.Timestamp
     ) -> tuple[bool | None, dict[str, Any]]:
-        current = frame.loc[day] if day in frame.index else None
-        before = frame.shift(1).loc[day] if day in frame.index else None
-        if current is None:
+        if day not in frame.index:
             return None, {"reason": "missing_bar"}
+        index = frame.index.get_loc(day)
+        current = frame.iloc[index]
+        before = None
+        if rule.kind in {"ma_cross", "macd_cross"}:
+            before = frame.iloc[index - 1] if index else pd.Series(np.nan, index=frame.columns)
+        if rule.kind in TA_KINDS:
+            return evaluate(rule, current, before)
         if rule.kind == "close_vs_ma":
             left, right = current["signal_close"], current[f"ma_{rule.window}"]
             evidence = {"close": left, f"ma_{rule.window}": right}
@@ -124,16 +122,24 @@ class DailySignalStrategyService:
         for rule in rules:
             matched, details = cls._rule_values(rule, frame, day)
             values.append(matched)
-            evidence.append({"rule": rule.to_dict(), "matched": matched, "values": details})
+            # A rule in an OR group can still be warming up when another fires.
+            values_json = {
+                key: None if pd.isna(value) or (
+                    isinstance(value, (float, np.floating)) and not np.isfinite(value)
+                ) else value
+                for key, value in details.items()
+            }
+            evidence.append({"rule": rule.to_dict(), "matched": matched, "values": values_json})
         # Missing input never becomes a matching rule, including OR groups.
         decided = [value is not None and bool(value) for value in values]
         return (all(decided) if mode == "all" else any(decided)), evidence
 
     @staticmethod
     def _features(
-        prices: pd.DataFrame, calendar: pd.DatetimeIndex, windows: set[int]
+        prices: pd.DataFrame, calendar: pd.DatetimeIndex, windows: set[int], rules=()
     ) -> dict[str, pd.DataFrame]:
         result = {}
+        use_talib = any(rule.kind in TA_KINDS for rule in rules)
         for symbol, rows in prices.groupby("symbol"):
             frame = rows.set_index("date").reindex(calendar)
             close = pd.to_numeric(frame["signal_close"], errors="coerce")
@@ -141,7 +147,7 @@ class DailySignalStrategyService:
                 frame[f"ma_{window}"] = close.rolling(window, min_periods=window).mean()
                 frame[f"return_{window}"] = close.div(close.shift(window)).sub(1)
                 frame[f"ma_deviation_{window}"] = close.div(frame[f"ma_{window}"]).sub(1)
-            result[symbol] = frame
+            result[symbol] = add_indicators(frame, rules) if use_talib else frame
         return result
 
     def _candidate_snapshot(self, spec, day, features) -> pd.DataFrame:
@@ -241,16 +247,27 @@ class DailySignalStrategyService:
         ]
         if len(research_days) < 2:
             raise ValueError("daily signal strategy requires at least two benchmark trading days")
-        prices = self.database.read_daily_signal_prices(
-            spec.symbols, spec.end_date, spec.adjustment
-        )
-        if prices.empty:
-            raise ValueError("no paired adjusted and unadjusted daily bars are available")
         windows = {technical_factor_window(x.code) for x in spec.candidate_factors}
         for rule in (*spec.buy_rules, *spec.sell_rules):
             windows.update(x for x in (rule.window, rule.short_window, rule.long_window) if x)
         windows.discard(None)
-        features = self._features(prices, full_calendar, windows)
+        rules = (*spec.buy_rules, *spec.sell_rules)
+        required = required_observations(rules, windows)
+        history = full_calendar[full_calendar <= pd.Timestamp(spec.start_date)]
+        warmup_start = history[-required] if len(history) >= required else full_calendar[0]
+        preflight = spec.preflight_snapshot or {}
+        checked_start = preflight.get("technical_warmup_start")
+        if checked_start and preflight.get("ready") and pd.Timestamp(checked_start) != warmup_start:
+            raise ValueError("基准日历与预检的预热起点不一致，请重新检查数据")
+        # Seed recursive indicators only from the checked window, even after a backfill.
+        full_calendar = full_calendar[full_calendar >= warmup_start]
+        benchmark = benchmark.loc[benchmark.date >= warmup_start]
+        prices = self.database.read_daily_signal_prices(
+            spec.symbols, spec.end_date, spec.adjustment, start_date=warmup_start.date()
+        )
+        if prices.empty:
+            raise ValueError("no paired adjusted and unadjusted daily bars are available")
+        features = self._features(prices, full_calendar, windows, rules)
         by_day = {day: rows.set_index("symbol") for day, rows in prices.groupby("date")}
         benchmark_close = benchmark.set_index("date")["close"]
         first_benchmark = float(benchmark_close.loc[research_days[0]])
@@ -308,6 +325,7 @@ class DailySignalStrategyService:
                     "status": status,
                     "shares": shares,
                     "signal_price": order["signal_price"],
+                    "sizing_close": order.get("sizing_close"),
                     "execution_price": price,
                     "notional": 0.0 if price is None else price * shares,
                     "cost": cost,
@@ -574,7 +592,7 @@ class DailySignalStrategyService:
                         "planned_shares": holdings[symbol].get("shares"),
                         "candidate_score": holdings[symbol].get("candidate_score"),
                         "candidate_rank": holdings[symbol].get("candidate_rank"),
-                        "rule_evidence": json.dumps(evidence, default=str, ensure_ascii=False),
+                        "rule_evidence": json.dumps(evidence, allow_nan=False, default=str, ensure_ascii=False),
                     }
                     signals.append(
                         {
@@ -607,7 +625,10 @@ class DailySignalStrategyService:
                     continue
                 signal_price = float(features[symbol].at[current, "signal_close"])
                 target_value = value / spec.max_positions
-                planned = int(target_value / signal_price / spec.lot_size) * spec.lot_size
+                sizing_close = float(features[symbol].at[current, "execution_close"])
+                if not np.isfinite(sizing_close) or sizing_close <= 0:
+                    raise ValueError(f"{symbol} {current.date()} 缺少有效的未复权收盘价，无法计划股数")
+                planned = int(target_value / sizing_close / spec.lot_size) * spec.lot_size
                 order = {
                     "signal_id": signal_identity(),
                     "signal_date": current,
@@ -615,17 +636,21 @@ class DailySignalStrategyService:
                     "symbol": symbol,
                     "side": "buy",
                     "signal_price": signal_price,
+                    "sizing_close": sizing_close,
                     "candidate_score": candidate_scores[symbol],
                     "candidate_rank": candidate_ranks[symbol],
                     "candidate_eligible": True,
                     "planned_shares": planned,
-                    "rule_evidence": json.dumps(evidence, default=str, ensure_ascii=False),
+                    "rule_evidence": json.dumps(evidence, allow_nan=False, default=str, ensure_ascii=False),
                 }
                 signals.append(
                     {
                         **order,
                         "action": "buy",
-                        "status": "generated" if next_day is not None else "end_of_backtest",
+                        "status": (
+                            "end_of_backtest" if next_day is None else
+                            "generated" if planned else "insufficient_cash_or_round_lot"
+                        ),
                     }
                 )
                 active_buy_signals.add(symbol)
@@ -664,26 +689,9 @@ class DailySignalStrategyService:
             )
         nav_frame = pd.DataFrame(nav)
         nav_frame["drawdown"] = nav_frame.portfolio_nav.div(nav_frame.portfolio_nav.cummax()).sub(1)
-        returns = nav_frame.portfolio_nav.pct_change().dropna()
-        total_return = float(nav_frame.portfolio_nav.iloc[-1] - 1)
-        annualized = (
-            (1 + total_return) ** (252 / max(len(nav_frame) - 1, 1)) - 1
-            if total_return > -1
-            else -1
-        )
-        volatility = float(returns.std(ddof=1) * np.sqrt(252)) if len(returns) > 1 else 0.0
         signals_frame, orders_frame = pd.DataFrame(signals), pd.DataFrame(orders)
         metrics = {
-            "total_return": total_return,
-            "benchmark_total_return": float(nav_frame.benchmark_nav.iloc[-1] - 1),
-            "excess_return": float(
-                nav_frame.portfolio_nav.iloc[-1] - nav_frame.benchmark_nav.iloc[-1]
-            ),
-            "annualized_return": annualized,
-            "annualized_volatility": volatility,
-            "sharpe_ratio": annualized / volatility if volatility > 0 else 0.0,
-            "max_drawdown": abs(float(nav_frame.drawdown.min())),
-            "final_value": float(nav_frame.portfolio_value.iloc[-1]),
+            **performance_metrics(nav_frame),
             "total_transaction_cost": total_cost,
             "signal_count": len(signals_frame),
             "order_attempt_count": len(orders_frame),
@@ -692,8 +700,13 @@ class DailySignalStrategyService:
             else 0,
         }
         diagnostics = {
+            "performance_methodology": methodology(),
+            "technical_indicators": {"engine": "TA-Lib", "version": "0.6.8", "legacy_ma": "pandas rolling", "gaps": "restart warmup", "macd": "12/26/9", "bollinger": "SMA +/- 2 standard deviations"},
             "timing_rule": "completed daily close creates signal; next benchmark trading-day open attempts execution",
             "indicator_price": spec.adjustment,
+            "sizing_price": "unadjusted signal-day close",
+            "warmup_required_observations": required,
+            "warmup_available_observations": min(required, len(history)),
             "execution_and_valuation_price": "unadjusted",
             "opening_evidence": "opening price and previous unadjusted close only; no execution-day high/low/close/volume",
             "price_limit_policy": "conservatively blocked when opening price is at the board price limit",
@@ -734,9 +747,6 @@ class DailySignalStrategyService:
                 financial_source_batch_ids.extend(json.loads(value or "{}").values())
             except (AttributeError, TypeError, json.JSONDecodeError):
                 continue
-        required = max(windows, default=2) + 1
-        eligible_warmup = full_calendar[full_calendar <= pd.Timestamp(spec.start_date)]
-        warmup_start = eligible_warmup[-required] if len(eligible_warmup) >= required else None
         reproducibility = build_reproducibility(
             run_id=run_id,
             spec=spec.to_dict(),
@@ -787,6 +797,7 @@ class DailySignalStrategyService:
             indicator_series=indicator_frame,
             display_metadata=display_metadata,
         )
+        artifacts.update(save_performance(directory, nav_frame))
         completed = datetime.now(UTC)
         payload = {
             "run_id": run_id,

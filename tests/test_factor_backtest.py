@@ -224,7 +224,7 @@ def test_backtest_charges_costs_and_enforces_round_lot_buys(tmp_path) -> None:
     assert all(int(quantity) % 100 == 0 for quantity in buys["shares"])
 
 
-def test_one_price_limit_up_blocks_purchase(tmp_path) -> None:
+def test_opening_at_upper_price_limit_blocks_purchase(tmp_path) -> None:
     service, database = _service(tmp_path)
     with database.connect() as connection:
         connection.execute(
@@ -238,17 +238,17 @@ def test_one_price_limit_up_blocks_purchase(tmp_path) -> None:
     trades = pd.read_csv(result["artifacts"]["trades_csv"])
 
     assert trades.iloc[0]["status"] == "blocked"
-    assert trades.iloc[0]["reason"] == "one_price_limit_up"
-    assert result["diagnostics"]["blocked_order_reasons"]["one_price_limit_up"] == 1
+    assert trades.iloc[0]["reason"] == "opening_at_upper_price_limit"
+    assert result["diagnostics"]["blocked_order_reasons"]["opening_at_upper_price_limit"] == 1
 
 
-def test_suspension_blocks_purchase_without_fake_fill(tmp_path) -> None:
+def test_missing_unadjusted_open_blocks_purchase_without_fake_fill(tmp_path) -> None:
     service, database = _service(tmp_path)
     with database.connect() as connection:
         connection.execute(
             """
-            UPDATE daily_bar SET volume = 0
-            WHERE security_id = 'SSE.600519' AND trade_date = DATE '2024-01-03'
+            DELETE FROM daily_bar WHERE adjustment='none'
+              AND security_id = 'SSE.600519' AND trade_date = DATE '2024-01-03'
             """
         )
 
@@ -256,11 +256,11 @@ def test_suspension_blocks_purchase_without_fake_fill(tmp_path) -> None:
     trades = pd.read_csv(result["artifacts"]["trades_csv"])
 
     assert trades.iloc[0]["status"] == "blocked"
-    assert trades.iloc[0]["reason"] == "suspended_or_missing_bar"
+    assert trades.iloc[0]["reason"] == "missing_raw_open_or_previous_close"
     assert result["metrics"]["trade_count"] == 0
 
 
-def test_one_price_limit_down_blocks_sale_and_preserves_existing_position(tmp_path) -> None:
+def test_opening_at_lower_price_limit_blocks_sale_and_preserves_existing_position(tmp_path) -> None:
     service, database = _service(tmp_path)
     with database.connect() as connection:
         previous = connection.execute(
@@ -285,9 +285,9 @@ def test_one_price_limit_down_blocks_sale_and_preserves_existing_position(tmp_pa
     blocked = trades.loc[(trades["symbol"] == "600519") & (trades["status"] == "blocked")]
     positions = pd.read_csv(result["artifacts"]["positions_csv"], dtype={"symbol": str})
 
-    assert blocked["reason"].tolist() == ["one_price_limit_down"]
+    assert blocked["reason"].tolist() == ["opening_at_lower_price_limit"]
     assert "600519" in positions.loc[positions["date"] == "2024-03-04", "symbol"].tolist()
-    assert result["diagnostics"]["blocked_order_reasons"]["one_price_limit_down"] == 1
+    assert result["diagnostics"]["blocked_order_reasons"]["opening_at_lower_price_limit"] == 1
 
 
 def test_ascending_factor_sort_and_quarterly_rebalance(tmp_path) -> None:
@@ -374,3 +374,20 @@ def test_cli_runs_factor_backtest_entirely_from_local_database(
     assert payload["spec"]["factor"] == "roe"
     assert payload["metrics"]["trade_count"] >= 1
     assert Path(payload["artifacts"]["html_report"]).is_file()
+
+
+@pytest.mark.parametrize("price,expected", [(110, "blocked"), (101, "executed")])
+def test_opening_orders_independent_of_later_session(tmp_path, price, expected):
+    service, database = _service(tmp_path)
+    orders = []
+    for low, volume in [(price, 1000), (99, 0)]:
+        with database.connect() as con:
+            con.execute(
+                """UPDATE daily_bar SET open=?, high=?, low=?, close=?, volume=?
+                   WHERE security_id='SSE.600519' AND trade_date='2024-01-03'""",
+                [price, price, low, low, volume],
+            )
+        run = service.run(_spec(end_date=date(2024, 1, 10)))
+        orders.append(pd.read_csv(run["artifacts"]["trades_csv"]))
+    assert orders[0].iloc[0].status == expected
+    pd.testing.assert_frame_equal(*orders)

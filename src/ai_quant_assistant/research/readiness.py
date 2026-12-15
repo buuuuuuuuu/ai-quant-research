@@ -323,7 +323,8 @@ class ResearchReadiness:
                     for key in ("window", "short_window", "long_window")
                     if (value := rule.get(key)) is not None
                 )
-            required = max(windows, default=2) + 1
+            from ai_quant_assistant.research.technical_indicators import required_observations
+            required = required_observations([*params["buy_rules"], *params["sell_rules"]], windows)
             warmup_required = required
             with self.database.connect(read_only=True) as connection:
                 history = connection.execute(
@@ -798,7 +799,7 @@ class ResearchReadiness:
             "technical_warmup_start": str(market_start) if kind == "daily_signal" else None,
             "technical_warmup_trading_days": warmup_required if kind == "daily_signal" else None,
             "technical_warmup_explanation": (
-                f"研究从 {start} 开始。当前规则最长窗口及交叉前值需要读取 {market_start} 之后的"
+                f"研究从 {start} 开始。指标从 {market_start} 起计算，含预热和交叉前值共需"
                 f" {warmup_required} 个可验证交易日；预热期只计算指标，不会在研究开始日前产生交易。"
                 if kind == "daily_signal"
                 else None

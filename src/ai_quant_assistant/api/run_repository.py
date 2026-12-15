@@ -12,6 +12,9 @@ import pandas as pd
 
 RUN_ID_RE = re.compile(r"^factor-backtest-\d{8}T\d{6}Z-[0-9a-f]{8}$")
 DOWNLOAD_FILES = {
+    "monthly_returns.csv": "text/csv",
+    "rolling_risk.csv": "text/csv",
+    "performance_methodology.json": "application/json",
     "daily_nav.csv": "text/csv",
     "trades.csv": "text/csv",
     "positions.csv": "text/csv",
@@ -26,6 +29,9 @@ LAB_DOWNLOAD_FILES = {
     **{
         f"{item}.csv": "text/csv"
         for item in (
+            "factor_horizons",
+            "factor_horizon_ic",
+            "factor_horizon_groups",
             "strategies",
             "segments",
             "cross_sections",
@@ -45,6 +51,9 @@ LAB_DOWNLOAD_FILES = {
 }
 SIGNAL_RUN_ID_RE = re.compile(r"^daily-signal-\d{8}T\d{6}Z-[0-9a-f]{8}$")
 SIGNAL_DOWNLOAD_FILES = {
+    "monthly_returns.csv": "text/csv",
+    "rolling_risk.csv": "text/csv",
+    "performance_methodology.json": "application/json",
     **{
         f"{item}.csv": "text/csv"
         for item in (
@@ -66,6 +75,21 @@ SIGNAL_DOWNLOAD_FILES = {
     "report.html": "text/html",
     "run.json": "application/json",
 }
+
+
+def _records_with_evidence(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+    # Historical OR rules could serialize NaN inside a JSON string. Keep plain codes.
+    if "rule_evidence" in frame:
+        for row in rows:
+            raw = row["rule_evidence"]
+            if isinstance(raw, str) and ("NaN" in raw or "Infinity" in raw):
+                try:
+                    parsed = json.loads(raw, parse_constant=lambda _: None)
+                    row["rule_evidence"] = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+                except ValueError:
+                    continue
+    return rows
 
 
 class BacktestRunRepository:
@@ -117,7 +141,10 @@ class BacktestRunRepository:
     ) -> list[dict[str, Any]]:
         if not path.is_file() or path.stat().st_size == 0:
             return []
-        frame = pd.read_csv(path)
+        try:
+            frame = pd.read_csv(path, dtype={"symbol": str})
+        except pd.errors.EmptyDataError:
+            return []  # Older no-position runs contain a single newline.
         if downsample and len(frame) > limit:
             indexes = pd.Series(range(len(frame))).iloc[
                 [round(item) for item in pd.Series(range(limit)) * (len(frame) - 1) / (limit - 1)]
@@ -125,8 +152,7 @@ class BacktestRunRepository:
             frame = frame.iloc[indexes.to_numpy()]
         elif len(frame) > limit:
             frame = frame.tail(limit)
-        frame = frame.astype(object).where(pd.notna(frame), None)
-        return frame.to_dict(orient="records")
+        return _records_with_evidence(frame)
 
     def detail(self, run_id: str) -> dict[str, Any]:
         directory = self.run_dir(run_id)
@@ -134,6 +160,8 @@ class BacktestRunRepository:
         return {
             **payload,
             "series": self._records(directory / "daily_nav.csv", downsample=True),
+            "monthly_returns": self._records(directory / "monthly_returns.csv", limit=120),
+            "rolling_risk": self._records(directory / "rolling_risk.csv", downsample=True),
             "trades": self._records(directory / "trades.csv"),
             "positions": self._records(directory / "positions.csv"),
             "selections": self._records(directory / "factor_selections.csv"),
@@ -238,6 +266,8 @@ class DailySignalRunRepository(BacktestRunRepository):
         return {
             **self.manifest(run_id),
             "series": self._records(directory / "daily_nav.csv", downsample=True),
+            "monthly_returns": self._records(directory / "monthly_returns.csv", limit=120),
+            "rolling_risk": self._records(directory / "rolling_risk.csv", downsample=True),
             "signals": self._records(directory / "signals.csv"),
             "orders": self._records(directory / "orders.csv"),
             "positions": self._records(directory / "positions.csv"),
@@ -335,8 +365,7 @@ class DailySignalRunRepository(BacktestRunRepository):
                 frame = pd.concat([frame, selected], ignore_index=True).tail(limit)
         if frame.empty:
             return []
-        frame = frame.astype(object).where(pd.notna(frame), None)
-        return frame.to_dict(orient="records")
+        return _records_with_evidence(frame)
 
     def price_signals(
         self, run_id: str, symbol: str, *, limit: int = 1_200, window: str = "all"
@@ -393,7 +422,7 @@ class DailySignalRunRepository(BacktestRunRepository):
             if row.get(key) not in (None, "", "nan")
         }
         date_index = frame["date"].astype(str).str[:10].tolist()
-        line_keys = [key for key in frame if key == "signal_close" or re.fullmatch(r"ma_\d+", key)]
+        line_keys = [key for key in frame if key == "signal_close" or re.fullmatch(r"ma_\d+|bb_(?:upper|middle|lower)_\d+", key)]
         numeric = frame[line_keys].apply(pd.to_numeric, errors="coerce") if line_keys else pd.DataFrame()
         price_values = numeric.to_numpy().ravel() if not numeric.empty else []
         finite_values = [float(value) for value in price_values if pd.notna(value) and math.isfinite(value)]
@@ -402,7 +431,7 @@ class DailySignalRunRepository(BacktestRunRepository):
             .astype(str)
             .str[:10]
             .tolist()
-            for key in line_keys
+            for key in [*line_keys, *[k for k in frame if re.fullmatch(r"rsi_\d+|atr_\d+|macd|macd_signal|macd_hist", k)]]
         }
         if len(frame) > limit:
             dates = frame["date"].astype(str).str[:10]
@@ -457,11 +486,11 @@ class DailySignalRunRepository(BacktestRunRepository):
                     matching_date |= chunk[key].astype(str).str[:10].eq(day)
             matching &= matching_date
             selected = chunk.loc[matching]
-            for row in selected.to_dict(orient="records"):
+            for row in _records_with_evidence(selected):
                 if len(rows) == DailySignalRunRepository.MAX_DAY_EVENTS:
                     overflow = True
                     break
-                rows.append({key: None if pd.isna(value) else value for key, value in row.items()})
+                rows.append(row)
             if overflow:
                 break
         return rows, overflow

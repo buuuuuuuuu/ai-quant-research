@@ -700,11 +700,11 @@ class LocalDatabase:
                     SELECT security.symbol, security.security_id, security.exchange,
                            security.list_date, bar.trade_date AS date,
                            bar.open, bar.high, bar.low, bar.close, bar.volume,
-                           COALESCE(raw.open, bar.open) AS unadjusted_open,
-                           COALESCE(raw.high, bar.high) AS unadjusted_high,
-                           COALESCE(raw.low, bar.low) AS unadjusted_low,
-                           COALESCE(raw.close, bar.close) AS unadjusted_close,
-                           LAG(COALESCE(raw.close, bar.close)) OVER (
+                           raw.open AS unadjusted_open,
+                           raw.high AS unadjusted_high,
+                           raw.low AS unadjusted_low,
+                           raw.close AS unadjusted_close,
+                           LAG(raw.close) OVER (
                                PARTITION BY security.security_id ORDER BY bar.trade_date
                            ) AS previous_unadjusted_close,
                            bar.source_batch_id
@@ -730,7 +730,7 @@ class LocalDatabase:
         return frame[columns]
 
     def read_daily_signal_prices(
-        self, symbols: tuple[str, ...], end_date: Any, adjustment: str
+        self, symbols: tuple[str, ...], end_date: Any, adjustment: str, *, start_date=None
     ) -> pd.DataFrame:
         """Return adjusted signal bars joined to real unadjusted execution bars.
 
@@ -742,10 +742,13 @@ class LocalDatabase:
             "date",
             "signal_open",
             "signal_close",
+            "signal_high",
+            "signal_low",
             "execution_open",
             "execution_close",
             "previous_execution_close",
             "source_batch_id",
+            "raw_source_batch_id",
         ]
         if not self.path.is_file() or not symbols:
             return pd.DataFrame(columns=columns)
@@ -754,23 +757,28 @@ class LocalDatabase:
             frame = connection.execute(
                 f"""
                 WITH raw AS (
-                    SELECT security_id,trade_date,open,close,
+                    SELECT security_id,trade_date,open,close,source_batch_id,
                            LAG(close) OVER (PARTITION BY security_id ORDER BY trade_date)
                              AS previous_close
                     FROM published_daily_bar WHERE adjustment='none' AND trade_date<=?
+                      AND security_id IN (
+                          SELECT security_id FROM security_master WHERE symbol IN ({placeholders})
+                      )
                 )
                 SELECT security.symbol,bar.trade_date AS date,
                        bar.open AS signal_open,bar.close AS signal_close,
+                       bar.high AS signal_high,bar.low AS signal_low,
                        raw.open AS execution_open,raw.close AS execution_close,
-                       raw.previous_close AS previous_execution_close,bar.source_batch_id
+                       raw.previous_close AS previous_execution_close,bar.source_batch_id,
+                       raw.source_batch_id AS raw_source_batch_id
                 FROM published_daily_bar bar
                 JOIN security_master security USING(security_id)
                 JOIN raw USING(security_id,trade_date)
                 WHERE security.symbol IN ({placeholders}) AND bar.adjustment=?
-                  AND bar.trade_date<=?
+                  AND bar.trade_date<=? AND (? IS NULL OR bar.trade_date>=?)
                 ORDER BY date,symbol
                 """,
-                [end_date, *symbols, adjustment, end_date],
+                [end_date, *symbols, *symbols, adjustment, end_date, start_date, start_date],
             ).fetchdf()
         if frame.empty:
             return pd.DataFrame(columns=columns)

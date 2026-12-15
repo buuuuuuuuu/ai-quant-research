@@ -218,7 +218,7 @@ uv run ai-quant backtest \
 `--commission-bps`、`--slippage-bps`、`--stamp-duty-bps` 和 `--lot-size`。
 
 每次调仓只允许读取信号日 15:00 之前真正公开的财报，下一基准交易日开盘执行，使用
-等权组合、100 股整数买入、T+1、停牌和一字涨跌停约束。研究输出累计/年化收益、最大
+等权组合、100 股整数买入、T+1、开盘证据和涨跌停约束。研究输出累计/年化收益、最大
 回撤、夏普比率、相对沪深 300 超额收益，以及净值、订单、逐日持仓、财务因子选择的
 CSV、五工作表 Excel、HTML 净值报告和运行清单，统一写入
 `artifacts/backtests/<run_id>/`。
@@ -482,12 +482,15 @@ Schema v14 会持久化回测、Copilot、条件选股、版本化股票池、�
 备份恢复和发布操作见 `docs/platform-operations.md` 与 `docs/release-hardening.md`。
 
 生产服务器从已通过 CI 的 `main` 安全更新时，使用带备份验证、提交锁定、Schema 校验、
-健康检查和失败停机保护的脚本：
+健康检查和失败停机保护的脚本。先快进源码以使用新版脚本。脚本会在停服前从目标提交确定 Schema 版本，远端拉取或版本预检失败时原服务继续运行。
 
 ```bash
 cd /root/code/ai-quant-research
-bash deploy/scripts/update-production-from-git.sh
+git fetch origin main && git switch main && git merge --ff-only origin/main && \
+  bash deploy/scripts/update-production-from-git.sh
 ```
+
+回测与因子实验的大型明细表完整保存在 CSV 中。单表超过 20 万个数据单元格或超过 Excel 行数上限时，工作簿最多展示前 5,000 行。“导出说明”列出总行数、预览行数和完整文件名。
 
 离线请求示例：
 

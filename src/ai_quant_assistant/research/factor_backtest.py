@@ -15,6 +15,12 @@ import pandas as pd
 from ai_quant_assistant.domain.models import FactorBacktestSpec
 from ai_quant_assistant.providers.normalization import FINANCIAL_METRICS
 from ai_quant_assistant.reports.backtest_writer import FactorBacktestReportWriter
+from ai_quant_assistant.research.execution import opening_block
+from ai_quant_assistant.research.performance import (
+    methodology,
+    performance_metrics,
+    save_performance,
+)
 from ai_quant_assistant.storage.database import LocalDatabase
 from ai_quant_assistant.storage.snapshots import write_json
 from ai_quant_assistant.storage.universe import UniverseRepository
@@ -193,60 +199,10 @@ class FactorBacktestService:
         return frame.groupby("period", sort=True)["date"].first().tolist()
 
     @staticmethod
-    def _price_limit_pct(symbol: str) -> float:
-        if symbol.startswith(("4", "8", "92")):
-            return 0.30
-        if symbol.startswith(("300", "301", "688")):
-            return 0.20
-        return 0.10
-
-    @classmethod
-    def _limit_state(cls, row: Any) -> tuple[bool, bool]:
-        previous = row.previous_unadjusted_close
-        if previous is None or pd.isna(previous) or float(previous) <= 0:
-            return False, False
-        limit = cls._price_limit_pct(str(row.symbol))
-        upper = float(previous) * (1.0 + limit)
-        lower = float(previous) * (1.0 - limit)
-        tolerance = 0.002
-        one_price_up = float(row.unadjusted_low) >= upper * (1.0 - tolerance) and float(
-            row.unadjusted_high
-        ) >= upper * (1.0 - tolerance)
-        one_price_down = float(row.unadjusted_high) <= lower * (1.0 + tolerance) and float(
-            row.unadjusted_low
-        ) <= lower * (1.0 + tolerance)
-        return one_price_up, one_price_down
-
-    @staticmethod
-    def _performance(nav: pd.DataFrame) -> dict[str, float]:
+    def _performance(nav: pd.DataFrame) -> dict[str, float | None]:
         if nav.empty:
             return {}
-        daily_returns = nav["portfolio_nav"].pct_change().fillna(0.0)
-        benchmark_returns = nav["benchmark_nav"].pct_change().fillna(0.0)
-        periods = max(len(nav) - 1, 1)
-        annual_factor = 252.0 / periods
-        final_nav = float(nav["portfolio_nav"].iloc[-1])
-        final_benchmark = float(nav["benchmark_nav"].iloc[-1])
-        volatility = float(daily_returns.std(ddof=1) * np.sqrt(252)) if len(nav) > 2 else 0.0
-        benchmark_volatility = (
-            float(benchmark_returns.std(ddof=1) * np.sqrt(252)) if len(nav) > 2 else 0.0
-        )
-        annual_return = final_nav**annual_factor - 1.0 if final_nav > 0 else -1.0
-        benchmark_annual_return = (
-            final_benchmark**annual_factor - 1.0 if final_benchmark > 0 else -1.0
-        )
-        return {
-            "total_return": final_nav - 1.0,
-            "benchmark_total_return": final_benchmark - 1.0,
-            "excess_return": final_nav - final_benchmark,
-            "annualized_return": annual_return,
-            "benchmark_annualized_return": benchmark_annual_return,
-            "annualized_volatility": volatility,
-            "benchmark_annualized_volatility": benchmark_volatility,
-            "sharpe_ratio": annual_return / volatility if volatility > 0 else 0.0,
-            "max_drawdown": abs(float(nav["drawdown"].min())),
-            "final_value": float(nav["portfolio_value"].iloc[-1]),
-        }
+        return performance_metrics(nav)
 
     def run(
         self,
@@ -319,7 +275,7 @@ class FactorBacktestService:
                 execution_prices = {
                     symbol: float(day.loc[symbol, "open"])
                     for symbol in day.index
-                    if float(day.loc[symbol, "volume"]) > 0
+                    if np.isfinite(day.loc[symbol, "open"]) and day.loc[symbol, "open"] > 0
                 }
                 opening_value = cash + sum(
                     item["shares"] * execution_prices.get(symbol, last_prices.get(symbol, 0.0))
@@ -339,13 +295,14 @@ class FactorBacktestService:
                         continue
                     reason = ""
                     if price is None:
-                        reason = "suspended_or_missing_bar"
+                        reason = "missing_raw_open"
                     elif holdings[symbol].get("last_buy_date") == current_date:
                         reason = "t_plus_one"
                     else:
-                        _, limit_down = self._limit_state(day.loc[symbol])
-                        if limit_down:
-                            reason = "one_price_limit_down"
+                        row = day.loc[symbol]
+                        reason = opening_block(
+                            symbol, "sell", row.unadjusted_open, row.previous_unadjusted_close
+                        )
                     if reason:
                         blocked_reasons[reason] += 1
                         trade_rows.append(
@@ -400,11 +357,12 @@ class FactorBacktestService:
                         continue
                     reason = ""
                     if price is None:
-                        reason = "suspended_or_missing_bar"
+                        reason = "missing_raw_open"
                     else:
-                        limit_up, _ = self._limit_state(day.loc[symbol])
-                        if limit_up:
-                            reason = "one_price_limit_up"
+                        row = day.loc[symbol]
+                        reason = opening_block(
+                            symbol, "buy", row.unadjusted_open, row.previous_unadjusted_close
+                        )
                     if reason:
                         blocked_reasons[reason] += 1
                         trade_rows.append(
@@ -556,8 +514,16 @@ class FactorBacktestService:
                 "cost",
             ],
         )
-        selections = pd.DataFrame(selection_rows)
-        positions = pd.DataFrame(position_rows)
+        selections = pd.DataFrame(selection_rows, columns=[
+            "signal_date", "execution_date", "symbol", "factor", "factor_value", "rank",
+            "selected", "report_period_end", "report_type", "published_at",
+            "availability_source", "source_batch_id", "component_values", "industry_name",
+            "industry_history_mode", "raw_factor_value",
+        ])
+        positions = pd.DataFrame(position_rows, columns=[
+            "date", "symbol", "shares", "close", "market_value", "weight", "factor_value",
+            "report_period_end",
+        ])
         metrics = self._performance(nav)
         metrics.update(
             {
@@ -568,6 +534,7 @@ class FactorBacktestService:
             }
         )
         diagnostics = {
+            "performance_methodology": methodology(),
             "point_in_time_rule": "published_at strictly before signal-day 15:00",
             "factor_combination": [item.to_dict() for item in spec.factors],
             "missing_factor_policy": spec.missing_policy,
@@ -591,8 +558,9 @@ class FactorBacktestService:
             "constraints": {
                 "t_plus_one": True,
                 "round_lot": spec.lot_size,
-                "one_price_limit_detection": True,
-                "suspension_detection": "missing bar or zero volume",
+                "execution_rule_version": "factor-v2-opening-only",
+                "opening_evidence": "raw open and previous raw close; board limits approximated",
+                "suspension_detection": "missing opening evidence blocks orders; liquidity unknown",
             },
         }
         progress(90, "正在生成研究报告")
@@ -606,6 +574,7 @@ class FactorBacktestService:
             selections=selections,
             diagnostics=diagnostics,
         )
+        artifacts.update(save_performance(run_dir, nav))
         completed_at = datetime.now(UTC)
         payload = {
             "run_id": run_id,

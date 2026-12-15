@@ -139,3 +139,16 @@ test("linked charts forward zoom both ways without recursion or disposed plot up
   left.setVisibleLogicalRange({from:0, to:2});
   assert.equal(right.range.from, 1);
 });
+
+test("market heat Escape returns both readout and score breakdown to latest snapshot", () => {
+  const {host, ui, series, chart} = harness();
+  const selected = [];
+  ui.draw(host, rows, "date", [{key:"portfolio_nav",label:"热度"}], {
+    title:"热度", onSelect:day=>selected.push(day), resetOnEscape:true
+  });
+  const [plot, , output] = host.children;
+  chart.click({time:series[1].points[0].time});
+  plot.events.keydown({key:"Escape",preventDefault() {}});
+  assert.deepEqual(selected, ["2026-11-01","2026-11-03"]);
+  assert.match(output.textContent,/2026-11-03/);
+});

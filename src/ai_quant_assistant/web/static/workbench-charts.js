@@ -12,7 +12,7 @@ window.WorkbenchCharts = (() => {
     host.replaceChildren();
   }
 
-  function draw(host, rows, dateKey, lines, {title, slider = false, intraday = false, axisFormatter, onSelect, markers = [], skipUnsampled = false} = {}) {
+  function draw(host, rows, dateKey, lines, {title, slider = false, intraday = false, axisFormatter, onSelect, resetOnEscape = false, markers = [], skipUnsampled = false} = {}) {
     clear(host);
     // Minute profiles have a clock axis only. Its internal anchor never appears as a trading date.
     const labelTime = time => new Date(time * 1000).toISOString().slice(intraday ? 11 : 0, intraday ? 16 : 10);
@@ -204,6 +204,11 @@ window.WorkbenchCharts = (() => {
     plot.addEventListener("keydown", event => {
       if (event.key === "Escape") {
         pinned = null;
+        if (resetOnEscape) {
+          range.value = String(initial);
+          range.setAttribute("aria-valuetext", describe(times[initial]));
+          onSelect?.(labelTime(times[initial]));
+        }
         output.textContent = describe(times[Number(range.value)]);
       } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         const next = Number(range.value) + (event.key === "ArrowLeft" ? -1 : 1);

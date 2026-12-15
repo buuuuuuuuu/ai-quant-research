@@ -1,0 +1,134 @@
+.heat { font-size:14px; color:var(--ink) }
+.heat [hidden] { display:none !important }
+.heat :is(h1,h2,p) { margin:0; font-family:inherit }
+.heat h1 { font-size:clamp(22px,2.1vw,30px); letter-spacing:-.03em }
+.heat h2 { font-size:17px; font-weight:700 }
+.heat button { background:none; color:var(--accent); border:0; font:inherit; padding:6px; border-radius:7px }
+.heat button:hover { background:var(--tint) }
+.heat a { color:var(--accent); text-decoration:none }
+.heat select { font-size:13px; border:1px solid var(--line); padding:7px 9px; border-radius:7px; min-height:34px }
+.heat-heading,.heat-heading div,.heat header,.heat-tabs,.heat-guide,#heat-score,#heat-related { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.heat-heading { margin-bottom:15px }
+.heat-heading div,.heat header>:last-child,.heat-guide span:last-child { margin-left:auto }
+.heat-badge { padding:3px 7px; border-radius:5px; background:var(--tint); color:var(--accent); font-size:12px }
+.heat #heat-refresh { background:var(--action); color:white; padding:10px 16px; min-width:auto }
+.heat :is(#heat-status,#heat-error):not(:empty) { margin:10px 0; color:var(--muted) }
+.heat #heat-error:not(:empty) { color:var(--rise) }
+#heat-empty { padding:clamp(22px,6vw,80px); text-align:center }
+#heat-empty p { color:var(--muted); margin:14px auto }
+.heat header { min-height:54px; padding:9px 15px; border-bottom:1px solid var(--line-soft) }
+.heat-tabs { gap:3px; background:var(--surface); padding:3px; border-radius:8px }
+.heat-tabs button { font-size:13px; color:var(--muted); padding:4px 11px; white-space:nowrap }
+.heat .heat-tabs [aria-pressed=true] { color:white; background:var(--action) }
+#heat-strip { display:grid; grid-template-columns:1.3fr repeat(4,1fr) 1.2fr; padding:16px 0; margin-bottom:15px }
+#heat-strip>* { display:grid; align-content:center; justify-items:center; gap:3px; min-width:0; border-left:1px solid var(--line); color:var(--ink) }
+#heat-strip>button { display:flex; align-items:center; justify-content:center; gap:8px; border:0; padding:0 }
+#heat-strip strong { display:block; font-size:clamp(20px,1.85vw,29px); font-weight:700; line-height:1.22; letter-spacing:-.03em }
+#heat-strip span { font-size:13px; color:var(--muted) }
+#heat-strip .heat-meter { width:41px; aspect-ratio:1; border-radius:50%; background:conic-gradient(var(--action) var(--percent),var(--line-soft) 0); mask:radial-gradient(transparent 48%,black 50%) }
+.heat .up { color:var(--rise) }
+.heat .down { color:var(--fall) }
+.heat-grid { display:grid; grid-template-columns:minmax(0,1.22fr) minmax(405px,1fr); gap:15px; align-items:start }
+.heat-map-panel { display:flex; flex-direction:column; align-self:stretch }
+#heat-map { min-height:282px; flex:1; margin:12px 12px 0; border-radius:8px; position:relative; overflow:hidden; display:grid; place-items:center; color:var(--muted) }
+#heat-map button { position:absolute; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:0 3px; gap:2px; border-radius:3px; color:white; overflow:hidden; font-weight:650; text-shadow:0 1px 3px #0003 }
+#heat-map button:is(:hover,[aria-pressed=true]) { box-shadow:inset 0 0 0 3px var(--accent); filter:brightness(1.1) }
+#heat-map button span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.88em; font-weight:500 }
+#heat-map button b { overflow:hidden; max-width:100%; text-overflow:ellipsis; white-space:nowrap }
+.heat-guide { font-size:12px; padding:10px 14px; color:var(--muted) }
+.heat-guide i { display:inline-block; width:68px; height:7px; background:linear-gradient(90deg,#07805f,var(--line),#dc394a); border-radius:10px }
+#heat-trend { align-self:stretch }
+#heat-title { font-size:16px; overflow-wrap:anywhere }
+#heat-chart { margin:10px 12px 6px; font-size:12px; color:var(--muted); min-height:249px }
+#heat-chart .workbench-time-plot { height:199px }
+#heat-chart output { font-size:13px; color:var(--ink); font-weight:600 }
+#heat-chart small,#heat-chart a { font-size:11px; margin-top:4px }
+#heat-chart a { display:inline-block; margin:4px 0 }
+#heat-points { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); padding:2px 9px 11px; gap:2px }
+#heat-points button { display:grid; padding:4px 0; gap:2px; font-size:12px; font-weight:650; color:var(--ink) }
+#heat-points small { color:var(--muted); font-size:11px; font-weight:400 }
+#heat-points button[aria-pressed=true] { background:var(--tint); color:var(--accent) }
+.heat table { width:100%; font-size:13px; border-collapse:collapse; font-variant-numeric:tabular-nums }
+.heat :is(th,td) { padding:8px 10px; text-align:right; border-bottom:1px solid var(--line-soft) }
+.heat :is(th,td):first-child { text-align:left; padding-left:15px }
+.heat :is(th,td):last-child { padding-right:15px }
+.heat th { font-size:12px; font-weight:500; color:var(--muted); position:static }
+#heat-ranking { max-height:580px; overflow:auto }
+#heat-ranking th { position:sticky; top:0; z-index:1 }
+#heat-ranking tr.active { background:var(--tint) }
+#heat-ranking button,#heat-reasons button { display:inline-flex; align-items:center; gap:8px; padding:4px 0; font-weight:600; color:var(--ink); text-align:left }
+#heat-ranking button[aria-pressed=true],#heat-reasons button span { color:var(--accent) }
+#heat-ranking button span { text-align:center; color:var(--muted); font-size:12px; width:22px; background:var(--surface); border-radius:6px; flex:none }
+#heat-ranking tr:nth-child(-n+3) button span { color:var(--accent); background:var(--tint) }
+#heat-ranking i { display:inline-block; width:clamp(36px,5vw,88px); margin-right:8px; height:6px; border-radius:4px; background:linear-gradient(90deg,var(--action) var(--percent),var(--line) 0); vertical-align:middle }
+#heat-score { padding:11px 15px; gap:7px }
+#heat-score strong { margin-left:auto; font-size:21px }
+#heat-score small,#heat-source,.heat-method p,.heat-note { color:var(--muted); font-size:12px }
+.heat-note { padding:10px 15px }
+#heat-reasons td:last-child { font-weight:650; color:var(--accent) }
+#heat-reasons .explain td { color:var(--muted); font-weight:400; white-space:normal; background:var(--surface); text-align:left; padding:12px 15px }
+#heat-related { padding:7px 15px; justify-content:space-between; font-size:13px }
+#heat-source { margin:15px 0; overflow-wrap:anywhere }
+.heat-method { padding:12px 15px }
+.heat-method summary { cursor:pointer; font-weight:600 }
+.heat-method p { margin-top:8px }
+#heat-dialog { width:min(94vw,580px); max-height:75vh; padding:0; border-radius:13px; border:1px solid var(--line) }
+#heat-dialog header { position:sticky; top:0; background:var(--paper) }
+@media(max-width:1180px) {
+  #heat-strip .heat-meter,#heat-ranking i { display:none }
+  .heat :is(th,td) { padding-inline:7px }
+  .heat header { padding:8px 12px; gap:6px }
+}
+@media(max-width:925px) {
+  .heat-grid { grid-template-columns:minmax(0,1fr) }
+  #heat-detail { grid-row:3 }
+  #heat-strip { grid-template-columns:repeat(3,minmax(0,1fr)); row-gap:14px }
+  #heat-strip>:nth-child(4) { border-left:none }
+}
+@media(max-width:560px) {
+  .heat-heading div { width:100%; justify-content:space-between }
+  .heat header { flex-wrap:wrap }
+  .heat h2,#heat-title { font-size:15px }
+  #heat-day { padding:5px; font-size:12px }
+  .heat-tabs button { padding:5px 7px; font-size:12px }
+  #heat-chart a { float:none; margin:4px 0 }
+  #heat-map { min-height:254px; margin:8px 8px 0 }
+  .heat-guide { padding:9px 10px; gap:3px; font-size:11px }
+  #heat-ranking :is(th,td):last-child { display:none }
+  #heat-strip strong { font-size:18px }
+  #heat-reasons :is(th,td) { padding-inline:6px; font-size:12px }
+  #heat-reasons :is(th,td):first-child { padding-left:10px }
+  #heat-points button { font-size:11px; min-height:44px }
+  #heat-points { padding-inline:4px }
+}
+.heat-rotation { margin-top:15px }
+#heat-leaders { color:var(--muted); font-size:12px }
+#heat-rotation { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); padding:10px; gap:5px }
+#heat-rotation button { min-width:0; display:grid; text-align:center; gap:4px; font-size:13px }
+#heat-rotation b { color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#heat-rotation small { font-size:12px; color:var(--muted) }
+#heat-ranking .heat-spark { color:var(--accent) }
+#heat-ranking .heat-spark svg { vertical-align:middle }
+#heat-ranking button span { display:inline-block }
+[data-theme=dark] #heat-map button { filter:brightness(.88) }
+#heat-trend[aria-busy=true] { opacity:.6 }
+
+#heat-chart output { display:inline; margin-right:10px; overflow-wrap:anywhere }
+@media(max-width:1320px) and (min-width:926px), (max-width:670px) {
+  #heat-ranking .heat-spark { display:none }
+}
+@media(max-width:720px) {
+  #heat-rotation { grid-template-columns:repeat(3,minmax(0,1fr)) }
+}
+.heat-change { flex-basis:100%; display:flex; gap:6px; flex-wrap:wrap; justify-content:space-between }
+#heat-ranking td.up,.heat #heat-members td.up { color:var(--rise) }
+#heat-ranking td.down,.heat #heat-members td.down { color:var(--fall) }
+#heat-ranking button,#heat-reasons button { background:transparent }
+#heat-ranking tr.active button { color:var(--accent) }
+#heat-strip strong { color:var(--ink) }
+#heat-strip .up { color:var(--rise) }
+#heat-strip .down { color:var(--fall) }
+#heat-strip>button { background:transparent }
+#heat-strip>button:hover { background:var(--tint) }
+#heat-chart { scroll-margin-top:78px }
+#heat-trend { scroll-margin-top:76px }

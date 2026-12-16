@@ -37,9 +37,14 @@ class FactorBacktestService:
         self.universe = UniverseRepository(database)
 
     def eligible_snapshot(
-        self, spec: FactorBacktestSpec, as_of: Any, available: set[str]
+        self,
+        spec: FactorBacktestSpec,
+        as_of: Any,
+        available: set[str],
+        *,
+        factor_panel=None,
     ) -> pd.DataFrame:
-        factors = self.factor_snapshot(spec, as_of)
+        factors = self.factor_snapshot(spec, as_of, factor_panel=factor_panel)
         if spec.universe_mode != "explicit":
             definition = self.universe.build(
                 as_of=as_of,
@@ -105,12 +110,20 @@ class FactorBacktestService:
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         return f"factor-backtest-{timestamp}-{uuid4().hex[:8]}"
 
-    def factor_snapshot(self, spec: FactorBacktestSpec, as_of: Any) -> pd.DataFrame:
+    def factor_snapshot(
+        self, spec: FactorBacktestSpec, as_of: Any, *, factor_panel=None
+    ) -> pd.DataFrame:
         if not spec.factors:
+            if factor_panel is not None:
+                return factor_panel.snapshot(spec.factor, as_of)
             return self.database.read_factor_snapshot(spec.symbols, spec.factor, as_of)
         snapshots: list[pd.DataFrame] = []
         for component in spec.factors:
-            current = self.database.read_factor_snapshot(spec.symbols, component.code, as_of)
+            current = (
+                factor_panel.snapshot(component.code, as_of)
+                if factor_panel is not None
+                else self.database.read_factor_snapshot(spec.symbols, component.code, as_of)
+            )
             if current.empty:
                 current = current.copy()
             current = current.rename(columns={"factor_value": component.code})
@@ -208,6 +221,8 @@ class FactorBacktestService:
         self,
         spec: FactorBacktestSpec,
         progress_callback: ProgressCallback | None = None,
+        *,
+        factor_panel=None,
     ) -> dict[str, Any]:
         def progress(value: int, message: str) -> None:
             if progress_callback is not None:
@@ -243,6 +258,17 @@ class FactorBacktestService:
         calendar = benchmark["date"]
         calendar_dates = calendar.tolist()
         rebalance_dates = self._rebalance_dates(calendar, spec.rebalance)
+        factor_codes = (
+            tuple(dict.fromkeys(item.code for item in spec.factors))
+            if spec.factors
+            else (spec.factor,)
+        )
+        if factor_panel is None and rebalance_dates:
+            factor_panel = self.database.read_factor_panel(
+                spec.symbols,
+                factor_codes,
+                pd.Timestamp(rebalance_dates[-1]).replace(hour=15, second=1),
+            )
         date_index = {date: index for index, date in enumerate(calendar_dates)}
         prices_by_date = {
             date: group.set_index("symbol", drop=False)
@@ -456,7 +482,9 @@ class FactorBacktestService:
                 execution_date = calendar_dates[index + 1]
                 cutoff = pd.Timestamp(current_date).replace(hour=15)
                 available = set(day.index) if not day.empty else set()
-                factors = self.eligible_snapshot(spec, cutoff, available)
+                factors = self.eligible_snapshot(
+                    spec, cutoff, available, factor_panel=factor_panel
+                )
                 selected = factors.loc[factors["selected"]]
                 for row in factors.itertuples(index=False):
                     selection_rows.append(

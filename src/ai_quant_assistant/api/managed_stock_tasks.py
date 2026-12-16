@@ -52,17 +52,43 @@ class ManagedStockTaskManager:
         self.lock = Lock()
         self.inflight: set[str] = set()
         self.thread: Thread | None = None
+        self._dispatcher: Any = None
+
+    def attach_dispatcher(self, dispatcher: Any) -> None:
+        self._dispatcher = dispatcher
+
+    def available_capacity(self) -> int:
+        if self.stop.is_set():
+            return 0
+        with self.lock:
+            return 0 if self.inflight else 1
+
+    def enqueue_task(self, task_id: str) -> bool:
+        if self.stop.is_set():
+            return False
+        with self.lock:
+            if self.inflight:
+                return False
+            self.inflight.add(task_id)
+            self.executor.submit(self._run, task_id)
+            return True
+
+    def _trigger_dispatch(self) -> None:
+        if self._dispatcher is not None and self._dispatcher.is_running:
+            self._dispatcher.notify()
+        else:
+            self.dispatch()
 
     def submit(self, **kwargs):
         task, _ = self.service.request(**kwargs)
         if task["status"] == "queued":
-            self.dispatch()
+            self._trigger_dispatch()
         return task
 
     def submit_gap_verification(self, security_id: str, **kwargs):
         task, _ = self.service.request_gap_verification(security_id, **kwargs)
         if task["status"] == "queued":
-            self.dispatch()
+            self._trigger_dispatch()
         return task
 
     def dispatch(self):
@@ -84,13 +110,20 @@ class ManagedStockTaskManager:
                 self.executor.submit(self._run, row[0])
 
     def _run(self, task_id):
+        failed = False
         try:
             self.service.run(task_id)
         except Exception:
+            failed = True
             logger.exception("%s task attempt failed: %s", self.worker_name, task_id)
         finally:
             with self.lock:
                 self.inflight.discard(task_id)
+            if self._dispatcher is not None and self._dispatcher.is_running:
+                if failed:
+                    self._dispatcher.request_retry()
+                else:
+                    self._dispatcher.notify()
 
     def start(self):
         def poll():

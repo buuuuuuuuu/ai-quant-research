@@ -423,6 +423,10 @@ class DailySignalStrategyRequest(StockPoolSelectableRequest):
         )
 
 
+def _default_rebalance_values() -> list[Literal["monthly", "quarterly"]]:
+    return ["quarterly"]
+
+
 class FactorLabRequest(StockPoolSelectableRequest):
     symbols: list[str] | None = Field(default=None, min_length=2, max_length=500)
     start_date: date = date(2015, 1, 1)
@@ -437,7 +441,7 @@ class FactorLabRequest(StockPoolSelectableRequest):
     )
     top_n_values: list[int] = Field(default_factory=lambda: [3], min_length=1, max_length=12)
     rebalance_values: list[Literal["monthly", "quarterly"]] = Field(
-        default_factory=lambda: ["quarterly"], min_length=1, max_length=2
+        default_factory=_default_rebalance_values, min_length=1, max_length=2
     )
     commission_bps_values: list[float] = Field(
         default_factory=lambda: [5.0], min_length=1, max_length=8

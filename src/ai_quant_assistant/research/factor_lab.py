@@ -85,7 +85,13 @@ class FactorLabService:
         )
 
     def _cross_sections(
-        self, spec: FactorLabSpec, benchmark: pd.DataFrame, prices: pd.DataFrame, analytics_snapshots=None
+        self,
+        spec: FactorLabSpec,
+        benchmark: pd.DataFrame,
+        prices: pd.DataFrame,
+        analytics_snapshots=None,
+        *,
+        factor_panel=None,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         dates = pd.to_datetime(benchmark["date"]).dt.normalize().tolist()
         signals = self.backtests._rebalance_dates(pd.Series(dates), spec.rebalance_values[0])
@@ -121,10 +127,16 @@ class FactorLabService:
             exit_bars = by_day.get(exit_day, pd.DataFrame())
             active = set(day_bars.index)
             cutoff = pd.Timestamp(signal_day).replace(hour=15)
-            composite = self.backtests.eligible_snapshot(backtest_spec, cutoff, active)
+            composite = self.backtests.eligible_snapshot(
+                backtest_spec, cutoff, active, factor_panel=factor_panel
+            )
             active = set(composite["symbol"])
             snapshots = {
-                item.code: self.database.read_factor_snapshot(spec.symbols, item.code, cutoff)
+                item.code: (
+                    factor_panel.snapshot(item.code, cutoff)
+                    if factor_panel is not None
+                    else self.database.read_factor_snapshot(spec.symbols, item.code, cutoff)
+                )
                 for item in spec.factors
             }
             factor_maps = {
@@ -340,9 +352,18 @@ class FactorLabService:
             raise ValueError("no published local stock prices cover the requested universe")
         dates = pd.to_datetime(benchmark["date"]).dt.normalize().tolist()
         segments = self._segments(dates, spec)
+        factor_panel = self.database.read_factor_panel(
+            spec.symbols,
+            tuple(dict.fromkeys(item.code for item in spec.factors)),
+            pd.Timestamp(dates[-1]).replace(hour=15, second=1),
+        )
         factor_snapshots = []
         cross_sections, ic_series, group_returns, coverage = self._cross_sections(
-            spec, benchmark, prices, analytics_snapshots=factor_snapshots
+            spec,
+            benchmark,
+            prices,
+            analytics_snapshots=factor_snapshots,
+            factor_panel=factor_panel,
         )
         if cross_sections.empty:
             raise ValueError(
@@ -370,7 +391,8 @@ class FactorLabService:
             result = self.backtests.run(
                 self._backtest_spec(
                     spec, components, top_n=top_n, rebalance=rebalance, commission_bps=cost
-                )
+                ),
+                factor_panel=factor_panel,
             )
             nav = pd.read_csv(result["artifacts"]["daily_nav_csv"])
             metrics = result["metrics"]

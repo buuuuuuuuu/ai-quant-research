@@ -364,6 +364,9 @@
   <footer><span>涨停 A 股研究工作台 · v{{ version }}</span><span>仅供量化研究，不构成投资建议</span></footer>
   {% if page_id in ["overview", "data", "backtest", "lab"] %}{% include "workbench-chart-assets.html" %}{% endif %}
   {% if page_id == "overview" %}<script src="/assets/terminal.js?v={{ asset_version }}" defer></script>{% endif %}
+  <script src="/assets/run-center-format.js?v={{ asset_version }}" defer></script>
+  <script src="/assets/run-center-forms.js?v={{ asset_version }}" defer></script>
+  <script src="/assets/run-center-views.js?v={{ asset_version }}" defer></script>
   <script src="/assets/run-center.js?v={{ asset_version }}" defer></script>
   <script src="/assets/workbench.js?v={{ asset_version }}" defer></script>
   <script src="/assets/managed-stocks.js?v={{ asset_version }}" defer></script>

@@ -194,6 +194,7 @@ def heat_router(cache, templates, version, actor):
             day = store.refresh(lambda message: job.update(message=message))
             job.update(state="done", message=f"{day} 收盘快照已就绪", day=day)
         except FeedError as exc:
+            log.warning("Market heat collection stopped: %s", exc)
             job.update(state="error", message=str(exc))
         except Exception:
             log.exception("Market heat update failed")

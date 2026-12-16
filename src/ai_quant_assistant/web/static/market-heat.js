@@ -259,7 +259,7 @@
   }
   if(!demo) {
     $("refresh").onclick=async()=>{
-      if (!confirm("确认联网读取东方财富当日收盘、板块、涨跌停池与人气榜？仅在交易日 15 点后采集，已保存的日期不覆盖。")) return;
+      if (!confirm("确认联网读取东方财富当日收盘、板块、涨跌停池与人气榜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，已保存的日期不覆盖。")) return;
       $("refresh").disabled=true;
       $("status").textContent="正在提交…";
       try {

@@ -53,7 +53,7 @@ class HeatStore:
         result = compute(snapshot, past)
         metadata = dict(
             date=day,
-            source="东方财富",
+            source=snapshot.get("source", "东方财富"),
             observed=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
             count=snapshot["count"],
             warnings=snapshot["warnings"],

@@ -17,7 +17,7 @@ class NationalTeamTaskManager(ManagedStockTaskManager):
         # (task, created) pair. Preserve its contract for the scheduler too.
         task = self.service.request(**kwargs)
         if task["status"] == "queued":
-            self.dispatch()
+            self._trigger_dispatch()
         return task
 
     def dispatch(self):

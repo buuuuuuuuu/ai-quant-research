@@ -70,11 +70,18 @@ class DailySignalStrategyService:
 
     @staticmethod
     def _rule_values(
-        rule: DailySignalRule, frame: pd.DataFrame, day: pd.Timestamp
+        rule: DailySignalRule,
+        frame: pd.DataFrame,
+        day: pd.Timestamp,
+        *,
+        day_pos: int | None = None,
     ) -> tuple[bool | None, dict[str, Any]]:
-        if day not in frame.index:
-            return None, {"reason": "missing_bar"}
-        index = frame.index.get_loc(day)
+        if day_pos is not None:
+            index = day_pos
+        else:
+            if day not in frame.index:
+                return None, {"reason": "missing_bar"}
+            index = frame.index.get_loc(day)
         current = frame.iloc[index]
         before = None
         if rule.kind in {"ma_cross", "macd_cross"}:
@@ -116,11 +123,17 @@ class DailySignalStrategyService:
 
     @classmethod
     def _rules(
-        cls, rules, mode: str, frame: pd.DataFrame, day: pd.Timestamp
+        cls,
+        rules,
+        mode: str,
+        frame: pd.DataFrame,
+        day: pd.Timestamp,
+        *,
+        day_pos: int | None = None,
     ) -> tuple[bool, list[dict[str, Any]]]:
         values, evidence = [], []
         for rule in rules:
-            matched, details = cls._rule_values(rule, frame, day)
+            matched, details = cls._rule_values(rule, frame, day, day_pos=day_pos)
             values.append(matched)
             # A rule in an OR group can still be warming up when another fires.
             values_json = {
@@ -150,7 +163,9 @@ class DailySignalStrategyService:
             result[symbol] = add_indicators(frame, rules) if use_talib else frame
         return result
 
-    def _candidate_snapshot(self, spec, day, features) -> pd.DataFrame:
+    def _candidate_snapshot(
+        self, spec, day, features, *, factor_panel=None
+    ) -> pd.DataFrame:
         if not spec.candidate_factors:
             # A frozen single-stock scope needs no cross-sectional ranking. Keep
             # score and rank absent rather than inventing a numerical factor.
@@ -160,10 +175,13 @@ class DailySignalStrategyService:
             )
         values: dict[str, pd.Series] = {}
         sources: dict[str, pd.Series] = {}
+        as_of = f"{day.date()} 15:00:00"
         for component in spec.candidate_factors:
             if component.code in FINANCIAL_METRICS:
-                current = self.database.read_factor_snapshot(
-                    spec.symbols, component.code, f"{day.date()} 15:00:00"
+                current = (
+                    factor_panel.snapshot(component.code, as_of)
+                    if factor_panel is not None
+                    else self.database.read_factor_snapshot(spec.symbols, component.code, as_of)
                 )
                 values[component.code] = (
                     current.set_index("symbol")["factor_value"]
@@ -268,6 +286,23 @@ class DailySignalStrategyService:
         if prices.empty:
             raise ValueError("no paired adjusted and unadjusted daily bars are available")
         features = self._features(prices, full_calendar, windows, rules)
+        day_positions = {day: pos for pos, day in enumerate(full_calendar)}
+        financial_codes = tuple(
+            dict.fromkeys(
+                component.code
+                for component in spec.candidate_factors
+                if component.code in FINANCIAL_METRICS
+            )
+        )
+        factor_panel = (
+            self.database.read_factor_panel(
+                spec.symbols,
+                financial_codes,
+                pd.Timestamp(research_days[-1]).replace(hour=15, second=1),
+            )
+            if financial_codes
+            else None
+        )
         by_day = {day: rows.set_index("symbol") for day, rows in prices.groupby("date")}
         benchmark_close = benchmark.set_index("date")["close"]
         first_benchmark = float(benchmark_close.loc[research_days[0]])
@@ -513,7 +548,9 @@ class DailySignalStrategyService:
             )
             period = self._period(current, spec.candidate_refresh)
             if period != completed_period:
-                snapshot = self._candidate_snapshot(spec, current, features)
+                snapshot = self._candidate_snapshot(
+                    spec, current, features, factor_panel=factor_panel
+                )
                 if not snapshot.empty:
                     old_candidates = candidates
                     candidates = set(snapshot.loc[snapshot.selected, "symbol"])
@@ -574,12 +611,17 @@ class DailySignalStrategyService:
                 elif not skipped_candidate_updates or skipped_candidate_updates[-1] != period:
                     skipped_candidate_updates.append(period)
             next_day = research_days[index + 1] if index + 1 < len(research_days) else None
+            day_pos = day_positions.get(current)
             # Existing holdings always receive sell-rule evaluation.
             for symbol in sorted(holdings):
                 if symbol in pending_exits:
                     continue
                 matched, evidence = self._rules(
-                    spec.sell_rules, spec.sell_rule_mode, features[symbol], current
+                    spec.sell_rules,
+                    spec.sell_rule_mode,
+                    features[symbol],
+                    current,
+                    day_pos=day_pos,
                 )
                 if matched:
                     order = {
@@ -610,7 +652,11 @@ class DailySignalStrategyService:
             )
             for symbol in ranked_candidates:
                 matched, evidence = self._rules(
-                    spec.buy_rules, spec.buy_rule_mode, features[symbol], current
+                    spec.buy_rules,
+                    spec.buy_rule_mode,
+                    features[symbol],
+                    current,
+                    day_pos=day_pos,
                 )
                 if not matched:
                     active_buy_signals.discard(symbol)

@@ -46,6 +46,26 @@ class BacktestTaskManager:
         self.lock = Lock()
         self.inflight: set[str] = set()
         self.thread: Thread | None = None
+        self._dispatcher: Any = None
+
+    def attach_dispatcher(self, dispatcher: Any) -> None:
+        self._dispatcher = dispatcher
+
+    def available_capacity(self) -> int:
+        if self.task_type != "daily_signal" or self.stop.is_set():
+            return 0
+        with self.lock:
+            return max(0, self.max_workers - len(self.inflight))
+
+    def enqueue_task(self, task_id: str) -> bool:
+        if self.task_type != "daily_signal" or self.stop.is_set():
+            return False
+        with self.lock:
+            if len(self.inflight) >= self.max_workers or task_id in self.inflight:
+                return False
+            self.inflight.add(task_id)
+            self.executor.submit(self._run, task_id, None)
+            return True
 
     @staticmethod
     def _logical_type(task: dict[str, Any]) -> str:
@@ -74,7 +94,10 @@ class BacktestTaskManager:
                 spec=payload, message="等待执行",
             )
             if created:
-                self.dispatch()
+                if self._dispatcher is not None and self._dispatcher.is_running:
+                    self._dispatcher.notify()
+                else:
+                    self.dispatch()
             return {**self.get(task["task_id"]), "reused": not created}
         task = self.repository.create(storage_type, spec=payload, message="等待执行")
         task_id = task["task_id"]
@@ -128,6 +151,7 @@ class BacktestTaskManager:
     ) -> None:
         owner = uuid4().hex if self.task_type == "daily_signal" else None
         started = False
+        requeued_due_to_busy = False
 
         def progress(value: int, message: str) -> None:
             if owner:
@@ -163,6 +187,7 @@ class BacktestTaskManager:
             if owner and not started:
                 # The shared download/backtest slot is busy. The queued task
                 # remains durable and the bounded poller will try again.
+                requeued_due_to_busy = True
                 logger.info("daily signal task %s remains queued: %s", task_id, exc)
                 return
             logger.exception("%s task %s failed", self.task_type, task_id)
@@ -177,6 +202,11 @@ class BacktestTaskManager:
             if owner:
                 with self.lock:
                     self.inflight.discard(task_id)
+                if self._dispatcher is not None and self._dispatcher.is_running:
+                    if requeued_due_to_busy:
+                        self._dispatcher.request_retry()
+                    else:
+                        self._dispatcher.notify()
 
     def cancel(self, task_id: str) -> dict[str, Any]:
         if self.task_type != "daily_signal":

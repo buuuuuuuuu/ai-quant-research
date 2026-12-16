@@ -81,6 +81,63 @@ CORE_RELATIONS = (
 
 DATABASE_ACCESS_LOCK_TIMEOUT_SECONDS = 30.0
 
+FACTOR_SNAPSHOT_COLUMNS = (
+    "symbol",
+    "security_id",
+    "name",
+    "list_date",
+    "factor_value",
+    "report_period_end",
+    "report_type",
+    "published_at",
+    "availability_source",
+    "provider_source",
+    "source_batch_id",
+)
+
+
+class PointInTimeFactorPanel:
+    """In-memory Point-in-Time financial factor panel matching LocalDatabase.read_factor_snapshot()."""
+
+    def __init__(self, frame: pd.DataFrame) -> None:
+        self._by_factor: dict[str, pd.DataFrame] = {}
+        if frame.empty:
+            return
+        normalized = frame.copy()
+        normalized["report_period_end"] = pd.to_datetime(
+            normalized["report_period_end"]
+        ).dt.normalize()
+        normalized["published_at"] = pd.to_datetime(normalized["published_at"])
+        normalized["_list_date_ts"] = pd.to_datetime(normalized["list_date"]).dt.normalize()
+        normalized["_delist_date_ts"] = pd.to_datetime(normalized["delist_date"]).dt.normalize()
+        for metric_code, group in normalized.groupby("metric_code", sort=False):
+            self._by_factor[str(metric_code)] = group.reset_index(drop=True)
+
+    def snapshot(self, factor: str, as_of: Any) -> pd.DataFrame:
+        columns = list(FACTOR_SNAPSHOT_COLUMNS)
+        frame = self._by_factor.get(factor)
+        if frame is None or frame.empty:
+            return pd.DataFrame(columns=columns)
+        cutoff = pd.Timestamp(as_of)
+        if frame["published_at"].dt.tz is None and cutoff.tzinfo is not None:
+            cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+        cutoff_date = cutoff.normalize()
+        mask = (
+            (frame["published_at"] < cutoff)
+            & (frame["_list_date_ts"].isna() | (frame["_list_date_ts"] <= cutoff_date))
+            & (frame["_delist_date_ts"].isna() | (frame["_delist_date_ts"] >= cutoff_date))
+        )
+        selected = frame.loc[mask]
+        if selected.empty:
+            return pd.DataFrame(columns=columns)
+        ranked = (
+            selected.drop_duplicates(subset=["security_id"], keep="first")
+            .sort_values("symbol", kind="mergesort")
+            .reset_index(drop=True)
+        )
+        return ranked[columns].copy()
+
+
 _CONNECTION_LOCKS: dict[Path, InterProcessFileLock] = {}
 _CONNECTION_LOCKS_GUARD = Lock()
 
@@ -612,19 +669,7 @@ class LocalDatabase:
     def read_factor_snapshot(
         self, symbols: tuple[str, ...], factor: str, as_of: Any
     ) -> pd.DataFrame:
-        columns = [
-            "symbol",
-            "security_id",
-            "name",
-            "list_date",
-            "factor_value",
-            "report_period_end",
-            "report_type",
-            "published_at",
-            "availability_source",
-            "provider_source",
-            "source_batch_id",
-        ]
+        columns = list(FACTOR_SNAPSHOT_COLUMNS)
         if not self.path.is_file() or not symbols:
             return pd.DataFrame(columns=columns)
         cutoff = pd.Timestamp(as_of).to_pydatetime()
@@ -668,6 +713,52 @@ class LocalDatabase:
         frame["report_period_end"] = pd.to_datetime(frame["report_period_end"]).dt.normalize()
         frame["published_at"] = pd.to_datetime(frame["published_at"])
         return frame[columns]
+
+    def read_factor_panel(
+        self,
+        symbols: tuple[str, ...],
+        factors: tuple[str, ...],
+        max_as_of: Any,
+    ) -> PointInTimeFactorPanel:
+        """Load all published financial rows up to max_as_of in one read-only query.
+
+        The returned panel reproduces ``read_factor_snapshot()`` row-for-row for any
+        ``as_of <= max_as_of`` without re-acquiring the DuckDB lock per rebalance date.
+        """
+        unique_symbols = tuple(dict.fromkeys(symbols))
+        unique_factors = tuple(dict.fromkeys(factors))
+        if not self.path.is_file() or not unique_symbols or not unique_factors:
+            return PointInTimeFactorPanel(pd.DataFrame())
+        max_cutoff = pd.Timestamp(max_as_of).to_pydatetime()
+        sym_placeholders = ", ".join("?" for _ in unique_symbols)
+        fac_placeholders = ", ".join("?" for _ in unique_factors)
+        with self.connect(read_only=True) as connection:
+            frame = connection.execute(
+                f"""
+                SELECT metric.metric_code,
+                       security.symbol, security.security_id, security.name,
+                       security.list_date, security.delist_date,
+                       metric.metric_value AS factor_value,
+                       report.report_period_end, report.report_type,
+                       report.published_at, report.observed_at,
+                       report.availability_source, report.source AS provider_source,
+                       report.source_batch_id
+                FROM published_financial_report AS report
+                JOIN published_financial_metric AS metric
+                  ON metric.report_id = report.report_id
+                JOIN security_master AS security
+                  ON security.security_id = report.security_id
+                WHERE security.symbol IN ({sym_placeholders})
+                  AND metric.metric_code IN ({fac_placeholders})
+                  AND report.published_at < ?
+                ORDER BY metric.metric_code,
+                         report.report_period_end DESC,
+                         report.published_at DESC,
+                         report.observed_at DESC
+                """,
+                [*unique_symbols, *unique_factors, max_cutoff],
+            ).fetchdf()
+        return PointInTimeFactorPanel(frame)
 
     def read_backtest_prices(
         self, symbols: tuple[str, ...], start_date: Any, end_date: Any, adjustment: str

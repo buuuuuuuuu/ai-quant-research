@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from collections import defaultdict
 from threading import Lock
@@ -12,6 +13,47 @@ from typing import Any
 from ai_quant_assistant.config import Settings
 
 SESSION_COOKIE = "ai_quant_session"
+SCRYPT_PREFIX = "scrypt$"
+
+
+def hash_password(
+    password: str,
+    *,
+    salt: bytes | None = None,
+    n: int = 16_384,
+    r: int = 8,
+    p: int = 1,
+) -> str:
+    """Encode a password as a portable salted scrypt hash for AI_QUANT_WEB_PASSWORD."""
+    raw_salt = secrets.token_bytes(16) if salt is None else salt
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=raw_salt, n=n, r=r, p=p, dklen=32)
+    return f"{SCRYPT_PREFIX}{n}${r}${p}${raw_salt.hex()}${derived.hex()}"
+
+
+def _verify_password_secret(candidate: str, configured: str) -> bool:
+    if configured.startswith(SCRYPT_PREFIX):
+        parts = configured.split("$")
+        if len(parts) != 6:
+            return False
+        _, n_raw, r_raw, p_raw, salt_hex, expected_hex = parts
+        try:
+            n, r, p = int(n_raw), int(r_raw), int(p_raw)
+            salt = bytes.fromhex(salt_hex)
+            expected = bytes.fromhex(expected_hex)
+            if n < 2 or (n & (n - 1)) != 0 or r < 1 or p < 1 or not salt or not expected:
+                return False
+            actual = hashlib.scrypt(
+                candidate.encode("utf-8"),
+                salt=salt,
+                n=n,
+                r=r,
+                p=p,
+                dklen=len(expected),
+            )
+        except (TypeError, ValueError):
+            return False
+        return hmac.compare_digest(actual, expected)
+    return hmac.compare_digest(candidate.encode("utf-8"), configured.encode("utf-8"))
 
 
 class WebAuthenticator:
@@ -27,7 +69,7 @@ class WebAuthenticator:
 
     def verify_credentials(self, username: str, password: str) -> bool:
         valid_user = hmac.compare_digest(username.encode(), self.settings.web_username.encode())
-        valid_password = hmac.compare_digest(password.encode(), self.settings.web_password.encode())
+        valid_password = _verify_password_secret(password, self.settings.web_password)
         return valid_user and valid_password
 
     def allow_attempt(self, remote_host: str) -> bool:

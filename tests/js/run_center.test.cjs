@@ -5,10 +5,13 @@ const vm = require("node:vm");
 const path = require("node:path");
 const ui = require("../../src/ai_quant_assistant/web/static/run-center.js");
 const shell = require("../../src/ai_quant_assistant/web/static/app-shell.js");
-const code = readFileSync(
-  path.join(__dirname, "../../src/ai_quant_assistant/web/static/run-center.js"),
-  "utf8",
-);
+const staticDir = path.join(__dirname, "../../src/ai_quant_assistant/web/static");
+const helperCodes = [
+  "run-center-format.js",
+  "run-center-forms.js",
+  "run-center-views.js",
+].map((name) => readFileSync(path.join(staticDir, name), "utf8"));
+const code = readFileSync(path.join(staticDir, "run-center.js"), "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const row = (id) => ({
   label: "财务因子回测",
@@ -96,6 +99,7 @@ function harness(
   });
   if (options.catalog)
     element("center-catalog").textContent = JSON.stringify(options.catalog);
+  for (const helperCode of helperCodes) vm.runInContext(helperCode, context);
   vm.runInContext(code, context);
   return {
     context,

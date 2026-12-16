@@ -1,0 +1,263 @@
+/* The terminal uses one palette and geometry in both themes. */
+:root {
+  --sidebar-width:206px; --topbar-height:60px; --content-max:1580px;
+  --ink:#141c2d; --muted:#606f86; --cream:#f4f7fc; --paper:#fff;
+  --line:#dae2ee; --line-soft:#e9eef5; --surface:#f4f7fc;
+  --accent:#1557ea; --action:#1458f6; --tint:#e8f0ff; --ui-focus:#4586ff;
+  --rise:#da2d45; --fall:#008663; --ui-radius:12px;
+  --forest:var(--ink); --green:var(--accent); --green-deep:var(--action);
+  --mint:var(--tint); --red:var(--rise);
+}
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --ink:#f0f4fa; --muted:#a2b0c6; --cream:#0d1118; --paper:#161c26;
+  --line:#303a4b; --line-soft:#252f3e; --surface:#1d2533;
+  --accent:#80adff; --action:#2967ec; --tint:#223657;
+  --rise:#ff7681; --fall:#4bddaf;
+}
+body:has(.app-sidebar) { --col-pad:clamp(16px,1.55vw,30px); font-variant-numeric:tabular-nums }
+body:has(.app-sidebar)>main { padding-top:20px }
+.app-topbar { background:var(--paper); padding:0 22px 0 0; gap:16px; white-space:nowrap; color:var(--muted) }
+.app-topbar .app-brand { height:100%; width:var(--sidebar-width); padding-left:26px; font-size:26px; font-weight:800; color:var(--ink); border-right:1px solid var(--line) }
+.app-brand svg, .zt-run svg { color:var(--action) }
+.app-topbar button,#nav-toggle,.zt-home button { font:inherit; padding:0; margin:0; color:inherit; background:none; border:none; border-radius:6px; min-height:34px; cursor:pointer; box-shadow:none }
+.app-topbar button,#nav-toggle { display:inline-flex; align-items:center; justify-content:center; width:34px; font-size:19px; color:var(--ink) }
+.app-topbar button:hover,#nav-toggle:hover,.zt-home button:hover { background:var(--surface); color:var(--accent) }
+.zt-crumb { font-size:13px }
+.zt-crumb b { color:var(--ink); font-weight:600 }
+#zt-search { width:clamp(230px,27vw,480px); margin-inline:auto; border:1px solid var(--line); background:var(--surface); color:var(--muted); gap:10px; padding-inline:12px; font-size:14px; border-radius:9px }
+#zt-search kbd { margin-left:auto; border:1px solid var(--line); padding:1px 5px; border-radius:4px; font:12px system-ui; background:var(--paper) }
+.app-topbar .app-topbar-shortcut { color:var(--accent); font-size:14px; border:0; border-left:1px solid var(--line); border-radius:0; padding:3px 0 3px 18px; text-decoration:none }
+.app-topbar .app-topbar-shortcut:hover { background:transparent; text-decoration:underline }
+.zt-local { font-size:13px; color:var(--ink) }
+.zt-local:before { content:""; display:inline-block; width:8px; height:8px; background:#22b28a; margin-right:7px; border-radius:50% }
+:root:not([data-theme=dark]) .sun, [data-theme=dark] .moon { display:none }
+#zt-command { width:min(520px,92vw); background:var(--paper); color:var(--ink); padding:18px; max-height:78vh }
+#zt-command form,.nav-footer form { display:flex; align-items:center; gap:10px }
+#zt-command input { flex:1; min-width:0 }
+#zt-matches { margin-top:10px }
+#zt-matches a { display:block; padding:9px 12px; color:inherit; border-radius:6px; text-decoration:none }
+#zt-matches a:hover,#zt-matches a:focus { color:var(--accent); background:var(--tint) }
+.app-sidebar { background:var(--paper); color:var(--ink); border-right:1px solid var(--line); padding:20px 10px 12px; gap:4px; box-shadow:none }
+.app-sidebar .nav-caption { color:var(--muted); letter-spacing:.03em; font-size:12px; margin:18px 10px 4px }
+.app-sidebar>a { color:var(--ink); padding:9px 10px; font-size:15px; gap:12px; min-height:42px }
+.app-sidebar>a:hover,.app-sidebar>a[aria-current=page] { color:var(--accent); background:var(--tint); border-color:transparent }
+.app-sidebar>a[aria-current=page]:before { display:none }
+.app-sidebar>a .app-nav-glyph,.app-sidebar>a[aria-current=page] .app-nav-glyph { color:inherit; background:transparent }
+.app-nav-glyph svg { width:20px; height:20px; stroke-width:1.45 }
+.nav-footer { border-color:var(--line); padding:10px 6px 0 }
+.nav-footer a,.nav-footer button { color:var(--muted); font-size:12px }
+.nav-footer button { margin-left:auto; padding:6px 0; width:auto; border:none; white-space:nowrap }
+.nav-footer a:hover,.nav-footer button:hover { color:var(--accent); background:var(--tint) }
+.zt-avatar { background:var(--action); color:white; width:30px; height:30px; display:grid; place-items:center; border-radius:50%; flex:none }
+@media(min-width:1101px) {
+  .zt-compact { --sidebar-width:70px }
+  .zt-compact .app-topbar .app-brand { padding:0; justify-content:center; gap:0; font-size:0 }
+  .zt-compact .app-sidebar>a { font-size:0; gap:0; justify-content:center }
+  .zt-compact .app-sidebar .nav-caption,.zt-compact .nav-footer { display:none }
+}
+.zt-heading.page-heading { display:flex; align-items:center; gap:18px; border:0; padding:0; margin-bottom:15px }
+.zt-heading h1 { font-size:29px; font-weight:750 }
+.zt-heading time { color:var(--muted); font-size:14px }
+.zt-heading div { display:flex; gap:12px; margin-left:auto }
+.zt-heading a { background:var(--paper); border:1px solid var(--line); color:var(--ink); padding:9px 17px; border-radius:9px; font-weight:600; text-decoration:none }
+.zt-heading a:last-child { background:var(--action); color:#fff; border-color:var(--action) }
+.zt-heading a:hover { box-shadow:0 2px 8px #185de427 }
+.zt-home,.zt-split { display:grid; gap:16px; grid-template-columns:minmax(0,1fr) }
+.zt-box { min-width:0; padding:0; margin:0; border:1px solid var(--line); border-radius:12px; background:var(--paper); overflow:hidden }
+.zt-home a { color:var(--accent); font-weight:500; text-decoration:none }
+.zt-home a:hover { text-decoration:underline }
+#zt-quotes { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:10px 0 }
+#zt-quotes button { display:flex; align-items:center; justify-content:space-between; text-align:left; padding:3px 7%; border-radius:0; position:relative; color:var(--ink); gap:4px }
+#zt-quotes button+button { border-left:1px solid var(--line) }
+#zt-quotes button[aria-pressed=true]:after { content:""; position:absolute; bottom:-10px; left:7%; width:40px; height:3px; background:var(--action) }
+#zt-quotes button:focus-visible { outline-offset:-3px }
+#zt-quotes b { font-size:14px }
+#zt-quotes strong { display:block; font:700 clamp(21px,1.8vw,32px)/1.4 Arial,sans-serif; letter-spacing:-.03em }
+#zt-quotes small { display:block; white-space:nowrap; font-size:14px; font-weight:550 }
+#zt-quotes time { font-size:11px; color:var(--muted); font-weight:400; margin-left:3px }
+#zt-quotes button>span+span { width:41%; min-width:0 }
+.zt-spark { width:100%; height:40px; vertical-align:middle }
+.zt-split { grid-template-columns:minmax(0,2fr) minmax(322px,1fr) }
+.zt-row { display:flex; align-items:center; min-height:56px; gap:14px; margin:0 17px; border-bottom:1px solid var(--line-soft) }
+.zt-row h2 { color:var(--ink); margin:0; font-size:18px; font-weight:700; white-space:nowrap }
+.zt-row a,#zt-periods { margin-left:auto }
+#zt-instrument { width:auto; min-height:32px; padding:4px 9px; font-size:13px; border-radius:7px; color:var(--ink); background:var(--paper); border:1px solid var(--line) }
+#zt-periods { display:flex; gap:clamp(6px,1.3vw,26px); white-space:nowrap; color:var(--muted) }
+#zt-periods button { min-height:45px; border-radius:0; border-bottom:3px solid transparent; padding-top:4px }
+#zt-periods [aria-pressed=true] { color:var(--accent); font-weight:650; border-bottom-color:currentColor }
+#zt-expand { font-size:24px; min-width:30px }
+#zt-trend.expanded { position:fixed; inset:2vh 2vw; z-index:80; box-shadow:0 0 0 100vmax #0009; overflow:auto }
+#zt-trend.expanded .workbench-time-plot { height:calc(94dvh - 200px) }
+#zt-price { display:flex; align-items:baseline; gap:14px; padding:12px 18px 6px; flex-wrap:wrap }
+#zt-price strong { font:700 32px/1.25 Arial,sans-serif; letter-spacing:-.03em }
+#zt-price b { font-size:16px }
+#zt-price small { color:var(--muted); margin-left:auto; font-size:11px }
+#zt-chart { margin:0; padding:0 12px 8px; display:flex; flex-wrap:wrap; gap:3px 10px; align-items:center; font-size:12px; color:var(--muted); background:transparent; border:0 }
+#zt-chart .zt-hint {
+  position:absolute; z-index:4; pointer-events:none; max-width:100%; font-size:12px; padding:6px 10px;
+  border:1px solid var(--line); border-radius:7px; color:var(--ink); background:var(--paper); box-shadow:0 3px 14px #14254f22;
+}
+#zt-chart .workbench-time-plot { position:relative; width:100%; height:clamp(232px,27vh,360px); min-width:0 }
+#zt-chart output { order:1; padding:2px 6px; color:var(--ink); font-size:13px; font-weight:550 }
+#zt-chart small { order:3; flex:1 0 100%; padding-left:6px; font-size:11px }
+#zt-chart a { order:2; font-size:10px; margin-left:auto; color:var(--muted) }
+.zt-home .zt-empty { width:100%; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:12px; min-height:130px; color:var(--muted) }
+#zt-chart .zt-empty { min-height:235px }
+.zt-home .rise,#zt-replay .rise { color:var(--rise) }
+.zt-home .fall,#zt-replay .fall { color:var(--fall) }
+.zt-stock,.zt-run { display:grid; align-items:center; text-align:right; padding:0 16px; gap:8px }
+.zt-stock { grid-template-columns:1.2fr 1fr .85fr }
+.zt-run { grid-template-columns:1.3fr 1.85fr 1fr 1.1fr .9fr 1fr 1fr }
+.zt-home :is(.zt-stock,.zt-run)>:first-child,.zt-run>:nth-child(2) { text-align:left }
+.zt-home div:is(.zt-stock,.zt-run) { background:var(--surface); min-height:34px; color:var(--muted); font-size:12px; font-weight:550 }
+.zt-home a:is(.zt-stock,.zt-run) { font-weight:600; min-height:51px; color:var(--ink); border-top:1px solid var(--line-soft); font-size:15px }
+.zt-home a:is(.zt-stock,.zt-run):hover { background:var(--surface); text-decoration:none }
+.zt-stock small { display:block; font-size:11px; color:var(--muted); font-weight:400 }
+.zt-home a.zt-run { font-size:14px; font-weight:550; min-height:48px }
+.zt-run>:first-child { display:flex; align-items:center; gap:9px }
+.zt-run>:nth-child(2) { font-size:13px; font-weight:400 }
+a.zt-run>:nth-last-child(-n+2) { color:var(--accent) }
+.zt-run .zt-spark { width:85px; height:28px }
+.zt-extra { margin-block:22px; color:var(--muted) }
+.zt-extra summary { cursor:pointer; padding:8px 0 }
+/* Shared form, navigation and report surfaces. */
+body:has(.app-sidebar) :is(.eyebrow,.muted,.nav-caption,footer,.entry-card p) { color:var(--muted) }
+body:has(.app-sidebar) :is(fieldset,.table-shell,dialog,.center-filters,.daily-action-bar,.entry-card,.center-actions button:not(#center-submit),.secondary-button,.center-pages button,.section-links a,input:not([type=checkbox]):not([type=radio]),select,textarea) { background:var(--paper); color:var(--ink); border-color:var(--line) }
+body:has(.app-sidebar) :is(label,legend,.entry-card h2) { color:var(--ink) }
+body:has(.app-sidebar) :is(.section-links a[aria-current=page],.primary-button,.market-pages a[aria-current=page],#center-history .center-filters button,.daily-action-bar #center-submit:not(:disabled)) { background:var(--action); color:white; border-color:var(--action) }
+body:has(.app-sidebar) :is(th,.page-notice,.market-badge,.metric-strip article,.entry-card:hover,tbody tr:hover) { background:var(--surface); color:var(--ink); border-color:var(--line) }
+body:has(.app-sidebar) td { border-color:var(--line-soft) }
+body:has(.app-sidebar) .entry-card small { color:var(--accent) }
+body:has(.app-sidebar) .market-watch-row a[aria-current=page] { background:var(--tint); box-shadow:inset 3px 0 var(--accent) }
+body:has(.app-sidebar) .market-tabs button[aria-selected=true] { background:var(--tint); border-color:var(--action); color:var(--accent) }
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(article,aside,details,summary,fieldset,legend,table,tr,td,pre,code,button,a,label,h1,h2,h3,h4,p,small,dt,dd,li,span,strong,b,output,div,section,nav,form) {
+  border-color:var(--line);
+}
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(article,aside,details,fieldset,table,tbody,tr,td,pre,code,.market-pages,.market-main,.market-tabs,.market-watchlist,.market-watch-row a,.daily-result-layout,.entry-card,.term-card,.daily-action-bar,.strategy-summary,.center-meta div,.daily-nav-panel,.nav-selected-card,.daily-progress,.daily-templates,.daily-mode,.daily-config-summary,.preflight-summary,.center-params div,.submitted-task,.workbench-time-chart,.chart,.chart-panel,.trust-summary,.fund-observation,.fund-field,.gold-card,.market-panel,.stock-card,.market-range-bar,.market-tabs button,.market-watch-row button) {
+  background-color:var(--paper); color:var(--ink)
+}
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(h1,h2,h3,h4,h5,strong,b,dt,dd,li,summary,label,legend,td) { color:var(--ink) }
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(small,p,.muted,.eyebrow,.market-badge,.term-unknown) { color:var(--muted) }
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(button:not(.primary-button),.nav-selected-card div,.daily-progress a,.market-watch-row a:hover,.metric-strip article,.workbench-time-chart output,.center-meta,.daily-account-table,.center-params,.daily-mode button,.daily-progress,.center-actions a) { background:var(--surface); color:var(--ink); border-color:var(--line) }
+html[data-theme=dark] body main:not(:has(.zt-home)) :is([aria-pressed=true],[aria-selected=true],a[aria-current=page],a[aria-current=step],button:hover:not(:disabled)) { background:var(--tint); color:var(--accent); border-color:var(--accent) }
+html[data-theme=dark] body main:not(:has(.zt-home)) :is(.error-message,.negative,.blocked) { color:var(--rise); background:#361f29 }
+html[data-theme=dark] body main:not(:has(.zt-home)) .positive { color:var(--fall) }
+html[data-theme=dark] body main:not(:has(.zt-home)) a:not([class]):not([aria-current]) { color:var(--accent) }
+html[data-theme=dark] .zt-extra :is(.table-shell,.panel,.entry-card) { background:var(--paper); color:var(--ink) }
+@media(max-width:1100px) {
+  .app-topbar { padding:0 12px; gap:10px }
+  .app-topbar .app-brand { padding:0; border:none; width:auto; font-size:22px }
+  #nav-toggle { order:-1 }
+  .zt-crumb { display:none }
+  #zt-quotes time { display:block; margin:0 }
+  #zt-quotes button { padding-inline:8% }
+  #zt-quotes button>span+span { width:37% }
+  .zt-row { gap:8px; margin-inline:12px }
+  .zt-run { grid-template-columns:1.4fr 1.9fr 1fr 1fr .85fr .9fr }
+  .zt-run>:nth-child(6) { display:none }
+}
+@media(max-width:960px) {
+  .zt-split { grid-template-columns:minmax(0,1fr) }
+  #zt-stocks { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  #zt-stocks div.zt-stock { display:none }
+  .zt-home .zt-stock { border-right:1px solid var(--line-soft); padding:8px 13px; font-size:14px }
+  .zt-run { grid-template-columns:1.45fr 1fr 1fr .95fr 1fr }
+  .zt-run>:nth-child(2) { display:none }
+}
+@media(max-width:710px) {
+  .zt-local,#zt-search span,#zt-search kbd,.zt-heading time { display:none }
+  #zt-search { width:36px; background:none; padding:0; margin-right:0; border:none }
+  .app-topbar .app-topbar-shortcut { display:block!important; padding-left:10px }
+  .app-topbar-shortcut span { display:none }
+  .app-topbar { gap:6px }
+  .app-brand svg { width:30px }
+  .app-topbar .app-brand { font-size:20px }
+  .zt-heading.page-heading { gap:5px; margin-bottom:12px }
+  .zt-heading h1 { font-size:21px; white-space:nowrap }
+  .zt-heading div { gap:6px }
+  .zt-heading a { font-size:12px; padding:8px; white-space:nowrap }
+  .zt-home,.zt-split { gap:12px }
+  #zt-quotes { grid-template-columns:repeat(2,minmax(0,1fr)); padding:0 }
+  #zt-quotes button { padding:10px; border-radius:0 }
+  #zt-quotes button:nth-child(odd) { border-left:0 }
+  #zt-quotes button:nth-child(n+3) { border-top:1px solid var(--line) }
+  #zt-quotes button[aria-pressed=true] { background:var(--tint) }
+  #zt-quotes button[aria-pressed=true]:after { display:none }
+  #zt-quotes b,#zt-quotes small { font-size:12px }
+  #zt-quotes time { font-size:10px }
+  #zt-stocks { display:block }
+  .zt-row { flex-wrap:wrap; padding-top:6px }
+  .zt-row h2 { font-size:16px }
+  #zt-expand { margin-left:auto }
+  #zt-periods { order:4; width:100%; justify-content:space-between; font-size:13px }
+  #zt-periods button { min-height:36px }
+  #zt-price { gap:4px 14px; padding:8px 12px }
+  #zt-price small { flex-basis:100% }
+  #zt-price strong { font-size:26px }
+  #zt-price b { font-size:14px }
+  #zt-chart { padding:0 6px 8px }
+  #zt-chart small { font-size:10px }
+  #zt-chart a { order:4; padding-left:6px; margin:0 }
+  .zt-home div.zt-run,.zt-run>:nth-child(4),.zt-run>:nth-child(5),.zt-run>:last-child { display:none }
+  .zt-home a.zt-run { grid-template-columns:1fr auto 20%; padding:12px; gap:5px; font-size:13px }
+  .zt-run>:nth-child(6),.zt-run>:nth-child(2) { display:block }
+  .zt-run>:nth-child(2) { grid-column:1/4; grid-row:2; color:var(--muted); font-size:11px }
+  .zt-run>:nth-child(3):before { content:"累计 "; font-size:11px }
+  .zt-run .zt-spark { width:100% }
+}
+#zt-replay { margin-block:14px 24px; color:var(--ink) }
+#zt-replay small { color:var(--muted) }
+#zt-replay .zt-row h2 { margin:0; font-size:17px }
+.zt-metrics { display:grid; grid-template-columns:repeat(6,1fr); padding:15px 0; margin-bottom:14px }
+.zt-metrics div { padding-inline:clamp(8px,1.5vw,28px); border-left:1px solid var(--line-soft) }
+.zt-box.zt-curve { overflow:visible }
+body:has(.app-sidebar) .metric-strip :is(button,span,strong,small) { color:var(--ink) }
+body:has(.app-sidebar) :is(.coverage-list span,.entry-card-type) { color:var(--accent); background:var(--tint) }
+body:has(.app-sidebar) #center-copy-form legend { color:var(--ink) }
+.zt-metrics div:first-child { border:none }
+.zt-metrics span { color:var(--muted); font-size:13px }
+.zt-metrics b { display:block; font:700 clamp(18px,1.7vw,29px)/1.5 Arial,sans-serif; letter-spacing:-.02em }
+.zt-replay-grid { display:grid; grid-template-columns:minmax(0,2.45fr) minmax(280px,1fr); gap:14px; margin-bottom:8px }
+.zt-curve .zt-row > span { display:flex; align-items:center; font-size:12px; gap:7px }
+.zt-curve .zt-row > span:before { content:""; display:block; width:20px; height:3px; background:#3575ff }
+.zt-curve .zt-row > span+span:before { background:#8997ac }
+#zt-replay .workbench-time-chart { padding:6px 12px; margin:0; border:0; font-size:11px }
+#zt-replay .workbench-time-plot { height:240px }
+#zt-dd .workbench-time-plot { height:104px }
+#zt-replay #zt-dd :is(small,a) { display:none }
+#zt-replay .workbench-time-chart output { font-size:12px; padding:3px; background:none; color:var(--ink) }
+#zt-replay .zt-slider { display:flex; padding:0 15px; font-size:12px; align-items:center; gap:10px }
+#zt-replay .zt-slider input { flex:1; padding:0; accent-color:var(--action) }
+#zt-replay .zt-review button { font-size:20px; background:var(--surface); color:var(--ink); min-width:34px; border:1px solid var(--line); border-radius:7px }
+.zt-review button:first-of-type { margin-left:auto }
+#center-nav-day { padding:15px 18px; max-height:470px; overflow:auto }
+#center-nav-day strong { font-size:21px }
+#center-nav-day dl div { display:flex; justify-content:space-between; gap:6px; margin-block:11px }
+#center-nav-day dt { color:var(--muted) }
+#center-nav-day dd { margin:0; font-weight:600; text-align:right }
+#center-nav-day h3 { font-size:16px; border-top:1px solid var(--line); padding-top:14px }
+#center-nav-day p { padding:8px 10px; border-radius:8px; background:var(--surface) }
+body:has(#center-detail:not([hidden])) :is(#center-page-description,.page-heading .eyebrow) { display:none }
+body:has(#center-detail:not([hidden])) .page-heading { margin:0 auto 10px; border:0; padding:0 }
+body:has(.app-sidebar) #center-detail { background:transparent; border:0; padding:0 }
+#center-detail-actions a { display:inline-block; padding:7px 12px; background:var(--paper); border:1px solid var(--line); border-radius:8px; text-decoration:none; color:var(--accent) }
+@media(max-width:910px) {
+  .zt-metrics { grid-template-columns:repeat(3,1fr); row-gap:12px }
+  .zt-replay-grid { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:540px) {
+  .zt-metrics span { font-size:11px }
+  .zt-metrics b { font-size:16px }
+  #zt-replay .zt-row { gap:8px; margin:0 10px }
+  .zt-curve .zt-row > span:before { width:10px }
+}
+.chart-legend .strategy-dot:before { background:#3575ff }
+.chart-legend .benchmark-dot:before { background:#8997ac }
+#watch { scroll-margin-top:calc(var(--topbar-height) + 12px) }
+@media(max-width:960px) {
+  #zt-stocks:has(a)::before {
+    content:"未复权收盘价 · 涨跌幅与上一条记录比较";
+    grid-column:1/-1; padding:6px 12px; color:var(--muted); font-size:11px;
+  }
+}

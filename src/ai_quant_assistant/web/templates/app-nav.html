@@ -2,17 +2,38 @@
 <link rel="stylesheet" href="/assets/ui-foundation.css?v={{ asset_version }}">
 <script src="/assets/app-shell.js?v={{ asset_version }}" defer></script>
 <a class="skip-link" href="#page-content">跳至内容</a>
-<header class="app-topbar"><button id="nav-toggle" type="button" aria-controls="app-navigation" aria-expanded="false" aria-label="打开导航">☰ <span>菜单</span></button><a class="app-brand" href="/"><span class="app-logo" aria-hidden="true">澄</span><span>澄明 <small>研究工作台</small></span></a><span class="app-user" aria-label="当前用户">{{ username }}</span><a class="app-topbar-shortcut" href="/research/copilot">AI 研究助手 <span aria-hidden="true">↗</span></a></header>
+<link rel="stylesheet" href="/assets/terminal.css?v={{ asset_version }}">
+<header class="app-topbar">
+  <a class="app-brand" href="/" aria-label="涨停首页"><svg width="38" height="28" viewBox="0 0 38 28" aria-hidden="true"><path d="M4 23L16 11M21 17L34 4" stroke="currentColor" stroke-width="7" stroke-linecap="round"/></svg>涨停</a>
+  <button id="nav-toggle" type="button" aria-controls="app-navigation" aria-expanded="false" aria-label="打开导航">☰</button>
+  <span class="zt-crumb">工作空间　/　<b id="zt-section">工作台</b></span>
+  <button id="zt-search" type="button" aria-label="搜索股票或功能"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6"/><path d="M13 13l5 5"/></svg><span>搜索股票或功能</span><kbd>Ctrl K</kbd></button>
+  <span class="zt-local">本地数据</span>
+  <button type="button" id="zt-theme" aria-label="切换深色主题"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path class="moon" d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></svg></button>
+  <a class="app-topbar-shortcut" href="/research/copilot">✦ AI<span> 研究助手</span></a>
+</header>
+<dialog id="zt-command" aria-label="快速搜索">
+  <form method="dialog"><input type="search" maxlength="120" aria-label="股票名称、代码或功能" placeholder="输入股票名称、代码或功能" autocomplete="off"><button>关闭</button></form>
+  <div id="zt-matches" aria-live="polite"></div>
+</dialog>
 <button id="nav-backdrop" type="button" hidden aria-label="关闭导航"></button>
 <nav id="app-navigation" class="app-sidebar" aria-label="主导航">
-  <p class="nav-caption">工作空间</p>
-  <a href="/" data-nav="overview"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.6" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="2.6" y="9" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="9" width="4.4" height="4.4" rx="1.1"/></svg></span>总览</a>
-  <a href="/data" data-nav="data"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="3.8" rx="4.9" ry="1.8"/><path d="M3.1 3.8v8.4c0 1 2.2 1.8 4.9 1.8s4.9-.8 4.9-1.8V3.8"/><path d="M3.1 8c0 1 2.2 1.8 4.9 1.8s4.9-.8 4.9-1.8"/></svg></span>数据与股票池</a>
+  <a href="/" data-nav="overview"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.6" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="2.6" y="9" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="9" width="4.4" height="4.4" rx="1.1"/></svg></span>工作台</a>
+  <p class="nav-caption">市场观察</p>
+  <a href="/#watch" data-nav="watch"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 1.5l2.7 5.4 6 .9-4.4 4.2 1.1 6-5.4-2.9L4.6 18l1-6-4.3-4.2 6-.9Z"/></svg></span>自选行情</a>
   <a href="/market/index-funds" data-nav="market"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 12.9h11.2"/><path d="M4.3 12.9V9.2"/><path d="M8 12.9V4.2"/><path d="M11.7 12.9v-2.4"/></svg></span>指数基金规模</a>
   <a href="/market/national-team" data-nav="national-team"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.3l5 2v4.1c0 2.9-2.1 4.6-5 5.4-2.9-.8-5-2.5-5-5.4V4.3z"/></svg></span>国家队看板</a>
   <a href="/market/gold" data-nav="gold"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 11.6l3.5-3.5 2.5 2.1 4.1-5.2"/><path d="M9.4 4.9h3.3v3.3"/></svg></span>黄金走势</a>
+  <a href="/market/heat" data-nav="heat"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 2C14 5 16 9 16 12a6 6 0 1 1-12 0c0-2 1-4 3-6 0 2 1 3 2 3 1-2 2-4 1-7Z"/><path d="M8 17c-2-3 1-4 2-6 2 2 3 4 2 6"/></svg></span>市场热度</a>
+  <p class="nav-caption">策略研究</p>
   <a href="/research" data-nav="research"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7.1" cy="7.1" r="4.1"/><path d="M10.2 10.2l3.1 3.1"/></svg></span>研究中心</a>
   <a href="/backtests" data-nav="backtests"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.1 8a4.9 4.9 0 1 0 1.5-3.5"/><path d="M2.9 2.4v3.1h3.1"/><path d="M8 5.6V8l2.1 1.3"/></svg></span>回测中心</a>
+  <a href="/backtests/factors" data-nav="lab"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M7 2h6M8 2v6L2 18h16L12 8V2M5 13h10"/></svg></span>因子实验室</a>
+  <p class="nav-caption">数据管理</p>
+  <a href="/data" data-nav="data"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="3.8" rx="4.9" ry="1.8"/><path d="M3.1 3.8v8.4c0 1 2.2 1.8 4.9 1.8s4.9-.8 4.9-1.8V3.8"/><path d="M3.1 8c0 1 2.2 1.8 4.9 1.8s4.9-.8 4.9-1.8"/></svg></span>数据与股票池</a>
   <a href="/system" data-nav="system"><span class="app-nav-glyph" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.8 5.3h10.4M2.8 10.7h10.4"/><circle cx="6.2" cy="5.3" r="1.7"/><circle cx="9.9" cy="10.7" r="1.7"/></svg></span>系统管理</a>
-  <div class="nav-footer"><p class="nav-caption">快捷入口</p><a href="/research/copilot">AI 研究助手</a><a href="/docs">API 文档</a><form method="post" action="/logout"><button type="submit">退出登录</button></form><small>本地研究 · 证据可追溯</small></div>
+  <div class="nav-footer">
+    <a href="/docs">API 文档 ↗</a>
+    <form method="post" action="/logout"><span class="zt-avatar">Z</span><strong>{{ username }}</strong><button type="submit">退出登录</button></form>
+  </div>
 </nav>

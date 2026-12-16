@@ -59,7 +59,7 @@ def test_workbench_home_and_static_assets_are_served(tmp_path) -> None:
         metadata = client.get("/api")
 
     assert home.status_code == 200
-    assert "澄明 · A 股研究工作台" in home.text
+    assert "涨停 · A 股研究工作台" in home.text
     assert "配置财务因子回测" in home.text
     assert "AI RESEARCH COPILOT" in home.text
     assert "股票池管理" in home.text

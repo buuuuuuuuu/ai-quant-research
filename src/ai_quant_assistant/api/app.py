@@ -29,6 +29,7 @@ from ai_quant_assistant.api.backtest_tasks import BacktestTaskManager
 from ai_quant_assistant.api.gold_routes import gold_router
 from ai_quant_assistant.api.managed_stock_routes import managed_stock_router
 from ai_quant_assistant.api.managed_stock_tasks import ManagedStockTaskManager
+from ai_quant_assistant.api.market_heat_routes import heat_router
 from ai_quant_assistant.api.operations_tasks import OperationsTaskManager
 from ai_quant_assistant.api.research_data_routes import research_data_router
 from ai_quant_assistant.api.run_center_routes import run_center_router
@@ -69,6 +70,7 @@ from ai_quant_assistant.api.schemas import (
 )
 from ai_quant_assistant.api.security_master_tasks import SecurityMasterTaskManager
 from ai_quant_assistant.api.stock_pool_tasks import StockPoolSyncTaskManager
+from ai_quant_assistant.api.terminal import terminal_router
 from ai_quant_assistant.config import Settings
 from ai_quant_assistant.documents import (
     DocumentEventService,
@@ -336,6 +338,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     )
     app.include_router(managed_stock_router(managed_stock_tasks, resolved_settings.web_username))
+    app.include_router(terminal_router(
+        database, resolved_settings.cache_dir, run_repository, daily_signal_repository
+    ))
+    app.include_router(heat_router(resolved_settings.cache_dir, templates, asset_version, resolved_settings.web_username))
     app.include_router(gold_router(
         resolved_settings.cache_dir, templates, asset_version, resolved_settings.web_username
     ))

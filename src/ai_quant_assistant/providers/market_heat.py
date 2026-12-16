@@ -1,0 +1,349 @@
+"""Explicit after-close snapshot with independent quote and benchmark fallbacks. No backfilling from today's membership."""
+
+import logging
+import math
+import re
+from datetime import datetime
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo
+
+from curl_cffi import requests
+
+log = logging.getLogger(__name__)
+DATA_CENTER = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+TENCENT = "https://qt.gtimg.cn/q=sh000300"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+BASE = "https://push2.eastmoney.com/api/qt/clist/get"
+STOCKS = "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048"
+TOKEN = "bd1d9ddb04089700cf9c27f6f7426281"
+
+
+FEED_ERRORS = (KeyError, TypeError, AttributeError, IndexError, ValueError, OverflowError, OSError)
+
+
+class FeedError(ValueError):
+    pass
+
+
+class TemporaryFeedError(FeedError):
+    """A transport or server error that may clear on a second attempt."""
+
+
+def _reason(exc):
+    return str(exc) if isinstance(exc, FeedError) else "数据格式异常"
+
+
+def _number(value):
+    if value in (None, "", "-", "--"):
+        return None
+    result = float(value)
+    if not math.isfinite(result):
+        raise FeedError("行情数值无效")
+    return result
+
+
+class HeatFeed:
+    def __init__(self, now=None):
+        self.now = now or datetime.now(SHANGHAI)
+        self.day = self.now.date().isoformat()
+        self.deadline = monotonic() + 240
+
+    def _response(self, url, params=None, body=None):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise FeedError("已达到采集时限")
+        referer = {
+            DATA_CENTER: "https://data.eastmoney.com/",
+            TENCENT: "https://gu.qq.com/",
+        }.get(url, "https://quote.eastmoney.com/")
+        try:
+            response = requests.request(
+                "POST" if body else "GET",
+                url,
+                params=params,
+                json=body,
+                timeout=min(12, remaining),
+                impersonate="chrome",
+                headers={"Referer": referer},
+            )
+        except requests.exceptions.Timeout as exc:
+            raise TemporaryFeedError("请求超时") from exc
+        except requests.RequestsError as exc:
+            raise TemporaryFeedError("连接失败") from exc
+        if response.status_code in {500, 502, 503, 504}:
+            raise TemporaryFeedError(f"HTTP {response.status_code}")
+        if response.status_code != 200:
+            raise FeedError(f"HTTP {response.status_code}")
+        return response
+
+    def request(self, url, params=None, body=None):
+        response = self._response(url, params, body)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise FeedError("返回内容不是 JSON") from exc
+        key = "result" if url == DATA_CENTER else "data"
+        if not isinstance(payload, dict) or key not in payload:
+            raise FeedError("返回格式异常")
+        if payload[key] is None:
+            raise FeedError("未返回数据")
+        return payload[key]
+
+    def listing(self, scope, max_pages=100, top=False):
+        rows = {}
+        total = None
+        for page in range(1, max_pages + 1):
+            data = self.request(
+                BASE,
+                {
+                    "pn": page,
+                    "pz": 100,
+                    "po": 1,
+                    "np": 1,
+                    "ut": TOKEN,
+                    "fltt": 2,
+                    "invt": 2,
+                    "fid": "f6" if top else "f12",
+                    "fs": scope,
+                    "fields": "f12,f14,f3,f6,f100,f124",
+                },
+            )
+            if total is None:
+                total = int(data["total"])
+            batch = data["diff"]
+            if isinstance(batch, dict):
+                batch = list(batch.values())
+            if not isinstance(batch, list) or total != int(data["total"]) or total <= 0:
+                raise FeedError("行情分页发生变化")
+            for item in batch:
+                code = item["f12"]
+                if not isinstance(code, str) or code in rows:
+                    raise FeedError("证券代码重复或格式异常")
+                rows[code] = item
+            if not batch or len(rows) > total:
+                raise FeedError("行情分页不完整")
+            if len(rows) == total or (top and len(rows) >= min(16, total)):
+                return rows
+        raise FeedError("行情分页不完整")
+
+    def benchmark(self):
+        data = self.request(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            {
+                "secid": "1.000300",
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "klt": 101,
+                "fqt": 0,
+                "end": "20500101",
+                "lmt": 2,
+                "ut": TOKEN,
+            },
+        )
+        fields = data["klines"][-1].split(",")
+        pct = _number(fields[8])
+        if data["code"] != "000300" or fields[0] != self.day or pct is None:
+            raise FeedError("未取得今日沪深300收盘数据，请在交易日收盘后更新。")
+        return pct
+
+    def tencent_benchmark(self):
+        raw = self._response(TENCENT).content.decode("gb18030").strip()
+        match = re.fullmatch(r'v_sh000300="([^"]+)";?', raw)
+        fields = match[1].split("~") if match else []
+        if len(fields) < 33 or fields[2] != "000300":
+            raise FeedError("沪深300代码或格式异常")
+        stamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S")
+        if stamp.date() != self.now.date() or stamp.hour < 15:
+            raise FeedError("未取得今日沪深300收盘数据，请在交易日收盘后更新。")
+        close, previous, pct = map(_number, (fields[3], fields[4], fields[32]))
+        if not close or close < 0 or not previous or previous < 0 or pct is None:
+            raise FeedError("沪深300收盘值缺失")
+        if abs((close / previous - 1) * 100 - pct) > 0.02:
+            raise FeedError("沪深300涨跌幅与收盘值不符")
+        return pct
+
+    def center_stocks(self, report):
+        # Use the latest A-share disclosures only as a roster. All prices, dates,
+        # names and industry values must come from the attached live quote fields.
+        params = {
+            "reportName": "RPT_LICO_FN_CPD",
+            "columns": "SECURITY_CODE,SECUCODE",
+            "pageSize": 500,
+            "sortColumns": "SECURITY_CODE",
+            "sortTypes": 1,
+            "filter": '(ISNEW="1")(SECURITY_TYPE_CODE="058001001")',
+            "quoteColumns": ",".join(
+                f"{field}~01~SECURITY_CODE~{field}" for field in ("f3", "f6", "f124", "f100", "f14")
+            ),
+        }
+        rows = {}
+        page = 1
+        while True:
+            query = {**params, "pageNumber": page}
+            try:
+                data = self.request(DATA_CENTER, query)
+            except TemporaryFeedError:
+                report(f"东方财富数据中心第 {page} 页暂时无法获取，重试一次")
+                sleep(0.5)
+                data = self.request(DATA_CENTER, query)
+            if page == 1:
+                total, pages = int(data["count"]), int(data["pages"])
+                if not 1 <= pages <= 100 or pages != math.ceil(total / params["pageSize"]):
+                    raise FeedError("股票清单页数异常")
+            if (int(data["count"]), int(data["pages"])) != (total, pages):
+                raise FeedError("股票清单分页变化")
+            batch = data["data"]
+            if not isinstance(batch, list) or len(batch) != min(
+                params["pageSize"], total - len(rows)
+            ):
+                raise FeedError("股票清单分页不完整")
+            for item in batch:
+                code = item["SECURITY_CODE"]
+                if (
+                    not re.fullmatch(r"[0-9]{6}", code)
+                    or item["SECUCODE"] not in (code + ".SH", code + ".SZ", code + ".BJ")
+                    or code in rows
+                ):
+                    raise FeedError("股票清单代码重复或异常")
+                rows[code] = item
+            report(f"东方财富数据中心已读取 {page}/{pages} 页")
+            if page == pages:
+                return self._valid_stocks(rows)
+            page += 1
+
+    def limits(self, up):
+        data = self.request(
+            "https://push2ex.eastmoney.com/getTopic" + ("ZT" if up else "DT") + "Pool",
+            {
+                "ut": "7eea3edcaed734bea9cbfc24409ed989",
+                "dpt": "wz.ztzt",
+                "Pageindex": 0,
+                "pagesize": 10000,
+                "sort": "fbt:asc" if up else "fund:asc",
+                "date": self.day.replace("-", ""),
+            },
+        )
+        rows = data["pool"]
+        values = {row["c"]: int(row["lbc"]) if up else 1 for row in rows}
+        if (
+            len(values) != int(data.get("tc", len(rows)))
+            or len(rows) != len(values)
+            or any(not re.fullmatch(r"[0-9]{6}", c) or v < 1 for c, v in values.items())
+        ):
+            raise FeedError("涨跌停池缺失或重复")
+        return values
+
+    def popularity(self):
+        rows = self.request(
+            "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+            body={
+                "appId": "appId01",
+                "globalId": "786e4c21-70dc-435a-93bb-38",
+                "marketType": "",
+                "pageNo": 1,
+                "pageSize": 100,
+            },
+        )
+        ranks = {r["sc"][2:]: int(r["rk"]) for r in rows}
+        if (
+            len(rows) != 100
+            or set(ranks.values()) != set(range(1, 101))
+            or any(not re.fullmatch(r"[0-9]{6}", c) for c in ranks)
+        ):
+            raise FeedError("人气榜不完整")
+        return ranks
+
+    def stocks(self):
+        return self._valid_stocks(self.listing(STOCKS))
+
+    def _valid_stocks(self, rows):
+        stocks = {}
+        for code, r in rows.items():
+            change, amount = _number(r["f3"]), _number(r["f6"])
+            if change is None or not amount or amount < 0 or not re.fullmatch(r"[0-9]{6}", code):
+                continue
+            if not isinstance(r.get("f14"), str) or r["f14"] in ("", "-", "--"):
+                continue
+            if r.get("f124") in (None, "", "-", "--"):
+                continue
+            stamp = datetime.fromtimestamp(int(r["f124"]), SHANGHAI)
+            if stamp.date() != self.now.date() or stamp.hour < 15:
+                continue
+            sector = r.get("f100")
+            stocks[code] = dict(
+                name=str(r["f14"]),
+                amount=amount,
+                change=change,
+                industry=sector if isinstance(sector, str) and sector not in ("-", "--") else "",
+            )
+        if len(stocks) < 1000 or len(stocks) < 0.9 * len(rows):
+            raise FeedError("当日有效股票不足全表的 90% 或少于 1,000 家，保留旧快照。")
+        return stocks, len(rows)
+
+    def fetch(self, report):
+        if self.now.weekday() >= 5 or self.now.hour < 15:
+            raise FeedError("仅在交易日北京时间 15 点后采集当日收盘快照。")
+        warnings = []
+        sources = {}
+
+        def required(label, primary, backup, backup_name):
+            errors = []
+            for source, fn in (("东方财富", primary), (backup_name, backup)):
+                report(f"正在读取{label}（{source}）")
+                try:
+                    value = fn()
+                except FEED_ERRORS as exc:
+                    reason = _reason(exc)
+                    errors.append(f"{source} {reason}")
+                    log.warning(
+                        "Market heat %s %s: %s (%s)", label, source, reason, type(exc).__name__
+                    )
+                    continue
+                sources[label] = source
+                return value
+            raise FeedError(f"{label}采集失败，" + "，".join(errors) + "。未写入新快照。")
+
+        benchmark = required("沪深300", self.benchmark, self.tencent_benchmark, "腾讯行情")
+        stocks, count = required(
+            "A 股行情", self.stocks, lambda: self.center_stocks(report), "东方财富数据中心"
+        )
+        if sources["A 股行情"] == "东方财富数据中心":
+            warnings.append("备用清单按最新财报收录的 A 股取样，可能缺少新股")
+        if not any(s["industry"] for s in stocks.values()):
+            warnings.append("缺少行业分类，行业榜及个股联动分不可用")
+
+        def optional(label, fn):
+            report("读取" + label)
+            try:
+                return fn()
+            except FEED_ERRORS as exc:
+                warnings.append(f"{label}不可用（{_reason(exc)}）")
+                return None
+
+        up = optional("涨停池", lambda: self.limits(True))
+        down = optional("跌停池", lambda: self.limits(False))
+        ranks = optional("人气榜", self.popularity)
+        boards = optional("概念榜", lambda: self.listing("m:90 t:3 f:!50", top=True))
+        concepts = {}
+        for code, item in list((boards or {}).items())[:16]:
+            if not re.fullmatch(r"BK[0-9]{3,8}", code):
+                continue
+
+            def collect(board=code):
+                return sorted(stocks.keys() & self.listing(f"b:{board} f:!50", max_pages=25).keys())
+
+            members = optional(code + " 成分", collect)
+            if members:
+                concepts[code] = {"name": str(item.get("f14") or code), "members": members}
+        return dict(
+            date=self.day,
+            source="，".join(f"{label}取自{src}" for label, src in sources.items()),
+            benchmark=benchmark,
+            stocks=stocks,
+            up=up,
+            down=down,
+            ranks=ranks,
+            concepts=concepts,
+            count=count,
+            warnings=warnings,
+        )

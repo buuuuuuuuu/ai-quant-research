@@ -18,6 +18,7 @@ from ai_quant_assistant.api.document_routes import document_router
 from ai_quant_assistant.api.gold_routes import gold_router
 from ai_quant_assistant.api.index_fund_routes import index_fund_router
 from ai_quant_assistant.api.managed_stock_routes import managed_stock_router
+from ai_quant_assistant.api.market_heat_routes import heat_router
 from ai_quant_assistant.api.national_team_routes import national_team_router
 from ai_quant_assistant.api.ops_routes import ops_router
 from ai_quant_assistant.api.research_dashboard_routes import research_dashboard_router
@@ -27,6 +28,7 @@ from ai_quant_assistant.api.run_center_routes import run_center_router
 from ai_quant_assistant.api.screener_routes import screener_router
 from ai_quant_assistant.api.stock_pool_routes import stock_pool_router
 from ai_quant_assistant.api.stock_research_routes import stock_research_router
+from ai_quant_assistant.api.terminal import terminal_router
 from ai_quant_assistant.config import Settings
 from ai_quant_assistant.providers.akshare_provider import AkShareProvider
 from ai_quant_assistant.providers.base import MarketDataProvider
@@ -105,6 +107,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     )
     app.include_router(managed_stock_router(container.managed_stock_tasks, actor))
+    app.include_router(
+        terminal_router(
+            container.database,
+            resolved_settings.cache_dir,
+            container.backtest_runs,
+            container.daily_signal_runs,
+        )
+    )
+    app.include_router(
+        heat_router(
+            resolved_settings.cache_dir,
+            container.templates,
+            container.asset_version,
+            actor,
+        )
+    )
     app.include_router(
         gold_router(
             resolved_settings.cache_dir,

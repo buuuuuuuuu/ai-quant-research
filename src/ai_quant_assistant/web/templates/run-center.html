@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>回测中心 · 澄明</title><link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}"></head>
+<title>回测中心 · 涨停</title><link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}"></head>
 <body data-page="backtests">{% include "app-nav.html" %}<main>
 <div class="page-heading"><p class="eyebrow">RESEARCH · RUNS · EVIDENCE</p><h1 id="center-title">回测中心</h1><p id="center-page-description">选择研究类型，检查数据，再提交任务。已提交的任务可以在历史记录中继续查看。</p></div>
 <nav class="section-links" aria-label="回测中心导航"><a href="/backtests">新建研究 / 回测</a><a href="/backtests/history">历史记录</a></nav>
@@ -18,7 +18,7 @@
 <p id="center-task-feedback" role="alert" tabindex="-1"></p>
 <p id="center-notice" class="muted"></p><p id="center-history-feedback" role="status" aria-live="polite"></p><div id="center-list" class="table-shell" aria-live="polite">正在读取…</div><div class="center-pages"><button id="center-prev" type="button">上一页</button><span id="center-page"></span><button id="center-next" type="button">下一页</button></div>
 </section>
-<section id="center-detail" class="panel" hidden><h2>运行详情</h2><div id="center-identity"></div><div id="center-parameters"></div><p id="center-meaning" class="page-notice"></p><div id="center-detail-actions" class="center-actions"></div><h3>已保存的结果</h3><div id="center-result" tabindex="-1"></div><details><summary>参数与原始结果</summary><pre id="center-raw"></pre></details></section>
+<section id="center-detail" class="panel" hidden><div id="center-detail-actions" class="center-actions"></div><div id="zt-replay" hidden></div><h2>运行详情</h2><div id="center-identity"></div><div id="center-parameters"></div><p id="center-meaning" class="page-notice"></p><h3>已保存的结果</h3><div id="center-result" tabindex="-1"></div><details><summary>参数与原始结果</summary><pre id="center-raw"></pre></details></section>
 <section id="center-configure" class="panel" hidden>
 <h2 id="center-configure-title">研究配置</h2><p id="center-copy-source"></p><p id="center-copy-warning" class="page-notice" tabindex="-1"></p>
 <form id="center-copy-form">

@@ -284,6 +284,10 @@ const RunCenterUI = (() => {
   }
   async function detail(query) {
     const own = ++sequence;
+    if ($("zt-replay")) {
+      $("zt-replay").querySelectorAll?.(".workbench-time-chart").forEach(host => window.WorkbenchCharts.clear(host));
+      $("zt-replay").hidden = true;
+    }
     $("center-result")?.querySelectorAll?.(".workbench-time-chart").forEach(host => window.WorkbenchCharts.clear(host));
     let row;
     try {
@@ -326,6 +330,89 @@ const RunCenterUI = (() => {
       2,
     );
     await originalDetails(row, own);
+  }
+
+  // Use the saved series only. A long run may be sampled, so never infer daily
+  // returns or drawdown from two neighbouring display points.
+  function renderReplay(data, daily) {
+    const rows = data.series;
+    if (!rows?.length || !$("zt-replay")) return;
+    const root = $("zt-replay");
+    root.hidden = false;
+    const metrics = data.metrics || {};
+    const fields = [
+      ["total_return", "累计收益"], ["benchmark_total_return", "基准收益"],
+      ["excess_return", "超额收益"], ["annualized_return", "年化收益"],
+      ["max_drawdown", "最大回撤幅度"], ["sharpe_ratio", "夏普比率"]
+    ];
+    const stats = fields.map(([key,label], i) => {
+      const n = finite(metrics[key]);
+      const sign = i < 4 && n > 0;
+      const style = sign ? "rise" : i < 4 && n < 0 ? "fall" : "";
+      const value = n === null ? "未记录" : i === 5 ? n.toFixed(2)
+        : (sign ? "+" : "") + percent(i === 4 ? Math.abs(n) : n);
+      return `<div><span>${label}</span><b class="${style}">${value}</b></div>`;
+    }).join("");
+    const navId = daily ? "center-nav-chart" : "factor-nav-chart";
+    const hasDrawdown = rows.some(r=>finite(r.drawdown) !== null);
+    root.innerHTML = `<div class="zt-metrics zt-box">${stats}</div>
+      <div class="zt-replay-grid">
+        <div class="zt-box zt-curve">
+          <div class="zt-row"><h2>净值走势</h2>${termHelp("nav", "")}<span>策略净值</span><span>基准净值</span></div>
+          <div id="${navId}" class="workbench-time-chart"></div>
+          <div id="zt-dd" class="workbench-time-chart" ${hasDrawdown ? "" : "hidden"}></div>
+          <label class="zt-slider">选择日期<input id="center-chart-position" type="range" min="0" max="${rows.length-1}" aria-label="选择净值图交易日"></label>
+        </div>
+        <div class="zt-box zt-review">
+          <div class="zt-row"><h2>当日复盘</h2><button aria-label="上一个记录日">‹</button><button aria-label="下一个记录日">›</button></div>
+          <div id="center-nav-day" aria-live="polite"></div>
+        </div>
+      </div>
+      <small>净值初始值为 1。图表最多抽取 2,000 个日期，成交仅匹配最近 2,000 条返回记录。完整数据见原报告与 CSV。</small>`;
+    wireTermHelp(root);
+    const slider = $("center-chart-position");
+    const [previous,next] = root.querySelectorAll(".zt-review button");
+    const fills = (daily ? data.orders : data.trades)?.filter(r=>r.status==="executed") || [];
+    const dates = new Map(rows.map((row,i)=>[row.date,i]));
+    function selectDay(day) {
+      const index = dates.get(day);
+      if (index === undefined) return;
+      slider.value = index;
+      slider.setAttribute("aria-valuetext",day);
+      previous.disabled = index === 0;
+      next.disabled = index === rows.length-1;
+      const row = rows[index];
+      const trades = fills.filter(r=>(daily ? r.execution_date : r.date)===day);
+      const value = n => finite(n)?.toFixed(4) ?? "未记录";
+      $("center-nav-day").innerHTML = `<strong>${esc(day)}</strong>
+        <dl>${[["策略净值",value(row.portfolio_nav)],["基准净值",value(row.benchmark_nav)],
+          ["净值差",finite(row.portfolio_nav) != null && finite(row.benchmark_nav) != null ? value(row.portfolio_nav-row.benchmark_nav) : "未记录"],
+          ["当前回撤",percent(row.drawdown)],["账户总资产",amount(row.portfolio_value)],
+          ["现金",amount(row.cash)],["持仓市值",amount(daily ? row.position_value : row.market_value)],
+          ["累计交易成本",amount(daily ? row.total_cost : row.cumulative_cost)]]
+          .map(([name,v])=>`<div><dt>${name}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
+          <h3>当日成交</h3>${trades.map(r=>`<p>${esc(enumName(r.side))}　${esc(known(r.symbol))}<br>
+          ${esc(known(r.shares))} 股 × ${esc(amount(daily ? r.execution_price : r.price))}</p>`).join("") || "<small>返回的记录中没有当日成交</small>"}`;
+    }
+    const nav = window.WorkbenchCharts.drawNav($(navId), rows, false, day => {
+      selectDay(day);
+      dd?.select(day);
+    });
+    const dd = hasDrawdown ? window.WorkbenchCharts.draw($("zt-dd"),rows,"date",
+      [{key:"drawdown",label:"回撤",color:"#10a989",format:percent}],
+      {title:"回撤走势",axisFormatter:percent,onSelect:day=>{selectDay(day);nav?.select(day);}}) : null;
+    nav?.syncWith?.(dd);
+    function move(i) {
+      const day = rows[i]?.date;
+      if (!day) return;
+      selectDay(day);
+      nav?.select(day);
+      dd?.select(day);
+    }
+    previous.onclick = () => move(+slider.value-1);
+    next.onclick = () => move(+slider.value+1);
+    slider.oninput = () => move(+slider.value);
+    move(rows.length-1);
   }
 
   async function originalDetails(row, own) {
@@ -393,25 +480,9 @@ const RunCenterUI = (() => {
         const reasons = [...new Set((data.orders || []).map((item) => item.reason).filter(Boolean))].sort();
         const symbols = [...new Set(timeline.map((item) => item.order?.symbol || item.signal?.symbol).filter(Boolean))].sort();
         const chartSymbols = [...new Set((data.spec?.symbols || row.spec?.symbols || symbols).map(String))].sort();
-        const custom = `<section class="daily-result-layout">${renderTrustSummary(data.trust_summary)}<article class="daily-nav-panel"><h3>净值走势 ${termHelp("nav")}</h3><p>累计净值（初始值=1.00） · 深绿为策略，棕色为基准</p><div id="center-nav-chart" class="workbench-time-chart"></div><div id="center-nav-day"></div><label class="nav-slider-label">选择交易日 <input id="center-chart-position" type="range" min="0" max="${Math.max(0, view.series.length - 1)}" value="0" step="1" aria-label="选择净值图交易日"></label></article>${renderAccountOverview(view)}${renderAuditSummary(data.diagnostics?.account_audit || {}, data.account_audit || [])}${renderReproducibility(data.reproducibility || {})}<section class="price-signal-panel"><div class="price-controls"><h3>价格与信号</h3><label>选择股票<select id="center-price-symbol">${chartSymbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>查看区间<select id="center-price-window"><option value="year">近一年</option><option value="all" selected>全部区间</option></select></label><label>图中事件<select id="center-price-events"><option value="all">全部事件</option><option value="signals">只看信号</option><option value="executed">只看成交</option></select></label></div><div id="center-price-chart" role="group" tabindex="0" aria-label="价格与信号图。点击图中日期或用左右方向键切换。">${chartSymbols.length ? "正在读取有界价格指标数据…" : "该历史运行没有可选的冻结股票记录。"}</div><div id="center-technical-chart" class="workbench-time-chart"></div><div id="center-price-navigation" class="price-day-navigation" hidden><button id="center-price-prev" type="button">上一交易日</button><label>跳转到日期 <input id="center-price-date" type="date" aria-label="跳转到价格图日期"></label><button id="center-price-next" type="button">下一交易日</button><span id="center-price-date-status" role="status"></span></div><label class="nav-slider-label" id="center-price-slider-label" hidden>选择日期 <input id="center-price-position" type="range" min="0" max="0" value="0" step="1" aria-label="选择价格信号图日期"></label><section id="center-price-detail" class="price-day-detail" tabindex="-1" aria-label="当天完整详情" hidden></section></section><section class="daily-executions"><h3>实际成交明细 ${termHelp("execution")}</h3><p class="muted">${displayNameSource === "current_catalog_not_historical" ? "历史运行未保存名称：中文名来自当前证券目录，可能不是运行时名称。" : displayNameSource === "historical_unrecorded" ? "历史运行没有可靠的中文名记录；显示代码，不推断运行时名称。" : "股票名称为运行时保存的目录快照；名称缺失时显示代码。"} 点击表头可排序或打开筛选。只显示实际成交，筛选覆盖本次运行的完整订单文件。</p><div id="center-execution-filter-panel" class="execution-filter-panel" hidden><form id="center-execution-filters"><p>筛选整个运行的已成交记录。可以同时选择多个条件。</p><label>搜索股票名称或代码<input id="center-execution-search" type="search" placeholder="输入股票名称或代码"></label><label>股票（可多选）<select id="center-execution-symbol" multiple size="5" aria-label="筛选多个股票">${chartSymbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>买入或卖出<select id="center-execution-side"><option value="">全部</option><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>成交日期从<input id="center-execution-from" type="date"></label><label>至<input id="center-execution-to" type="date"></label><label>成交金额至少（元）<input id="center-execution-min" type="number" step="any" min="0"></label><label>最多（元）<input id="center-execution-max" type="number" step="any" min="0"></label><div class="execution-filter-actions"><button type="submit">应用筛选</button><button type="button" id="center-execution-reset">清除筛选</button><button type="button" id="center-execution-close">关闭</button></div></form></div><div id="center-execution-list">${renderExecutedTrades([], { total: 0, download: `/api/v1/daily-signal-runs/${encodeURIComponent(row.run_id)}/downloads/orders.csv` })}</div></section><section class="daily-final-positions"><h3>回测结束日持仓</h3>${renderFinalPositions(view.finalPositions)}</section><section class="daily-unfilled"><h3>未成交与等待退出 ${termHelp("unfilled")} ${termHelp("t_plus_one")}</h3>${renderUnfilledOrders(view.unfilled)}</section><section class="daily-timeline"><h3>信号 → 指令 → 成交或未成交</h3><form id="center-timeline-filters" class="center-filters"><label>股票<select id="center-timeline-symbol"><option value="">全部</option>${symbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>动作<select id="center-timeline-side"><option value="">全部</option><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>结果<select id="center-timeline-status"><option value="">全部</option><option value="executed">已成交</option><option value="unfilled">未成交/失效</option><option value="retry">等待重试</option></select></label><label>实际成交日<input id="center-timeline-date" type="date"></label><label>未成交原因<select id="center-timeline-reason"><option value="">全部</option>${reasons.map((value) => `<option value="${esc(value)}">${esc(enumName(value))}</option>`).join("")}</select></label></form><div id="center-timeline-list">${renderDailyTimeline(timeline)}</div></section><details class="daily-account-table"><summary>每日账户变化</summary>${renderDailyAccounts(view.series)}</details><details><summary>每日账户核对（有界预览）</summary>${renderValue(data.account_audit || [])}</details><details><summary>原始信号、候选和完整诊断</summary>${renderValue({ signals: data.signals, candidates: data.candidates, diagnostics: data.diagnostics, reproducibility: data.reproducibility })}</details></section>`;
+        const custom = `<section class="daily-result-layout">${renderTrustSummary(data.trust_summary)}${renderAccountOverview(view)}${renderAuditSummary(data.diagnostics?.account_audit || {}, data.account_audit || [])}${renderReproducibility(data.reproducibility || {})}<section class="price-signal-panel"><div class="price-controls"><h3>价格与信号</h3><label>选择股票<select id="center-price-symbol">${chartSymbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>查看区间<select id="center-price-window"><option value="year">近一年</option><option value="all" selected>全部区间</option></select></label><label>图中事件<select id="center-price-events"><option value="all">全部事件</option><option value="signals">只看信号</option><option value="executed">只看成交</option></select></label></div><div id="center-price-chart" role="group" tabindex="0" aria-label="价格与信号图。点击图中日期或用左右方向键切换。">${chartSymbols.length ? "正在读取有界价格指标数据…" : "该历史运行没有可选的冻结股票记录。"}</div><div id="center-technical-chart" class="workbench-time-chart"></div><div id="center-price-navigation" class="price-day-navigation" hidden><button id="center-price-prev" type="button">上一交易日</button><label>跳转到日期 <input id="center-price-date" type="date" aria-label="跳转到价格图日期"></label><button id="center-price-next" type="button">下一交易日</button><span id="center-price-date-status" role="status"></span></div><label class="nav-slider-label" id="center-price-slider-label" hidden>选择日期 <input id="center-price-position" type="range" min="0" max="0" value="0" step="1" aria-label="选择价格信号图日期"></label><section id="center-price-detail" class="price-day-detail" tabindex="-1" aria-label="当天完整详情" hidden></section></section><section class="daily-executions"><h3>实际成交明细 ${termHelp("execution")}</h3><p class="muted">${displayNameSource === "current_catalog_not_historical" ? "历史运行未保存名称：中文名来自当前证券目录，可能不是运行时名称。" : displayNameSource === "historical_unrecorded" ? "历史运行没有可靠的中文名记录；显示代码，不推断运行时名称。" : "股票名称为运行时保存的目录快照；名称缺失时显示代码。"} 点击表头可排序或打开筛选。只显示实际成交，筛选覆盖本次运行的完整订单文件。</p><div id="center-execution-filter-panel" class="execution-filter-panel" hidden><form id="center-execution-filters"><p>筛选整个运行的已成交记录。可以同时选择多个条件。</p><label>搜索股票名称或代码<input id="center-execution-search" type="search" placeholder="输入股票名称或代码"></label><label>股票（可多选）<select id="center-execution-symbol" multiple size="5" aria-label="筛选多个股票">${chartSymbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>买入或卖出<select id="center-execution-side"><option value="">全部</option><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>成交日期从<input id="center-execution-from" type="date"></label><label>至<input id="center-execution-to" type="date"></label><label>成交金额至少（元）<input id="center-execution-min" type="number" step="any" min="0"></label><label>最多（元）<input id="center-execution-max" type="number" step="any" min="0"></label><div class="execution-filter-actions"><button type="submit">应用筛选</button><button type="button" id="center-execution-reset">清除筛选</button><button type="button" id="center-execution-close">关闭</button></div></form></div><div id="center-execution-list">${renderExecutedTrades([], { total: 0, download: `/api/v1/daily-signal-runs/${encodeURIComponent(row.run_id)}/downloads/orders.csv` })}</div></section><section class="daily-final-positions"><h3>回测结束日持仓</h3>${renderFinalPositions(view.finalPositions)}</section><section class="daily-unfilled"><h3>未成交与等待退出 ${termHelp("unfilled")} ${termHelp("t_plus_one")}</h3>${renderUnfilledOrders(view.unfilled)}</section><section class="daily-timeline"><h3>信号 → 指令 → 成交或未成交</h3><form id="center-timeline-filters" class="center-filters"><label>股票<select id="center-timeline-symbol"><option value="">全部</option>${symbols.map((value) => `<option value="${esc(value)}">${esc(stockLabel(value))}</option>`).join("")}</select></label><label>动作<select id="center-timeline-side"><option value="">全部</option><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>结果<select id="center-timeline-status"><option value="">全部</option><option value="executed">已成交</option><option value="unfilled">未成交/失效</option><option value="retry">等待重试</option></select></label><label>实际成交日<input id="center-timeline-date" type="date"></label><label>未成交原因<select id="center-timeline-reason"><option value="">全部</option>${reasons.map((value) => `<option value="${esc(value)}">${esc(enumName(value))}</option>`).join("")}</select></label></form><div id="center-timeline-list">${renderDailyTimeline(timeline)}</div></section><details class="daily-account-table"><summary>每日账户变化</summary>${renderDailyAccounts(view.series)}</details><details><summary>每日账户核对（有界预览）</summary>${renderValue(data.account_audit || [])}</details><details><summary>原始信号、候选和完整诊断</summary>${renderValue({ signals: data.signals, candidates: data.candidates, diagnostics: data.diagnostics, reproducibility: data.reproducibility })}</details></section>`;
         $("center-result").insertAdjacentHTML("afterbegin", custom);
-        const navSlider = $("center-chart-position");
-        const navDates = new Map(view.series.map((row, i) => [row.date, i]));
-        function showNavDay(date) {
-          const index = navDates.get(date);
-          if (index === undefined) return;
-          navSlider.value = String(index);
-          navSlider.setAttribute?.("aria-valuetext", date);
-          $("center-nav-day").innerHTML = navDayCard(view.series[index]);
-        }
-        const nav = window.WorkbenchCharts.drawNav($("center-nav-chart"), view.series, false, showNavDay);
-        const selectNav = () => {
-          const date = view.series[Number(navSlider.value)]?.date;
-          showNavDay(date);
-          if (date) nav?.select(date);
-        };
-        selectNav();
-        navSlider.addEventListener("input", selectNav);
+        renderReplay(data, true);
         let priceChart;
         let priceRequest = 0;
         let priceDayRequest = 0;
@@ -682,7 +753,7 @@ const RunCenterUI = (() => {
         for (const [code, points] of groups) {
           const id = "center-ic-" + chartIndex++;
           $("center-result").insertAdjacentHTML("beforeend",
-            `<article><h3>${esc(factorName(code))} · 因子有效性</h3><p>深绿为 IC，棕色为 Rank IC。</p><div id="${id}" class="workbench-time-chart"></div><output id="${id}-sample"></output></article>`);
+            `<article><h3>${esc(factorName(code))} · 因子有效性</h3><p>青绿色为 IC，棕色为 Rank IC。</p><div id="${id}" class="workbench-time-chart"></div><output id="${id}-sample"></output></article>`);
           const counts = new Map(points.map(row => [row.signal_date, row.sample_size]));
           const show = day => { $(id + "-sample").textContent = day + " · 样本 " + known(counts.get(day)); };
           const ic = window.WorkbenchCharts.draw($(id), points, "signal_date", [
@@ -697,9 +768,7 @@ const RunCenterUI = (() => {
         window.WorkbenchCharts.draw($("center-risk-chart"), data.rolling_risk, "date", [{key:"rolling_sharpe",label:"63日滚动夏普",color:"#24523b"}], {title:"63个交易日滚动夏普"});
       }
       if (row.kind === "factor_backtest" && data.series?.length) {
-        $("center-result").insertAdjacentHTML("afterbegin",
-          '<article><h3>净值走势</h3><p>深绿为策略净值，棕色为基准净值。</p><div id="factor-nav-chart" class="workbench-time-chart"></div></article>');
-        window.WorkbenchCharts.drawNav($("factor-nav-chart"), data.series, true);
+        renderReplay(data, false);
       }
     } catch (e) {
       if (own === sequence)

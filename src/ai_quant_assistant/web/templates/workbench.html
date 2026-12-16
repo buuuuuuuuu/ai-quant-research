@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="A 股本地数据、财务因子选股与 Point-in-Time 组合回测工作台">
-  <title>澄明 · A 股研究工作台</title>
+  <title>涨停 · A 股研究工作台</title>
   <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
   <link rel="stylesheet" href="/assets/stock-pools.css?v={{ asset_version }}">
 </head>
 <body class="legacy-page" data-page="{{ page_id }}">
   {% include "app-nav.html" %}
   <header class="topbar">
-    <a class="brand" href="/" aria-label="澄明研究工作台首页">
+    <a class="brand" href="/" aria-label="涨停研究工作台首页">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span><b>澄明</b><small>A 股研究工作台</small></span>
+      <span><b>涨停</b><small>A 股研究工作台</small></span>
     </a>
     <nav aria-label="工具导航">
       <a href="#copilot">AI 研究</a>
@@ -361,8 +361,9 @@
     </section>
   </main>
 
-  <footer><span>澄明 A 股研究工作台 · v{{ version }}</span><span>仅供量化研究，不构成投资建议</span></footer>
-  {% if page_id in ["data", "backtest", "lab"] %}{% include "workbench-chart-assets.html" %}{% endif %}
+  <footer><span>涨停 A 股研究工作台 · v{{ version }}</span><span>仅供量化研究，不构成投资建议</span></footer>
+  {% if page_id in ["overview", "data", "backtest", "lab"] %}{% include "workbench-chart-assets.html" %}{% endif %}
+  {% if page_id == "overview" %}<script src="/assets/terminal.js?v={{ asset_version }}" defer></script>{% endif %}
   <script src="/assets/run-center-format.js?v={{ asset_version }}" defer></script>
   <script src="/assets/run-center-forms.js?v={{ asset_version }}" defer></script>
   <script src="/assets/run-center-views.js?v={{ asset_version }}" defer></script>

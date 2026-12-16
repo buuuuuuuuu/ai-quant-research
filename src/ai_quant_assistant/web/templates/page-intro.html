@@ -1,5 +1,7 @@
-<div class="page-heading"><p class="eyebrow">CHENGMING · RESEARCH WORKSPACE</p><h1>{{ page_title }}</h1><p>从资料到研究，再到可追溯的结果。</p></div>
+{% if page_id != "overview" %}<div class="page-heading"><p class="eyebrow">涨停 · RESEARCH WORKSPACE</p><h1>{{ page_title }}</h1><p>从资料到研究，再到可追溯的结果。</p></div>{% endif %}
 {% if page_id == 'overview' %}
+{% include "terminal.html" %}
+<details class="zt-extra"><summary>研究动态与后台任务</summary>
 <section class="entry-grid" aria-label="快捷入口">
 <a class="entry-card" href="/backtests"><h2>回测中心</h2><p>事件研究、因子回测与实验，统一查看历史运行。</p><small>查看研究与回测 →</small></a>
 <a class="entry-card" href="/research-dashboard"><h2>股票池动态</h2><p>查看本窗口的新资料、迟到资料与数据缺口。</p><small>打开研究看板 →</small></a>
@@ -8,6 +10,7 @@
 <section class="panel"><h2>默认股票池动态</h2><div id="overview-pool" aria-live="polite">正在读取已有看板摘要…</div><a href="/research-dashboard">查看资料与研究简报</a></section>
 <section class="panel"><h2>最近研究与回测</h2><div id="overview-runs" class="table-shell">正在读取…</div><a href="/backtests">查看全部历史</a></section>
 <section class="panel"><h2>进行中的研究任务</h2><div id="overview-tasks" class="table-shell">正在读取…</div><a href="/system">查看系统任务与数据同步状态</a></section>
+</details>
 {% elif page_id == 'research' %}
 <div class="entry-grid">
 <a class="entry-card" href="/research-dashboard"><h2>股票池研究看板</h2><p>增量资料、未知项与不可变研究简报。</p></a>

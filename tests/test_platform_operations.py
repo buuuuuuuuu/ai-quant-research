@@ -130,7 +130,7 @@ def test_web_login_protects_workbench_api_reports_and_openapi(tmp_path) -> None:
         assert client.get("/api/v1/ops/status").status_code == 401
         assert client.get("/openapi.json").status_code == 401
         assert client.get("/reports/backtests/not-a-run").status_code == 303
-        assert "进入澄明研究工作台" in client.get("/login").text
+        assert "进入涨停研究工作台" in client.get("/login").text
 
         failed = client.post("/login", data={"username": "researcher", "password": "wrong"})
         assert failed.status_code == 401

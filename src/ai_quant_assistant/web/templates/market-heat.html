@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>市场热度中心 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<link rel="stylesheet" href="/assets/market-heat.css?v={{ asset_version }}">
+<main class="heat" data-demo="{{ '1' if demo else '0' }}">
+  <div class="heat-heading">
+    <h1>市场热度中心</h1>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat">返回本地行情</a>{% endif %}
+    <div>
+      <select id="heat-date" aria-label="收盘快照日期" hidden></select>
+      {% if not demo %}<button type="button" class="primary-button" id="heat-refresh">↻　更新数据</button>{% endif %}
+    </div>
+  </div>
+  <p id="heat-status" role="status"></p>
+  <p id="heat-error" role="alert"></p>
+  <section id="heat-empty" class="zt-box" hidden>
+    <h2>还没有收盘快照</h2>
+    <p>交易日北京时间 15 点后点击「更新数据」，确认后采集当天行情。历史曲线会随快照积累。</p>
+    <a href="/market/heat?demo=true">用模拟数据体验评分明细 →</a>
+  </section>
+  <div id="heat-data" hidden>
+    <section class="zt-box" id="heat-strip" aria-label="市场概览"></section>
+    <div class="heat-grid">
+      <section class="zt-box heat-map-panel">
+        <header><h2>板块热力图</h2><div id="heat-mode" class="heat-tabs">
+          <button data-mode="concept">概念</button><button data-mode="industry">行业</button>
+        </div></header>
+        <div id="heat-map"></div>
+        <div class="heat-guide"><span>面积按成交额 · 点击看评分</span><span>−3% <i></i> +3%</span></div>
+      </section>
+      <section class="zt-box" id="heat-trend">
+        <header><h2 id="heat-title">市场情绪走势</h2><div id="heat-range" class="heat-tabs">
+          <button data-range="7">近7天</button><button data-range="30">近30天</button><button data-range="90">近90天</button>
+        </div></header>
+        <div id="heat-chart" class="workbench-time-chart"></div>
+        <div id="heat-points" aria-label="最近快照得分"></div>
+      </section>
+      <section class="zt-box heat-rank-panel">
+        <header><h2>热度排行榜</h2><div id="heat-list" class="heat-tabs">
+          <button data-list="boards">板块</button><button data-list="stocks">个股</button>
+        </div><button id="heat-all">展开全部</button></header>
+        <div id="heat-ranking"></div>
+      </section>
+      <section class="zt-box" id="heat-detail">
+        <header><h2>评分明细</h2><select id="heat-day" aria-label="查看逐日得分"></select><button id="heat-market">全市场</button></header>
+        <div id="heat-score" aria-live="polite"></div>
+        <div id="heat-reasons"></div>
+        <div id="heat-related"></div>
+      </section>
+    </div>
+    <section class="zt-box heat-rotation"><header><h2>热点轮动</h2><span id="heat-leaders"></span></header><div id="heat-rotation"></div></section>
+    <p id="heat-source"></p>
+    <details class="zt-box heat-method"><summary>评分规则与数据范围 · v1</summary>
+      <p>按交易活跃度 25%、相对市场强度 20%、板块联动性 20%、涨停与连板 15%、持续性 10%、市场关注度 10% 加权。点开每项查看样本和计算依据。单项限制在 0 至 100 分，缺失项不计入分母。加权分按最大余数法分配到百分位，合计等于总分。缺少相对强度或联动性、有效权重不足 40% 时不评分。不同覆盖权重的分数仅供参考。</p>
+      <p>市场与板块涨跌幅为样本等权平均，股票取当日涨跌幅。行业取当日行业归属，概念仅采集成交额靠前的 16 个板块，成分可重叠。热力图最多显示 16 个板块，面积按有效成分成交额。个股榜显示前 100。涨跌停仅统计东方财富专题股池与样本的交集，未覆盖证券可能遗漏。人气榜为采集时的前 100 名。</p>
+      <p>日期按北京时间。仅在手动更新后积累收盘快照，历史均额最多使用此前 20 个有效快照。曲线按已有快照绘制，未采集的交易日不补值。热度反映交易和关注程度，不代表资金净流入或未来收益。</p>
+    </details>
+  </div>
+  <dialog id="heat-dialog"><header><h2 id="heat-members-title"></h2><form method="dialog"><button>关闭</button></form></header><div id="heat-members"></div></dialog>
+</main>
+{% include "workbench-chart-assets.html" %}
+<script src="/assets/market-heat.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

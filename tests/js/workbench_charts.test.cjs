@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 function element() {
   return {
-    children: [], events: {},
+    children: [], events: {}, style: {},
     setAttribute(name, value) { this[name] = value; },
     append(...items) { this.children.push(...items); },
     replaceChildren() { this.children.length = 0; },
@@ -25,7 +25,7 @@ function harness(withLibrary = true) {
     remove() { this.removed = true; },
   };
   const window = withLibrary ? {LightweightCharts: {
-    createChart: () => chart, CrosshairMode: {Normal: 0}, LineSeries: {},
+    createChart: (_, options) => { chart.options = options; return chart; }, CrosshairMode: {Normal: 0}, LineSeries: {},
   }} : {};
   vm.runInNewContext(readFileSync(join(__dirname,
     "../../src/ai_quant_assistant/web/static/workbench-charts.js"), "utf8"),
@@ -94,4 +94,61 @@ test("technical subchart separates RSI from price and clears its canvas", () => 
   const select=host.children[0].children[0]; select.value="rsi_14"; select.events.change();
   assert.deepEqual(JSON.parse(JSON.stringify(series.at(-1).points.map(row=>row.value))),[45,55]);
   ui.clear(host); assert.equal(chart.removed,true);
+});
+
+test("terminal shows a dated tooltip until a point is locked", () => {
+  const {host, ui, series, chart} = harness();
+  host.id = "zt-chart";
+  ui.draw(host, rows, "date", [{key:"portfolio_nav",label:"收盘",area:true}], {title:"本地收盘"});
+  const [plot, , output] = host.children;
+  const [hint] = plot.children;
+  const time = series[1].points[0].time;
+  const point = {x:60, y:70};
+  assert.equal(chart.options.timeScale.tickMarkFormatter(time, 2), "11-01");
+  assert.equal(chart.options.timeScale.tickMarkFormatter(time, 1), "2026-11");
+  chart.hover({time,point});
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, "2026-11-01 · 收盘 1");
+  chart.click({time});
+  chart.hover({time:series[1].points[1].time,point});
+  assert.equal(hint.hidden, true);
+  assert.match(output.textContent, /已选 2026-11-01/);
+});
+
+test("linked charts forward zoom both ways without recursion or disposed plot updates", () => {
+  function scale() {
+    return {
+      fitContent() {},
+      getVisibleLogicalRange() { return this.range; },
+      subscribeVisibleLogicalRangeChange(fn) { this.follow = fn; },
+      setVisibleLogicalRange(range) { this.range = range; this.follow(range); },
+    };
+  }
+  const left = scale(), right = scale();
+  const {host, ui, chart} = harness();
+  chart.timeScale = () => left;
+  const control = ui.drawNav(host, rows);
+  const [plot] = host.children;
+  plot.isConnected = true;
+  control.syncWith({timeScale:right});
+  left.setVisibleLogicalRange({from:0, to:2});
+  assert.equal(right.range, left.range);
+  right.setVisibleLogicalRange({from:1, to:2});
+  assert.equal(right.range, left.range);
+  plot.isConnected = false;
+  left.setVisibleLogicalRange({from:0, to:2});
+  assert.equal(right.range.from, 1);
+});
+
+test("market heat Escape returns both readout and score breakdown to latest snapshot", () => {
+  const {host, ui, series, chart} = harness();
+  const selected = [];
+  ui.draw(host, rows, "date", [{key:"portfolio_nav",label:"热度"}], {
+    title:"热度", onSelect:day=>selected.push(day), resetOnEscape:true
+  });
+  const [plot, , output] = host.children;
+  chart.click({time:series[1].points[0].time});
+  plot.events.keydown({key:"Escape",preventDefault() {}});
+  assert.deepEqual(selected, ["2026-11-01","2026-11-03"]);
+  assert.match(output.textContent,/2026-11-03/);
 });

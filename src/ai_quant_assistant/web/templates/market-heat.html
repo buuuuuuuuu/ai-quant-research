@@ -26,41 +26,135 @@
     <a href="/market/heat?demo=true">用模拟数据体验评分明细 →</a>
   </section>
   <div id="heat-data" hidden>
-    <section class="zt-box" id="heat-strip" aria-label="市场概览"></section>
-    <div class="heat-grid">
-      <section class="zt-box heat-map-panel">
-        <header><h2>板块热力图</h2><div id="heat-mode" class="heat-tabs">
-          <button data-mode="concept">概念</button><button data-mode="industry">行业</button>
-        </div></header>
-        <div id="heat-map"></div>
-        <div class="heat-guide"><span>面积按成交额 · 点击看评分</span><span>−3% <i></i> +3%</span></div>
+    <nav id="heat-view-tabs" class="heat-view-tabs" aria-label="市场热度视图">
+      <button type="button" data-view="overview" aria-pressed="true">概览</button>
+      <button type="button" data-view="boards" aria-pressed="false">板块冷热</button>
+      <button type="button" data-view="sentiment" aria-pressed="false">情绪与热情</button>
+    </nav>
+
+    <div id="heat-panel-overview">
+      <section class="zt-box" id="heat-strip" aria-label="市场概览"></section>
+      <p id="heat-sentiment-line" class="heat-summary-line" hidden></p>
+      <div class="heat-grid">
+        <section class="zt-box heat-map-panel">
+          <header><h2>板块热力图</h2><div id="heat-mode" class="heat-tabs">
+            <button data-mode="concept">概念</button><button data-mode="industry">行业</button>
+          </div></header>
+          <div id="heat-map"></div>
+          <div class="heat-guide"><span>面积按成交额 · 点击看评分</span><span>−3% <i></i> +3%</span></div>
+        </section>
+        <section class="zt-box" id="heat-trend">
+          <header><h2 id="heat-title">市场情绪走势</h2><div id="heat-range" class="heat-tabs">
+            <button data-range="7">近7天</button><button data-range="30">近30天</button><button data-range="90">近90天</button>
+          </div></header>
+          <div id="heat-chart" class="workbench-time-chart"></div>
+          <div id="heat-points" aria-label="最近快照得分"></div>
+        </section>
+        <section class="zt-box heat-rank-panel">
+          <header><h2>热度排行榜</h2><div id="heat-list" class="heat-tabs">
+            <button data-list="boards">板块</button><button data-list="stocks">个股</button>
+          </div><button id="heat-all">展开全部</button></header>
+          <div id="heat-ranking"></div>
+        </section>
+        <section class="zt-box" id="heat-detail">
+          <header><h2>评分明细</h2><select id="heat-day" aria-label="查看逐日得分"></select><button id="heat-market">全市场</button></header>
+          <div id="heat-score" aria-live="polite"></div>
+          <div id="heat-reasons"></div>
+          <div id="heat-related"></div>
+        </section>
+      </div>
+      <section class="zt-box heat-rotation"><header><h2>热点轮动</h2><span id="heat-leaders"></span></header><div id="heat-rotation"></div></section>
+    </div>
+
+    <div id="heat-panel-boards" hidden>
+      <section class="zt-box heat-boards-toolbar">
+        <div id="heat-bkind" class="heat-tabs">
+          <button type="button" data-bkind="concept" aria-pressed="true">概念</button>
+          <button type="button" data-bkind="industry" aria-pressed="false">行业</button>
+        </div>
+        <div id="heat-bsort" class="heat-tabs">
+          <button type="button" data-bsort="hot" aria-pressed="true">最热</button>
+          <button type="button" data-bsort="cold" aria-pressed="false">最冷</button>
+          <button type="button" data-bsort="rising" aria-pressed="false">升温最快</button>
+          <button type="button" data-bsort="falling" aria-pressed="false">降温最快</button>
+        </div>
+        <label class="heat-stat-toggle" id="heat-stat-wrap">
+          <input type="checkbox" id="heat-stat">
+          <span>显示统计类概念</span>
+          <small id="heat-stat-note"></small>
+        </label>
       </section>
-      <section class="zt-box" id="heat-trend">
-        <header><h2 id="heat-title">市场情绪走势</h2><div id="heat-range" class="heat-tabs">
-          <button data-range="7">近7天</button><button data-range="30">近30天</button><button data-range="90">近90天</button>
-        </div></header>
-        <div id="heat-chart" class="workbench-time-chart"></div>
-        <div id="heat-points" aria-label="最近快照得分"></div>
-      </section>
-      <section class="zt-box heat-rank-panel">
-        <header><h2>热度排行榜</h2><div id="heat-list" class="heat-tabs">
-          <button data-list="boards">板块</button><button data-list="stocks">个股</button>
-        </div><button id="heat-all">展开全部</button></header>
-        <div id="heat-ranking"></div>
-      </section>
-      <section class="zt-box" id="heat-detail">
-        <header><h2>评分明细</h2><select id="heat-day" aria-label="查看逐日得分"></select><button id="heat-market">全市场</button></header>
-        <div id="heat-score" aria-live="polite"></div>
-        <div id="heat-reasons"></div>
-        <div id="heat-related"></div>
+      <p id="heat-boards-warn" class="heat-warn" hidden></p>
+      <div class="heat-boards-layout">
+        <section class="zt-box heat-boards-list">
+          <header>
+            <h2 id="heat-boards-title">板块冷热榜</h2>
+            <span id="heat-boards-count" class="heat-muted"></span>
+          </header>
+          <div id="heat-boards-table" class="heat-scroll"></div>
+          <button type="button" id="heat-boards-more" class="heat-more" hidden>展开全部</button>
+        </section>
+        <section class="zt-box heat-quadrant-card">
+          <header><h2>板块四象限</h2><span class="heat-muted">横轴热度 · 纵轴相对强弱</span></header>
+          <div id="heat-quadrant"></div>
+          <div id="heat-quadrant-summary"></div>
+        </section>
+      </div>
+      <section class="zt-box heat-members-card">
+        <header>
+          <h2 id="heat-side-title">成分股与角色</h2>
+          <select id="heat-member-sort" aria-label="成分股排序">
+            <option value="change">按涨幅</option>
+            <option value="amount">按成交额</option>
+            <option value="fbt">按封板时间</option>
+            <option value="rank">按人气排名</option>
+          </select>
+        </header>
+        <p class="heat-note">规则标签（龙头 / 中军 / 跟风 / 掉队）仅按当日快照生成，不构成推荐。点击标签查看依据。</p>
+        <div id="heat-side-members" class="heat-scroll"></div>
       </section>
     </div>
-    <section class="zt-box heat-rotation"><header><h2>热点轮动</h2><span id="heat-leaders"></span></header><div id="heat-rotation"></div></section>
+
+    <div id="heat-panel-sentiment" hidden>
+      <div class="heat-sent-top">
+        <section class="zt-box heat-sent-main">
+          <header><h2>赚钱效应温度计</h2><span id="heat-sent-badge" class="heat-badge"></span></header>
+          <div id="heat-sent-score"></div>
+          <p id="heat-sent-summary" class="heat-summary-line"></p>
+          <div id="heat-sent-metrics" class="heat-sent-metrics"></div>
+        </section>
+        <section class="zt-box heat-sent-phase2">
+          <header><h2>热情度与观点</h2><span class="heat-badge">二期接入</span></header>
+          <div class="heat-phase2-body">
+            <strong>— <small>/ 100</small></strong>
+            <p>热情度（雪球讨论/关注排行、百度热搜、人气飙升榜）将在二期接入。当前不伪造分数，以免与赚钱效应混淆。</p>
+            <p>观点倾向（看多/看空投票）与股吧抽样计数规划在三期，股吧默认关闭。</p>
+          </div>
+        </section>
+      </div>
+      <div class="heat-sent-grid">
+        <section class="zt-box">
+          <header><h2>赚钱效应走势</h2><div id="heat-sent-range" class="heat-tabs">
+            <button type="button" data-srange="7">近7天</button>
+            <button type="button" data-srange="30" aria-pressed="true">近30天</button>
+            <button type="button" data-srange="90">近90天</button>
+          </div></header>
+          <div id="heat-sent-chart" class="workbench-time-chart"></div>
+        </section>
+        <section class="zt-box">
+          <header><h2>子项明细</h2><span class="heat-muted">点击展开计算依据</span></header>
+          <div id="heat-sent-reasons"></div>
+        </section>
+      </div>
+      <p id="heat-sent-warn" class="heat-warn" hidden></p>
+    </div>
+
     <p id="heat-source"></p>
-    <details class="zt-box heat-method"><summary>评分规则与数据范围 · v1</summary>
-      <p>按交易活跃度 25%、相对市场强度 20%、板块联动性 20%、涨停与连板 15%、持续性 10%、市场关注度 10% 加权。点开每项查看样本和计算依据。单项限制在 0 至 100 分，缺失项不计入分母。加权分按最大余数法分配到百分位，合计等于总分。缺少相对强度或联动性、有效权重不足 40% 时不评分。不同覆盖权重的分数仅供参考。</p>
-      <p>市场与板块涨跌幅为样本等权平均，股票取当日涨跌幅。行业取当日行业归属，概念仅采集成交额靠前的 16 个板块，成分可重叠。热力图最多显示 16 个板块，面积按有效成分成交额。个股榜显示前 100。涨跌停仅统计东方财富专题股池与样本的交集，未覆盖证券可能遗漏。人气榜为采集时的前 100 名。</p>
-      <p>日期按北京时间。仅在手动更新后积累收盘快照，历史均额最多使用此前 20 个有效快照。曲线按已有快照绘制，未采集的交易日不补值。热度反映交易和关注程度，不代表资金净流入或未来收益。</p>
+    <details class="zt-box heat-method"><summary>评分规则与数据范围 · v1 + 一期扩展</summary>
+      <p><strong>原市场热度 v1</strong>：按交易活跃度 25%、相对市场强度 20%、板块联动性 20%、涨停与连板 15%、持续性 10%、市场关注度 10% 加权。单项 0–100，缺失项不计入分母，必要项缺失或有效权重低于 40% 不评分。</p>
+      <p><strong>全量板块冷热分</strong>：按交易活跃度 30%、相对市场强度 30%、板块联动性 25%、换手活跃 15% 加权；最冷榜仅保留有效成分 ≥10 家的板块。冷门表示成交/强度萎缩，不等同于跌幅最大。升温/降温为较前 5 次快照均分的差值，至少需 2 条历史。</p>
+      <p><strong>赚钱效应分</strong>：按上涨占比 25%、涨跌停对比 20%、封板率 15%、昨日涨停今日表现 20%、连板高度 10%、成交额放量 10% 加权；缺失项不计入分母，有效权重低于 60% 不评分。昨日涨停表现优先使用当日有效行情交集。</p>
+      <p>日期按北京时间。仅在手动更新或定时任务执行后积累收盘快照，未采集的交易日不补值。所有标签、热度与温度计仅用于展示复盘，不代表资金净流入、不构成投资建议，也不用于回测历史信号。</p>
     </details>
   </div>
   <dialog id="heat-dialog"><header><h2 id="heat-members-title"></h2><form method="dialog"><button>关闭</button></form></header><div id="heat-members"></div></dialog>

@@ -157,7 +157,12 @@ def test_feed_pagination_date_and_optional_coverage(monkeypatch):
     result = feed.fetch(lambda _: None)
     assert result["benchmark"] == 1.2 and len(result["stocks"]) == 1099
     assert result["up"] == {"600001": 2}
-    assert result["ranks"] is None and result["down"] is None and len(result["warnings"]) == 2
+    assert (
+        result["ranks"] is None
+        and result["down"] is None
+        and result["zb"] is None
+        and len(result["warnings"]) == 3
+    )
     assert result["concepts"]["BK0001"]["members"] == ["600001"]
     monkeypatch.setattr(feed, "request", lambda *args: {"total": 5, "diff": [{"f12": "600001"}]})
     with pytest.raises(FeedError, match="重复"):

@@ -4,7 +4,7 @@ import re
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from ai_quant_assistant.domain.models import (
     BatchEventStudySpec,
@@ -521,6 +521,25 @@ class BackupRestoreRequest(BaseModel):
 
 class BackupPruneRequest(BaseModel):
     apply: bool = False
+
+
+class DailySyncScheduleUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool
+    run_time: str = Field(pattern=r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+    cadence: Literal["weekdays", "every_day", "trading_days"] = "weekdays"
+    targets: list[Literal["incremental_sync", "market_heat", "gold_price", "security_master"]] = (
+        Field(default_factory=lambda: ["incremental_sync"], max_length=10)
+    )
+    confirm: StrictBool
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class DailySyncScheduleRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: StrictBool
 
 
 class CopilotConversationRequest(BaseModel):

@@ -227,6 +227,73 @@
         </div>
       </div>
       <div id="operations-message" class="operations-message" aria-live="polite"></div>
+      <article id="daily-schedule-panel" class="panel schedule-panel" aria-labelledby="schedule-panel-title">
+        <div class="schedule-head">
+          <div>
+            <p class="eyebrow">DAILY SCHEDULE</p>
+            <h3 id="schedule-panel-title">每日定时更新</h3>
+            <p class="muted schedule-lead">设置每天固定时间（北京时间）自动联网更新已勾选的数据项；服务重启后自动恢复排期。</p>
+          </div>
+          <span id="schedule-badge" class="quality-pill schedule-badge">未开启</span>
+        </div>
+        <form id="daily-schedule-form" class="schedule-form" novalidate>
+          <div class="schedule-controls">
+            <label class="schedule-toggle">
+              <input id="schedule-enabled" type="checkbox">
+              <span><strong>启用每日定时更新</strong><small>关闭后不会自动触发，已保存配置仍保留</small></span>
+            </label>
+            <label class="field">
+              <span>每日更新时间 <small>北京时间（Asia/Shanghai）</small></span>
+              <input id="schedule-run-time" type="time" value="18:30" required>
+            </label>
+            <label class="field">
+              <span>执行日策略</span>
+              <select id="schedule-cadence">
+                <option value="weekdays">仅工作日（周一至周五）</option>
+                <option value="trading_days">仅交易日（按本地交易日历）</option>
+                <option value="every_day">每天（含周末）</option>
+              </select>
+            </label>
+          </div>
+          <fieldset class="schedule-targets-fieldset">
+            <legend>勾选需要定时更新的数据项</legend>
+            <div id="schedule-targets" class="schedule-targets">
+              <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="incremental_sync" checked>
+                <span><strong>核心增量同步</strong><small>同步已管理股票（开启自动更新）行情、指数基准、上市公司公告与财务指标。</small></span>
+              </label>
+              <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="market_heat">
+                <span><strong>市场热度快照</strong><small>采集东方财富当日收盘市场热度快照（建议将更新时间设在 15:30 之后）。</small></span>
+              </label>
+              <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="gold_price">
+                <span><strong>黄金走势</strong><small>更新上海黄金交易所 Au99.99 日线收盘价。</small></span>
+              </label>
+              <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="security_master">
+                <span><strong>证券主数据目录</strong><small>更新 A 股证券代码与名称目录（不下载历史行情，不自动扩大同步范围）。</small></span>
+              </label>
+            </div>
+          </fieldset>
+          <p id="schedule-calendar-warning" class="schedule-warning" role="alert" hidden></p>
+          <div class="schedule-actions">
+            <label class="schedule-confirm">
+              <input id="schedule-confirm" type="checkbox">
+              <span>我确认保存上述每日定时更新设置（开启后将在到达预定时间时自动联网采集已勾选数据）</span>
+            </label>
+            <div class="schedule-buttons">
+              <button id="schedule-save" class="primary-button" type="submit"><span>保存定时设置</span><b aria-hidden="true">✓</b></button>
+              <button id="schedule-run-now" class="secondary-button" type="button">按已保存配置立即执行一次</button>
+            </div>
+          </div>
+          <p id="schedule-message" class="schedule-message" role="status" aria-live="polite"></p>
+        </form>
+        <div id="schedule-summary" class="schedule-summary">
+          <p class="empty-state">正在读取每日定时更新状态…</p>
+        </div>
+        <p class="muted schedule-footnote">提示：若服务停机错过预定时间超过 15 分钟或已跨日，本次将记为“已跳过”并顺延至下一计划，避免盘中补跑。生产环境开启页面定时更新后，建议停用系统级 <code>ai-quant-sync.timer</code> 以免重复同步。</p>
+      </article>
       <div class="operations-grid">
         <article class="panel operations-panel"><h3>最近同步</h3><div id="sync-status-list"><p class="empty-state">正在读取同步状态…</p></div></article>
         <article class="panel operations-panel"><h3>后台任务</h3><div id="operations-task-list"><p class="empty-state">正在读取后台任务…</p></div></article>

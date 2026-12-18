@@ -7,7 +7,7 @@ from typing import Any
 
 from ai_quant_assistant.domain.models import DEFAULT_RESEARCH_SYMBOLS
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 
 @dataclass(frozen=True, slots=True)
@@ -1466,6 +1466,33 @@ MIGRATIONS = (
             """CREATE TABLE national_team_schedule (
                 schedule_id INTEGER PRIMARY KEY, enabled BOOLEAN NOT NULL,
                 spec_json VARCHAR NOT NULL, next_at TIMESTAMPTZ, error VARCHAR
+            )""",
+        ),
+    ),
+    Migration(
+        version=23,
+        name="daily_sync_schedule",
+        statements=(
+            """CREATE TABLE daily_sync_schedule (
+                schedule_id INTEGER PRIMARY KEY CHECK (schedule_id = 1),
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                run_time VARCHAR NOT NULL DEFAULT '18:30',
+                timezone VARCHAR NOT NULL DEFAULT 'Asia/Shanghai',
+                cadence VARCHAR NOT NULL DEFAULT 'weekdays'
+                    CHECK (cadence IN ('weekdays', 'every_day', 'trading_days')),
+                targets_json VARCHAR NOT NULL DEFAULT '["incremental_sync"]',
+                next_run_at TIMESTAMPTZ,
+                last_slot_key VARCHAR,
+                last_run_at TIMESTAMPTZ,
+                last_task_id VARCHAR,
+                last_status VARCHAR
+                    CHECK (last_status IS NULL OR last_status IN (
+                        'queued', 'running', 'succeeded', 'partial', 'failed', 'skipped'
+                    )),
+                last_error VARCHAR,
+                revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                updated_by VARCHAR NOT NULL DEFAULT 'system',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )""",
         ),
     ),

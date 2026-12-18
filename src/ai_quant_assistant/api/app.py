@@ -26,6 +26,7 @@ from ai_quant_assistant.ai.repository import CopilotRepository
 from ai_quant_assistant.ai.tool_registry import copilot_tool_catalog, require_allowed_tool
 from ai_quant_assistant.api.auth import SESSION_COOKIE, WebAuthenticator, safe_next_path
 from ai_quant_assistant.api.backtest_tasks import BacktestTaskManager
+from ai_quant_assistant.api.daily_schedule_tasks import DailySyncScheduler
 from ai_quant_assistant.api.gold_routes import gold_router
 from ai_quant_assistant.api.managed_stock_routes import managed_stock_router
 from ai_quant_assistant.api.managed_stock_tasks import ManagedStockTaskManager
@@ -47,6 +48,8 @@ from ai_quant_assistant.api.schemas import (
     CopilotConversationRequest,
     CopilotMessageRequest,
     DailySignalStrategyRequest,
+    DailySyncScheduleRunRequest,
+    DailySyncScheduleUpdateRequest,
     DocumentCompareRequest,
     DocumentEventReviewRequest,
     DocumentEventStudyRequest,
@@ -82,6 +85,7 @@ from ai_quant_assistant.errors import QuantResearchError
 from ai_quant_assistant.providers.akshare_provider import AkShareProvider
 from ai_quant_assistant.providers.base import MarketDataProvider
 from ai_quant_assistant.providers.fixture_provider import FixtureProvider
+from ai_quant_assistant.providers.gold_history import GoldHistory
 from ai_quant_assistant.providers.local_provider import LocalFirstProvider
 from ai_quant_assistant.providers.normalization import FINANCIAL_METRICS
 from ai_quant_assistant.reports.chart_assets import upgrade_saved_report
@@ -91,10 +95,15 @@ from ai_quant_assistant.research.factor_backtest import FactorBacktestService
 from ai_quant_assistant.research.factor_lab import FactorLabService
 from ai_quant_assistant.research.screener import PointInTimeScreener
 from ai_quant_assistant.research.service import InterimReportResearchService
+from ai_quant_assistant.storage.daily_schedule import (
+    DailySyncConflictError,
+    DailySyncScheduleService,
+)
 from ai_quant_assistant.storage.data_explorer import DataExplorer
 from ai_quant_assistant.storage.database import LocalDatabase
 from ai_quant_assistant.storage.layout import DataLayout
 from ai_quant_assistant.storage.managed_stocks import ManagedStockService
+from ai_quant_assistant.storage.market_heat import HeatStore
 from ai_quant_assistant.storage.monitoring import (
     OperationAlertRepository,
     OperationAuditRepository,
@@ -191,11 +200,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     national_team_service = NationalTeamService(database)
     national_team_tasks = NationalTeamTaskManager(national_team_service, datasets=(national_team_service.dataset,), worker_name="national-team")
     index_fund_tasks = ManagedStockTaskManager(IndexFundSync(database), datasets=(IndexFundSync.dataset,), worker_name="index-fund")
-    security_master_tasks = SecurityMasterTaskManager(
-        SecurityMasterRefreshService.from_settings(
-            database, resolved_settings, task_repository, operation_lock,
-        )
+    security_master_service = SecurityMasterRefreshService.from_settings(
+        database, resolved_settings, task_repository, operation_lock,
     )
+    security_master_tasks = SecurityMasterTaskManager(security_master_service)
+    heat_store = HeatStore(resolved_settings.cache_dir)
+    gold_history = GoldHistory(resolved_settings.cache_dir)
+    daily_schedule_service = DailySyncScheduleService(
+        database=database,
+        tasks=task_repository,
+        sync_service=sync_service,
+        heat_store=heat_store,
+        gold_history=gold_history,
+        security_master_service=security_master_service,
+        audit=audit_repository,
+    )
+    daily_sync_scheduler = DailySyncScheduler(daily_schedule_service)
     stock_pool_sync_tasks = StockPoolSyncTaskManager(
         pools=stock_pools,
         repository=task_repository,
@@ -214,6 +234,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         alert_repository,
         audit_repository,
         monitor,
+        schedule_service=daily_schedule_service,
     )
     run_repository = BacktestRunRepository(resolved_settings.artifact_dir)
     task_manager = BacktestTaskManager(
@@ -279,7 +300,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         index_fund_tasks.start()
         national_team_tasks.start()
         daily_signal_manager.start()
+        daily_sync_scheduler.start()
         yield
+        daily_sync_scheduler.shutdown()
         managed_stock_tasks.shutdown()
         research_data_tasks.shutdown()
         index_fund_tasks.shutdown()
@@ -312,6 +335,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.task_repository = task_repository
     app.state.backup_service = backup_service
     app.state.sync_service = sync_service
+    app.state.daily_schedule_service = daily_schedule_service
+    app.state.daily_sync_scheduler = daily_sync_scheduler
     app.state.audit_repository = audit_repository
     app.state.alert_repository = alert_repository
     app.state.platform_monitor = monitor
@@ -341,10 +366,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(terminal_router(
         database, resolved_settings.cache_dir, run_repository, daily_signal_repository
     ))
-    app.include_router(heat_router(resolved_settings.cache_dir, templates, asset_version, resolved_settings.web_username))
-    app.include_router(gold_router(
-        resolved_settings.cache_dir, templates, asset_version, resolved_settings.web_username
-    ))
+    app.include_router(
+        heat_router(
+            resolved_settings.cache_dir,
+            templates,
+            asset_version,
+            resolved_settings.web_username,
+            store=heat_store,
+        )
+    )
+    app.include_router(
+        gold_router(
+            resolved_settings.cache_dir,
+            templates,
+            asset_version,
+            resolved_settings.web_username,
+            history=gold_history,
+        )
+    )
     from ai_quant_assistant.api.index_fund_routes import index_fund_router
 
     app.include_router(national_team_router(national_team_service, national_team_tasks, templates, asset_version, resolved_settings.web_username))
@@ -1488,6 +1527,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             object_id=task["task_id"],
         )
         return task
+
+    @app.get("/api/v1/ops/schedule")
+    def get_daily_sync_schedule() -> dict[str, Any]:
+        return daily_schedule_service.get()
+
+    @app.put("/api/v1/ops/schedule")
+    @app.post("/api/v1/ops/schedule")
+    def update_daily_sync_schedule(request: DailySyncScheduleUpdateRequest) -> dict[str, Any]:
+        try:
+            return daily_schedule_service.update(
+                enabled=request.enabled,
+                run_time=request.run_time,
+                cadence=request.cadence,
+                targets=request.targets,
+                confirm=request.confirm,
+                actor=resolved_settings.web_username,
+                expected_revision=request.expected_revision,
+            )
+        except DailySyncConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/ops/schedule/run-now", status_code=202)
+    def run_daily_sync_schedule_now(request: DailySyncScheduleRunRequest) -> dict[str, Any]:
+        try:
+            return daily_sync_scheduler.submit_manual(
+                confirm=request.confirm,
+                actor=resolved_settings.web_username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/ops/backup", status_code=202)
     def create_database_backup() -> dict[str, Any]:

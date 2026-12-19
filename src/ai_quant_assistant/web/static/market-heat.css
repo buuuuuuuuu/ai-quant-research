@@ -132,3 +132,99 @@
 #heat-strip>button:hover { background:var(--tint) }
 #heat-chart { scroll-margin-top:78px }
 #heat-trend { scroll-margin-top:76px }
+
+/* Phase-1 tabs, board heat ranking, quadrant, roles & sentiment thermometer */
+.heat-view-tabs { display:flex; gap:6px; overflow-x:auto; padding-bottom:4px; margin-bottom:14px; border-bottom:1px solid var(--line-soft); scrollbar-width:thin }
+.heat-view-tabs button { flex:none; padding:9px 16px; border-radius:8px 8px 0 0; color:var(--muted); font-weight:600; white-space:nowrap; border-bottom:2px solid transparent }
+.heat-view-tabs button[aria-pressed=true] { color:var(--accent); background:var(--tint); border-bottom-color:var(--action) }
+.heat-muted { color:var(--muted); font-size:12px }
+.heat-summary-line { margin:0 0 14px; padding:10px 14px; border-radius:8px; background:var(--surface); border-left:3px solid var(--action); color:var(--ink); font-size:13px }
+.heat-warn { margin:10px 0; padding:9px 13px; border-radius:8px; background:var(--surface); border:1px solid var(--line); color:var(--muted); font-size:12px }
+.heat-scroll { overflow-x:auto; -webkit-overflow-scrolling:touch }
+.heat-more { display:block; width:100%; padding:10px; border-top:1px solid var(--line-soft) !important; border-radius:0 !important; font-size:13px }
+
+.heat-boards-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:12px 15px; margin-bottom:14px }
+.heat-stat-toggle { display:inline-flex; align-items:center; gap:6px; margin-left:auto; font-size:13px; color:var(--ink); cursor:pointer }
+.heat-stat-toggle small { color:var(--muted); font-size:12px }
+.heat-boards-layout { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(320px,1fr); gap:15px; align-items:start }
+.heat-members-card { margin-top:15px }
+.heat-boards-list { min-width:0 }
+#heat-boards-table tr.active { background:var(--tint) }
+#heat-boards-table tr.is-stat td:first-child button::after { content:"统计"; margin-left:6px; font-size:11px; color:var(--muted); background:var(--surface); padding:1px 5px; border-radius:4px }
+#heat-boards-table button.board-pick { display:inline-flex; align-items:center; gap:7px; padding:3px 0; font-weight:600; color:var(--ink); text-align:left; min-height:0 }
+#heat-boards-table button.board-pick span.idx { width:22px; text-align:center; font-size:12px; color:var(--muted); background:var(--surface); border-radius:6px; flex:none }
+#heat-boards-table td.up,#heat-side-members td.up,.heat-member-card .up { color:var(--rise) }
+#heat-boards-table td.down,#heat-side-members td.down,.heat-member-card .down { color:var(--fall) }
+.heat-qbadge { display:inline-block; padding:2px 7px; border-radius:5px; font-size:11px; font-weight:600; white-space:nowrap; background:var(--surface); color:var(--muted) }
+.heat-qbadge.leading { background:color-mix(in srgb,var(--rise) 14%,transparent); color:var(--rise) }
+.heat-qbadge.distribution { background:color-mix(in srgb,#d97706 16%,transparent); color:#b45309 }
+.heat-qbadge.resilient { background:var(--tint); color:var(--accent) }
+.heat-qbadge.weak { background:color-mix(in srgb,var(--fall) 14%,transparent); color:var(--fall) }
+[data-theme=dark] .heat-qbadge.distribution { color:#fbbf24 }
+
+#heat-quadrant { padding:10px 12px 4px }
+#heat-quadrant svg { width:100%; height:auto; display:block }
+#heat-quadrant .q-dot { cursor:pointer; transition:opacity .12s }
+#heat-quadrant .q-dot:hover { opacity:1 !important }
+#heat-quadrant-summary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; padding:8px 12px 12px }
+.heat-qsum-btn { display:flex; justify-content:space-between; align-items:center; gap:6px; padding:7px 10px !important; border:1px solid var(--line-soft) !important; background:var(--surface) !important; font-size:12px !important; color:var(--ink) !important; min-height:0 }
+.heat-qsum-btn strong { font-size:14px }
+
+.heat-role-pill { display:inline-flex; align-items:center; justify-content:center; width:auto; height:auto; min-width:0; min-height:0 !important; line-height:1.25; padding:3px 8px !important; border-radius:999px !important; font-size:11px !important; font-weight:650; border:1px solid transparent !important; white-space:nowrap }
+.heat-role-pill.leader { background:color-mix(in srgb,var(--rise) 16%,transparent) !important; color:var(--rise) !important }
+.heat-role-pill.core { background:var(--tint) !important; color:var(--accent) !important }
+.heat-role-pill.follower { background:color-mix(in srgb,#d97706 15%,transparent) !important; color:#b45309 !important }
+.heat-role-pill.laggard { background:color-mix(in srgb,var(--fall) 15%,transparent) !important; color:var(--fall) !important }
+[data-theme=dark] .heat-role-pill.follower { color:#fbbf24 !important }
+#heat-side-members :is(th,td) { padding:8px 6px; font-size:12px }
+#heat-side-members :is(th,td):first-child { padding-left:12px }
+#heat-side-members :is(th,td):last-child { padding-right:12px }
+#heat-side-members td:nth-child(2) { white-space:nowrap }
+.heat-limit-tag { display:inline-block; font-size:11px; padding:1px 5px; border-radius:4px; margin-left:4px; white-space:nowrap }
+.heat-limit-tag.limit_up { background:color-mix(in srgb,var(--rise) 15%,transparent); color:var(--rise) }
+.heat-limit-tag.broken { background:color-mix(in srgb,#d97706 16%,transparent); color:#b45309 }
+.heat-limit-tag.limit_down { background:color-mix(in srgb,var(--fall) 15%,transparent); color:var(--fall) }
+.heat-role-why { background:var(--surface); padding:8px 12px; border-radius:7px; margin:4px 12px 10px; font-size:12px; color:var(--muted) }
+.heat-member-cards { display:none; padding:8px 12px 12px; gap:8px }
+.heat-member-card { border:1px solid var(--line-soft); border-radius:9px; padding:10px 12px; display:grid; gap:6px; background:var(--paper) }
+.heat-member-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.heat-member-card-meta { display:flex; flex-wrap:wrap; gap:8px 12px; font-size:12px; color:var(--muted) }
+
+.heat-sent-top { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(260px,1fr); gap:15px; margin-bottom:15px }
+.heat-sent-main #heat-sent-score { display:flex; align-items:baseline; gap:10px; padding:16px 15px 6px }
+.heat-sent-main #heat-sent-score strong { font-size:clamp(34px,3.6vw,46px); letter-spacing:-.04em; line-height:1 }
+.heat-sent-main #heat-sent-summary { margin:6px 15px 14px }
+.heat-sent-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-top:1px solid var(--line-soft) }
+.heat-sent-metrics div { padding:12px 10px; text-align:center; border-right:1px solid var(--line-soft); border-bottom:1px solid var(--line-soft); min-width:0 }
+.heat-sent-metrics div:nth-child(4n) { border-right:0 }
+.heat-sent-metrics span { display:block; font-size:12px; color:var(--muted); margin-bottom:3px }
+.heat-sent-metrics strong { font-size:16px }
+.heat-phase2-body { padding:16px 15px; display:grid; gap:10px; color:var(--muted); font-size:13px }
+.heat-phase2-body strong { font-size:32px; color:var(--muted); line-height:1 }
+.heat-phase2-body strong small { font-size:14px; font-weight:400 }
+.heat-sent-grid { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:15px; align-items:start }
+#heat-sent-chart { margin:10px 12px 12px; min-height:240px }
+#heat-sent-chart .workbench-time-plot { height:195px }
+#heat-sent-reasons button { display:inline-flex; align-items:center; gap:7px; padding:4px 0; color:var(--ink); font-weight:600; background:transparent; text-align:left }
+#heat-sent-reasons button span { color:var(--accent) }
+#heat-sent-reasons td:last-child { font-weight:650; color:var(--accent) }
+#heat-sent-reasons .explain td { color:var(--muted); font-weight:400; white-space:normal; background:var(--surface); text-align:left; padding:10px 14px }
+
+@media(max-width:1024px) {
+  .heat-boards-layout,.heat-sent-top,.heat-sent-grid { grid-template-columns:minmax(0,1fr) }
+  .heat-stat-toggle { margin-left:0 }
+}
+@media(max-width:640px) {
+  .heat-sent-metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .heat-sent-metrics div:nth-child(4n) { border-right:1px solid var(--line-soft) }
+  .heat-sent-metrics div:nth-child(2n) { border-right:0 }
+  .heat-member-table-wrap { display:none }
+  .heat-member-cards { display:grid }
+  #heat-boards-table :is(th,td) { padding-inline:6px; font-size:12px }
+  #heat-boards-table .col-hide-sm { display:none }
+  .heat-view-tabs button { padding:8px 12px; font-size:13px }
+  .heat-boards-toolbar { padding:10px }
+  #heat-quadrant-summary { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  #heat-sent-reasons :is(th,td) { padding-inline:6px; font-size:12px }
+}
+

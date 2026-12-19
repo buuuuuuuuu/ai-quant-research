@@ -42,11 +42,28 @@ def _number(value):
     return result
 
 
+def _opt_int(value):
+    if value in (None, "", "-", "--"):
+        return None
+    result = int(value)
+    return result if result >= 0 else None
+
+
+def _fmt_time(value):
+    if value in (None, "", "-", "--"):
+        return None
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,6}", text):
+        return None
+    padded = text.zfill(6)
+    return f"{padded[0:2]}:{padded[2:4]}:{padded[4:6]}"
+
+
 class HeatFeed:
     def __init__(self, now=None):
         self.now = now or datetime.now(SHANGHAI)
         self.day = self.now.date().isoformat()
-        self.deadline = monotonic() + 240
+        self.deadline = monotonic() + 300
 
     def _response(self, url, params=None, body=None):
         remaining = self.deadline - monotonic()
@@ -89,7 +106,7 @@ class HeatFeed:
             raise FeedError("未返回数据")
         return payload[key]
 
-    def listing(self, scope, max_pages=100, top=False):
+    def listing(self, scope, max_pages=100, top=False, fields="f12,f14,f3,f6,f100,f124"):
         rows = {}
         total = None
         for page in range(1, max_pages + 1):
@@ -105,7 +122,7 @@ class HeatFeed:
                     "invt": 2,
                     "fid": "f6" if top else "f12",
                     "fs": scope,
-                    "fields": "f12,f14,f3,f6,f100,f124",
+                    "fields": fields,
                 },
             )
             if total is None:
@@ -211,27 +228,118 @@ class HeatFeed:
                 return self._valid_stocks(rows)
             page += 1
 
-    def limits(self, up):
+    def _pool(self, endpoint, sort, pagesize=10000):
         data = self.request(
-            "https://push2ex.eastmoney.com/getTopic" + ("ZT" if up else "DT") + "Pool",
+            f"https://push2ex.eastmoney.com/{endpoint}",
             {
                 "ut": "7eea3edcaed734bea9cbfc24409ed989",
                 "dpt": "wz.ztzt",
                 "Pageindex": 0,
-                "pagesize": 10000,
-                "sort": "fbt:asc" if up else "fund:asc",
+                "pagesize": pagesize,
+                "sort": sort,
                 "date": self.day.replace("-", ""),
             },
         )
-        rows = data["pool"]
+        rows = data.get("pool") or []
+        tc = int(data.get("tc", len(rows)))
+        if len(rows) != tc:
+            raise FeedError("专题股池分页不完整")
+        seen = set()
+        for row in rows:
+            code = row.get("c")
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or code in seen:
+                raise FeedError("专题股池代码缺失或重复")
+            seen.add(code)
+        return rows
+
+    def limits(self, up):
+        rows = self._pool(
+            "getTopic" + ("ZT" if up else "DT") + "Pool", "fbt:asc" if up else "fund:asc"
+        )
         values = {row["c"]: int(row["lbc"]) if up else 1 for row in rows}
-        if (
-            len(values) != int(data.get("tc", len(rows)))
-            or len(rows) != len(values)
-            or any(not re.fullmatch(r"[0-9]{6}", c) or v < 1 for c, v in values.items())
-        ):
-            raise FeedError("涨跌停池缺失或重复")
+        if any(v < 1 for v in values.values()):
+            raise FeedError("涨跌停池连板数异常")
         return values
+
+    def zt_detail(self):
+        rows = self._pool("getTopicZTPool", "fbt:asc")
+        up = {}
+        meta = {}
+        for row in rows:
+            code = row["c"]
+            lbc = int(row["lbc"])
+            if lbc < 1:
+                raise FeedError("涨停池连板数异常")
+            up[code] = lbc
+            meta[code] = dict(
+                lbc=lbc,
+                fbt=_fmt_time(row.get("fbt")),
+                lbt=_fmt_time(row.get("lbt")),
+                zbc=_opt_int(row.get("zbc")),
+            )
+        return up, meta
+
+    def zb_pool(self):
+        rows = self._pool("getTopicZBPool", "fbt:asc", pagesize=5000)
+        return {
+            row["c"]: dict(
+                fbt=_fmt_time(row.get("fbt")),
+                zbc=_opt_int(row.get("zbc")),
+            )
+            for row in rows
+        }
+
+    def yesterday_zt_pool(self):
+        rows = self._pool("getYesterdayZTPool", "zs:desc", pagesize=5000)
+        return {
+            row["c"]: dict(
+                change=_number(row.get("zdp")),
+                lbc=_opt_int(row.get("lbc")),
+            )
+            for row in rows
+        }
+
+    def board_listing(self, kind):
+        scope = "m:90 t:2 f:!50" if kind == "industry" else "m:90 t:3 f:!50"
+        raw = self.listing(
+            scope,
+            max_pages=25,
+            top=False,
+            fields="f12,f14,f3,f6,f8,f104,f105,f128,f136,f140",
+        )
+        items = []
+        for code, row in raw.items():
+            if not re.fullmatch(r"BK[0-9]{3,8}", code):
+                continue
+            name = str(row.get("f14") or "").strip()
+            if not name or name in ("-", "--"):
+                continue
+            leader_name = row.get("f128")
+            leader_code = row.get("f140")
+            items.append(
+                dict(
+                    code=code,
+                    kind=kind,
+                    name=name,
+                    change=_number(row.get("f3")),
+                    amount=_number(row.get("f6")),
+                    turnover=_number(row.get("f8")),
+                    adv=_opt_int(row.get("f104")),
+                    dec=_opt_int(row.get("f105")),
+                    leader_name=(
+                        str(leader_name)
+                        if isinstance(leader_name, str) and leader_name not in ("", "-", "--")
+                        else None
+                    ),
+                    leader_code=(
+                        str(leader_code)
+                        if isinstance(leader_code, str) and re.fullmatch(r"[0-9]{6}", leader_code)
+                        else None
+                    ),
+                    leader_change=_number(row.get("f136")),
+                )
+            )
+        return items
 
     def popularity(self):
         rows = self.request(
@@ -280,7 +388,7 @@ class HeatFeed:
             raise FeedError("当日有效股票不足全表的 90% 或少于 1,000 家，保留旧快照。")
         return stocks, len(rows)
 
-    def fetch(self, report):
+    def fetch(self, report, extra_board_picker=None):
         if self.now.weekday() >= 5 or self.now.hour < 15:
             raise FeedError("仅在交易日北京时间 15 点后采集当日收盘快照。")
         warnings = []
@@ -320,9 +428,17 @@ class HeatFeed:
                 warnings.append(f"{label}不可用（{_reason(exc)}）")
                 return None
 
-        up = optional("涨停池", lambda: self.limits(True))
+        up_pair = optional("涨停池", self.zt_detail)
+        up, up_meta = up_pair if up_pair is not None else (None, None)
         down = optional("跌停池", lambda: self.limits(False))
+        zb = optional("炸板池", self.zb_pool)
+        yesterday_zt = optional("昨日涨停池", self.yesterday_zt_pool)
         ranks = optional("人气榜", self.popularity)
+
+        industries = optional("全部行业板块", lambda: self.board_listing("industry")) or []
+        all_concepts = optional("全部概念板块", lambda: self.board_listing("concept")) or []
+        board_quotes = industries + all_concepts
+
         boards = optional("概念榜", lambda: self.listing("m:90 t:3 f:!50", top=True))
         concepts = {}
         for code, item in list((boards or {}).items())[:16]:
@@ -335,15 +451,43 @@ class HeatFeed:
             members = optional(code + " 成分", collect)
             if members:
                 concepts[code] = {"name": str(item.get("f14") or code), "members": members}
+
+        # Collect members for hot top-30 & cold bottom-10 concepts beyond the v1 top-16.
+        extra_members = {}
+        if extra_board_picker and all_concepts:
+            targets = [
+                code
+                for code in extra_board_picker(all_concepts, benchmark)
+                if code not in concepts and re.fullmatch(r"BK[0-9]{3,8}", code)
+            ]
+            for code in targets:
+                if self.deadline - monotonic() < 30:
+                    warnings.append("接近采集时限，部分热门/冷门概念成分已跳过")
+                    break
+
+                def collect_extra(board=code):
+                    return sorted(
+                        stocks.keys() & self.listing(f"b:{board} f:!50", max_pages=25).keys()
+                    )
+
+                members = optional(code + " 成分", collect_extra)
+                if members:
+                    extra_members[code] = members
+
         return dict(
             date=self.day,
             source="，".join(f"{label}取自{src}" for label, src in sources.items()),
             benchmark=benchmark,
             stocks=stocks,
             up=up,
+            up_meta=up_meta,
             down=down,
+            zb=zb,
+            yesterday_zt=yesterday_zt,
             ranks=ranks,
             concepts=concepts,
+            board_quotes=board_quotes,
+            extra_members=extra_members,
             count=count,
             warnings=warnings,
         )

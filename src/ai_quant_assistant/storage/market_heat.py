@@ -11,14 +11,278 @@ import pyarrow.parquet as pq
 
 from ai_quant_assistant.providers.market_heat import SHANGHAI, HeatFeed
 from ai_quant_assistant.research.market_heat import compute
+from ai_quant_assistant.research.market_sentiment import (
+    compute_boards,
+    compute_sentiment,
+    pick_extra_concepts,
+)
 from ai_quant_assistant.storage.locks import InterProcessFileLock
 
 SUMMARY = ("key", "kind", "name", "score", "weight", "amount", "change", "excess", "up", "count")
+BOARD_SUMMARY = (
+    "key",
+    "kind",
+    "code",
+    "name",
+    "score",
+    "weight",
+    "amount",
+    "change",
+    "excess",
+    "turnover",
+    "adv",
+    "dec",
+    "count",
+    "is_stat",
+    "quadrant",
+    "delta5",
+    "streak",
+    "top10",
+    "has_detail",
+    "leader_name",
+    "leader_code",
+    "leader_change",
+)
+SENTIMENT_SUMMARY = (
+    "day",
+    "score",
+    "weight",
+    "adv",
+    "dec",
+    "up_count",
+    "down_count",
+    "zb_count",
+    "max_lbc",
+    "seal_rate",
+    "yesterday_zt_change",
+    "amount",
+    "amount_ratio",
+)
+
+
+BOARD_SCHEMA = pa.schema(
+    [
+        ("key", pa.string()),
+        ("kind", pa.string()),
+        ("code", pa.string()),
+        ("name", pa.string()),
+        ("score", pa.float64()),
+        ("weight", pa.int64()),
+        ("amount", pa.float64()),
+        ("change", pa.float64()),
+        ("excess", pa.float64()),
+        ("turnover", pa.float64()),
+        ("adv", pa.int64()),
+        ("dec", pa.int64()),
+        ("count", pa.int64()),
+        ("is_stat", pa.bool_()),
+        ("quadrant", pa.string()),
+        ("delta5", pa.float64()),
+        ("streak", pa.int64()),
+        ("top10", pa.bool_()),
+        ("has_detail", pa.bool_()),
+        ("leader_name", pa.string()),
+        ("leader_code", pa.string()),
+        ("leader_change", pa.float64()),
+        ("day", pa.string()),
+        ("payload", pa.string()),
+    ]
+)
+
+SENTIMENT_SCHEMA = pa.schema(
+    [
+        ("day", pa.string()),
+        ("score", pa.float64()),
+        ("weight", pa.int64()),
+        ("adv", pa.int64()),
+        ("dec", pa.int64()),
+        ("up_count", pa.int64()),
+        ("down_count", pa.int64()),
+        ("zb_count", pa.int64()),
+        ("max_lbc", pa.int64()),
+        ("seal_rate", pa.float64()),
+        ("yesterday_zt_change", pa.float64()),
+        ("amount", pa.float64()),
+        ("amount_ratio", pa.float64()),
+        ("payload", pa.string()),
+    ]
+)
+
+
+def _atomic_write(
+    root: Path,
+    target: Path,
+    records: list[dict],
+    meta_key: bytes,
+    metadata: dict,
+    schema: pa.Schema | None = None,
+):
+    table = pa.Table.from_pylist(records, schema=schema).replace_schema_metadata(
+        {meta_key: json.dumps(metadata, ensure_ascii=False).encode()}
+    )
+    root.mkdir(exist_ok=True, parents=True)
+    with NamedTemporaryFile(dir=root, delete=False) as temp:
+        tmp = Path(temp.name)
+    try:
+        pq.write_table(table, tmp, compression="zstd", row_group_size=256)
+        if pq.read_metadata(tmp).num_rows != len(records):
+            raise ValueError("快照校验失败")
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class BoardStore:
+    def __init__(self, cache):
+        self.root = cache / "market-boards-v1"
+
+    def dates(self):
+        return sorted(p.stem for p in self.root.glob("????-??-??.parquet"))
+
+    def path(self, day):
+        return self.root / (date.fromisoformat(day).isoformat() + ".parquet")
+
+    def save(self, snapshot, *, detail_keys=()):
+        day = snapshot["date"]
+        quotes = snapshot.get("board_quotes") or []
+        if not quotes:
+            return
+        dates = [d for d in self.dates() if d < day]
+        past = []
+        for d in dates[-20:]:
+            prior = pq.read_table(
+                self.path(d),
+                columns=["key", "amount", "turnover", "score", "top10"],
+                use_threads=False,
+            )
+            past.append({r["key"]: r for r in prior.to_pylist()})
+        rows = compute_boards(
+            quotes,
+            snapshot["benchmark"],
+            past,
+            detail_keys=detail_keys,
+            extra_members=snapshot.get("extra_members"),
+        )
+        metadata = dict(
+            date=day,
+            source=snapshot.get("source", "东方财富"),
+            observed=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            benchmark=snapshot["benchmark"],
+            industry_count=sum(1 for r in rows if r["kind"] == "industry"),
+            concept_count=sum(1 for r in rows if r["kind"] == "concept"),
+            stat_count=sum(1 for r in rows if r["is_stat"]),
+            warnings=snapshot.get("warnings", []),
+            version="v1",
+        )
+        records = [
+            {
+                **{k: r[k] for k in BOARD_SUMMARY},
+                "day": day,
+                "payload": json.dumps(
+                    {"parts": r["parts"], "members": r["members"]},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ),
+            }
+            for r in rows
+        ]
+        records.sort(key=lambda r: r["key"])
+        _atomic_write(self.root, self.path(day), records, b"boards", metadata, schema=BOARD_SCHEMA)
+
+    def rows(self, day):
+        path = self.path(day)
+        meta = json.loads(pq.read_metadata(path).metadata[b"boards"])
+        rows = pq.read_table(path, columns=list(BOARD_SUMMARY), use_threads=False).to_pylist()
+        return meta, rows
+
+    def detail(self, key, dates):
+        existing = [str(self.path(d)) for d in dates if self.path(d).exists()]
+        if not existing:
+            return {}
+        with duckdb.connect(config={"threads": 1, "memory_limit": "96MB"}) as con:
+            result = con.execute(
+                "SELECT day, payload FROM read_parquet(?, union_by_name=true) WHERE key=? ORDER BY day",
+                [existing, key],
+            ).fetchall()
+        return {d: json.loads(payload) for d, payload in result}
+
+
+class SentimentStore:
+    def __init__(self, cache):
+        self.root = cache / "market-sentiment-v1"
+
+    def dates(self):
+        return sorted(p.stem for p in self.root.glob("????-??-??.parquet"))
+
+    def path(self, day):
+        return self.root / (date.fromisoformat(day).isoformat() + ".parquet")
+
+    def save(self, snapshot):
+        day = snapshot["date"]
+        dates = [d for d in self.dates() if d < day]
+        past = []
+        for d in dates[-20:]:
+            prior = pq.read_table(self.path(d), columns=["amount"], use_threads=False)
+            past.extend(prior.to_pylist())
+        result = compute_sentiment(snapshot, past)
+        metadata = dict(
+            date=day,
+            source=snapshot.get("source", "东方财富"),
+            observed=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            warnings=snapshot.get("warnings", []),
+            version="v1",
+        )
+        up = snapshot.get("up")
+        up_meta = snapshot.get("up_meta")
+        if up_meta is None and up is not None:
+            up_meta = {c: {"lbc": v, "fbt": None, "lbt": None, "zbc": None} for c, v in up.items()}
+        payload = {
+            "parts": result["parts"],
+            "summary": result["summary"],
+            "enthusiasm": result["enthusiasm"],
+            "up_meta": up_meta,
+            "zb": snapshot.get("zb"),
+            "down_codes": sorted(snapshot["down"].keys())
+            if snapshot.get("down") is not None
+            else None,
+            "ranks": snapshot.get("ranks"),
+        }
+        record = {
+            "day": day,
+            **{k: result[k] for k in SENTIMENT_SUMMARY if k != "day"},
+            "payload": json.dumps(payload, ensure_ascii=False, allow_nan=False),
+        }
+        _atomic_write(
+            self.root, self.path(day), [record], b"sentiment", metadata, schema=SENTIMENT_SCHEMA
+        )
+
+    def read(self, day):
+        path = self.path(day)
+        meta = json.loads(pq.read_metadata(path).metadata[b"sentiment"])
+        row = pq.read_table(path, use_threads=False).to_pylist()[0]
+        payload = json.loads(row.pop("payload"))
+        return meta, {**row, **payload}
+
+    def history(self, dates):
+        existing = [str(self.path(d)) for d in dates if self.path(d).exists()]
+        if not existing:
+            return {}
+        with duckdb.connect(config={"threads": 1, "memory_limit": "96MB"}) as con:
+            rows = con.execute(
+                "SELECT day, score, weight, adv, dec, up_count, down_count, zb_count, "
+                "max_lbc, seal_rate, yesterday_zt_change, amount, amount_ratio "
+                "FROM read_parquet(?, union_by_name=true) ORDER BY day",
+                [existing],
+            ).fetchall()
+        cols = SENTIMENT_SUMMARY
+        return {r[0]: dict(zip(cols, r, strict=True)) for r in rows}
 
 
 class HeatStore:
     def __init__(self, cache):
         self.root = cache / "market-heat-v1"
+        self.boards = BoardStore(cache)
+        self.sentiment = SentimentStore(cache)
         self.lock = InterProcessFileLock(self.root / ".update", description="市场热度正在更新")
 
     def dates(self):
@@ -29,7 +293,7 @@ class HeatStore:
             feed = HeatFeed()
             if feed.day in self.dates():
                 return feed.day
-            snapshot = feed.fetch(report)
+            snapshot = feed.fetch(report, extra_board_picker=pick_extra_concepts)
             report("计算得分并校验快照")
             if datetime.now(SHANGHAI).date().isoformat() != feed.day:
                 raise ValueError("采集跨日，请在收盘后重试。")
@@ -69,19 +333,10 @@ class HeatStore:
                 }
             )
         records.sort(key=lambda r: r["key"])
-        table = pa.Table.from_pylist(records).replace_schema_metadata(
-            {b"heat": json.dumps(metadata).encode()}
-        )
-        self.root.mkdir(exist_ok=True, parents=True)
-        with NamedTemporaryFile(dir=self.root, delete=False) as temp:
-            tmp = Path(temp.name)
-        try:
-            pq.write_table(table, tmp, compression="zstd", row_group_size=256)
-            if pq.read_metadata(tmp).num_rows != len(records):
-                raise ValueError("快照校验失败")
-            tmp.replace(self.path(day))
-        finally:
-            tmp.unlink(missing_ok=True)
+        _atomic_write(self.root, self.path(day), records, b"heat", metadata)
+        detail_keys = {k for k, v in result.items() if v["kind"] in ("concept", "industry")}
+        self.boards.save(snapshot, detail_keys=detail_keys)
+        self.sentiment.save(snapshot)
 
     def rows(self, day):
         path = self.path(day)

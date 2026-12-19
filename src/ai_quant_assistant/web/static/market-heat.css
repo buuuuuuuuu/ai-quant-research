@@ -272,3 +272,33 @@
   .heat-opinion-grid { grid-template-columns:1fr }
   .heat-opinion article+article { border-left:0; border-top:1px solid var(--line-soft) }
 }
+
+.heat #heat-live-toggle { padding:9px 14px; border:1px solid var(--line); background:var(--paper); font-weight:600 }
+.heat #heat-live-toggle[aria-expanded=true] { background:var(--tint); border-color:var(--accent) }
+.heat .live-panel { scroll-margin-top:80px }
+.heat .live-panel header label { font-size:13px; color:var(--muted); display:flex; gap:10px; align-items:center }
+.heat .live-controls { padding:12px 17px; background:var(--surface); border-bottom:1px solid var(--line-soft) }
+.heat .live-picks,.heat .live-picks label { display:flex; align-items:center; flex-wrap:wrap; gap:7px }
+.heat .live-picks { gap:10px 24px }
+.heat .live-picks label { cursor:pointer; min-height:34px }
+.heat .live-picks input { margin:0; width:17px; height:17px; min-height:0; accent-color:var(--action) }
+.heat #heat-live-run { margin-left:auto; padding:9px 15px; font-weight:600; color:white; background:var(--action) }
+.heat .live-controls p:not(:empty) { color:var(--muted); font-size:13px; margin-top:7px }
+.heat #heat-live-message { color:var(--accent) }
+.heat #heat-live-error,.heat .live-panel .live-warning { color:var(--rise) }
+.heat .live-panel .heat-opinion-grid { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.heat .live-panel .opinion-line { font-size:16px; margin-bottom:8px }
+.heat .live-panel article p { font-size:13px }
+.heat .live-panel small { font-size:12px; line-height:1.5 }
+@media(max-width:850px) {
+  .heat .live-panel .heat-opinion-grid { grid-template-columns:1fr }
+  .heat .live-panel article+article { border-left:0; border-top:1px solid var(--line-soft) }
+}
+@media(max-width:570px) {
+  .heat .live-panel header label { width:100%; justify-content:space-between }
+  .heat .live-picks { gap:5px 12px; font-size:13px }
+  .heat .live-picks label { gap:4px }
+  .heat #heat-live-run { width:100%; margin-top:6px; display:flex; justify-content:center; align-items:center }
+  .heat-heading>div { margin-left:0; gap:6px }
+  .heat #heat-live-toggle,.heat #heat-refresh { font-size:13px; padding:9px }
+}

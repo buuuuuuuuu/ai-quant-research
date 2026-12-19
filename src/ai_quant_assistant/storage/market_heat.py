@@ -377,6 +377,9 @@ class HeatStore:
         self.boards = BoardStore(cache)
         self.sentiment = SentimentStore(cache)
         self.attention = AttentionStore(cache)
+        self.forum_lock = InterProcessFileLock(
+            cache / "market-opinion-v1" / ".forum", description="股吧抽样正在进行"
+        )
         self.lock = InterProcessFileLock(self.root / ".update", description="市场热度正在更新")
 
     def dates(self):
@@ -389,6 +392,42 @@ class HeatStore:
         if not path.exists():
             return {"status": "unavailable"}
         return json.loads(pq.read_metadata(path).metadata[b"opinion"])
+
+    def forum_sample(self, day, *, allow_turnover=False):
+        _, rows = self.rows(day)
+        groups = pq.read_table(
+            self.path(day),
+            columns=["key", "payload"],
+            filters=[("kind", "=", "concept")],
+            use_threads=False,
+        )
+        members = {r["key"]: json.loads(r["payload"])["members"] for r in groups.to_pylist()}
+        for r in rows:
+            if r["kind"] == "concept":
+                r["members"] = members[r["key"]]
+        ranks = (
+            self.sentiment.read(day)[1].get("ranks") if self.sentiment.path(day).exists() else {}
+        )
+        codes = opinion.sample_codes(rows, ranks or {})
+        if codes or not allow_turnover:
+            return codes, "人气榜及热门概念"
+        # Early heat archives may have neither a ranked list nor any concept members.
+        stocks = [
+            r
+            for r in rows
+            if r["kind"] == "stock"
+            and r["key"].isascii()
+            and len(r["key"]) == 6
+            and r["key"].isdigit()
+            and (r["amount"] or 0) > 0
+        ]
+        stocks.sort(key=lambda r: (-r["amount"], r["key"]))
+        return [r["key"] for r in stocks[:10]], "成交额前 10（备用）"
+
+    def sample_forum(self, day, codes, saved, report):
+        # The scheduler may run alongside a manual weekend/weekday request.
+        with self.forum_lock.hold(timeout_seconds=0):
+            return opinion.collect_forum(day, codes, saved, report)
 
     def collect_opinion(self, day, kind, report):
         with self.lock.hold(timeout_seconds=0):
@@ -403,26 +442,8 @@ class HeatStore:
                 if kind == "vote":
                     result = opinion.collect_vote()
                 else:
-                    _, rows = self.rows(day)
-                    groups = pq.read_table(
-                        self.path(day),
-                        columns=["key", "payload"],
-                        filters=[("kind", "=", "concept")],
-                        use_threads=False,
-                    )
-                    members = {
-                        r["key"]: json.loads(r["payload"])["members"] for r in groups.to_pylist()
-                    }
-                    for r in rows:
-                        if r["kind"] == "concept":
-                            r["members"] = members[r["key"]]
-                    ranks = (
-                        self.sentiment.read(day)[1].get("ranks")
-                        if self.sentiment.path(day).exists()
-                        else {}
-                    )
-                    codes = opinion.sample_codes(rows, ranks or {})
-                    result = opinion.collect_forum(day, codes, saved.get("samples", {}), report)
+                    codes, _ = self.forum_sample(day)
+                    result = self.sample_forum(day, codes, saved.get("samples", {}), report)
             except FEED_ERRORS as exc:
                 result = {**saved, "error": _reason(exc)}
             stamp = opinion.now()

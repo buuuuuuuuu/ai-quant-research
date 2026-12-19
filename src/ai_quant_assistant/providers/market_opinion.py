@@ -75,7 +75,10 @@ def parse_forum(text, code, day):
             or item["post_top_status"] != 0
         ):
             continue
-        if datetime.fromisoformat(item["post_publish_time"]).date().isoformat() != day:
+        published = datetime.fromisoformat(item["post_publish_time"])
+        if published.tzinfo is not None:
+            published = published.astimezone(SHANGHAI)
+        if published.date().isoformat() != day:
             continue
         key = number(item["post_id"])
         if key in seen:

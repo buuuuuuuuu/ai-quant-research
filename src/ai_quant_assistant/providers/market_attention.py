@@ -127,6 +127,13 @@ class AttentionFeed:
             raise FeedError("前 200 名不完整或排序异常")
         return values
 
+    def discussion(self):
+        """Query just the seven-day discussion leaderboard on explicit request."""
+        self.deadline = monotonic() + 20
+        with requests.Session(impersonate="chrome") as self.session:
+            values = self.ranking("tweet7d")
+        return dict(count=len(values), discussions=sum(values.values()))
+
     def focus(self):
         result = {}
         total = None

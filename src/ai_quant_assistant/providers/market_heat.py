@@ -190,7 +190,8 @@ class HeatFeed:
             "sortTypes": 1,
             "filter": '(ISNEW="1")(SECURITY_TYPE_CODE="058001001")',
             "quoteColumns": ",".join(
-                f"{field}~01~SECURITY_CODE~{field}" for field in ("f3", "f6", "f124", "f100", "f14")
+                f"{field}~01~SECURITY_CODE~{field}"
+                for field in ("f3", "f6", "f124", "f100", "f14", "f21")
             ),
         }
         rows = {}
@@ -362,7 +363,7 @@ class HeatFeed:
         return ranks
 
     def stocks(self):
-        return self._valid_stocks(self.listing(STOCKS))
+        return self._valid_stocks(self.listing(STOCKS, fields="f12,f14,f3,f6,f100,f124,f21"))
 
     def _valid_stocks(self, rows):
         stocks = {}
@@ -377,9 +378,14 @@ class HeatFeed:
             stamp = datetime.fromtimestamp(int(r["f124"]), SHANGHAI)
             if stamp.date() != self.now.date() or stamp.hour < 15:
                 continue
+            try:
+                cap = _number(r.get("f21"))
+            except FEED_ERRORS:
+                cap = None
             sector = r.get("f100")
             stocks[code] = dict(
                 name=str(r["f14"]),
+                float_cap=cap,
                 amount=amount,
                 change=change,
                 industry=sector if isinstance(sector, str) and sector not in ("-", "--") else "",
@@ -434,6 +440,7 @@ class HeatFeed:
         zb = optional("炸板池", self.zb_pool)
         yesterday_zt = optional("昨日涨停池", self.yesterday_zt_pool)
         ranks = optional("人气榜", self.popularity)
+        rank_time = datetime.now(SHANGHAI).isoformat(timespec="seconds") if ranks else None
 
         industries = optional("全部行业板块", lambda: self.board_listing("industry")) or []
         all_concepts = optional("全部概念板块", lambda: self.board_listing("concept")) or []
@@ -485,6 +492,7 @@ class HeatFeed:
             zb=zb,
             yesterday_zt=yesterday_zt,
             ranks=ranks,
+            rank_time=rank_time,
             concepts=concepts,
             board_quotes=board_quotes,
             extra_members=extra_members,

@@ -1,6 +1,7 @@
 """Bounded, opt-in public source checks. Only derived aggregates leave this module."""
 
 import re
+import time
 from datetime import date, datetime
 from statistics import fmean
 from typing import Literal
@@ -8,7 +9,13 @@ from typing import Literal
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
-from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
+from ai_quant_assistant.providers.cninfo import AnnouncementResponseError, CninfoAnnouncements
+from ai_quant_assistant.providers.market_heat import (
+    FEED_ERRORS,
+    SHANGHAI,
+    FeedError,
+    TemporaryFeedError,
+)
 
 Source = Literal["fans", "irm", "sse"]
 PROFILE = "https://emappdata.eastmoney.com/stockrank/getHisProfileList"
@@ -36,9 +43,11 @@ def _request(url, **kwargs):
             "POST" if kwargs else "GET", url, timeout=7, allow_redirects=False, **kwargs
         )
     except requests.exceptions.Timeout as exc:
-        raise FeedError("连接或读取超时，请稍后重试") from exc
+        raise TemporaryFeedError("连接或读取超时，请稍后重试") from exc
     except requests.RequestsError as exc:
-        raise FeedError("网络连接失败，请检查服务器出站网络") from exc
+        raise TemporaryFeedError("网络连接失败，请检查服务器出站网络") from exc
+    if 500 <= response.status_code < 600:
+        raise TemporaryFeedError(f"上游 HTTP {response.status_code}")
     if response.status_code != 200:
         raise FeedError(f"上游 HTTP {response.status_code}，请稍后重试")
     if url == SSE:
@@ -47,11 +56,13 @@ def _request(url, **kwargs):
         data = response.json()
     except ValueError as exc:
         raise FeedError("上游未返回 JSON，请检查来源是否限制访问") from exc
+    if isinstance(data, dict) and re.fullmatch(r"5[0-9]{2}", str(data.get("code"))):
+        raise TemporaryFeedError(f"上游错误码 {data['code']}")
     if (
         not isinstance(data, dict)
         or data.get("success") is False
         or data.get("error")
-        or re.fullmatch(r"-[0-9]+|[45][0-9]{2}", str(data.get("code")))
+        or re.fullmatch(r"-[0-9]+|4[0-9]{2}", str(data.get("code")))
     ):
         raise FeedError("上游未返回正常的数据对象")
     return data
@@ -93,8 +104,10 @@ def _fans(code):
     return dict(count=len(rows), new_mean=round(fmean(new), 2), loyal_mean=round(fmean(old), 2))
 
 
-def _irm(code, today):
-    lookup = _request(IRM + "/index/queryKeyboardInfo", data={"keyWord": code})["data"]
+def _irm_lookup(code):
+    lookup = _request(
+        IRM + "/index/queryKeyboardInfo", params={"_t": int(time.time())}, data={"keyWord": code}
+    )["data"]
     if not isinstance(lookup, list) or not lookup:
         raise FeedError("未找到对应公司，请检查深市股票代码")
     matches = [
@@ -111,12 +124,55 @@ def _irm(code, today):
             raise FeedError("公司查询结果与代码不符")
     else:
         raise FeedError("无法唯一匹配互动易公司")
-    org = str(company["secid"])
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", org) or company["secid"] is None:
+    if type(company["secid"]) not in (str, int):
         raise FeedError("公司标识无效")
+    return str(company["secid"])
+
+
+def _irm(code, today):
+    via_catalog = False
+    try:
+        org = _irm_lookup(code)
+    except TemporaryFeedError as primary:
+        # Only replace the company lookup. Questions must still come from IRM.
+        try:
+            org = CninfoAnnouncements(timeout_seconds=7).lookup_org_id(code)
+        except AnnouncementResponseError as exc:
+            reason = {
+                "network": "连接失败或超时",
+                "symbol": "未找到该代码",
+                "schema": "目录格式异常或公司标识不唯一",
+            }.get(
+                exc.reason, f"HTTP {exc.status}" if exc.status and exc.status != 200 else "响应异常"
+            )
+            raise FeedError(
+                f"互动易公司查询失败（{primary}），巨潮备用目录也未成功（{reason}）"
+            ) from exc
+        via_catalog = True
+    except FeedError as exc:
+        raise FeedError(f"互动易公司查询失败（{exc}）") from exc
+    except FEED_ERRORS as exc:
+        raise FeedError("互动易公司查询返回的字段异常") from exc
+
+    origin = "巨潮备用目录" if via_catalog else "互动易公司查询"
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", org):
+        raise FeedError(f"{origin}返回的公司标识无效")
+    try:
+        data = _irm_questions(code, org, today)
+    except FeedError as exc:
+        raise FeedError(f"{origin}已匹配，互动易问答查询失败（{exc}）") from exc
+    except FEED_ERRORS as exc:
+        raise FeedError(f"{origin}已匹配，互动易问答字段异常") from exc
+    if via_catalog and data is not None:
+        data["org_source"] = "cninfo"
+    return data
+
+
+def _irm_questions(code, org, today):
     result = _request(
         IRM + "/company/question",
         params=dict(
+            _t=int(time.time()),
             stockcode=code,
             orgId=org,
             pageSize=PAGE_SIZE,

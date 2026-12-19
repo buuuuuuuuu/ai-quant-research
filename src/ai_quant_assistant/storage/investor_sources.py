@@ -53,6 +53,8 @@ class InvestorSources:
                     result.update(status="empty", message="来源响应正常，当前没有样本")
                 else:
                     result.update(status="ready", data=data)
+                    if source == "irm" and data.get("org_source") == "cninfo":
+                        result["message"] = "公司标识来自巨潮备用目录，问答来自深交所互动易"
             except FeedError as exc:
                 result["message"] = str(exc)
             except FEED_ERRORS:

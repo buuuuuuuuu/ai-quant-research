@@ -180,3 +180,125 @@ def test_midnight_does_not_store(tmp_path, monkeypatch):
     with pytest.raises(FeedError, match="零点"):
         store.check("sse", "")
     assert store.read("sse", "")["status"] == "unchecked"
+
+
+def _mock_irm(monkeypatch, lookup, directory, questions=None):
+    from test_cninfo_transport import Session
+
+    session = Session([directory] if directory is not None else [])
+    monkeypatch.setattr(feeds.requests, "Session", lambda **kwargs: session)
+    calls = []
+
+    def post(method, url, **kwargs):
+        assert method == "POST" and kwargs["timeout"] == 7
+        assert kwargs["allow_redirects"] is False
+        params = kwargs["params"]
+        assert params["_t"] > 0
+        calls.append(url)
+        if url == feeds.IRM + "/index/queryKeyboardInfo":
+            assert kwargs["data"] == {"keyWord": CODE}
+            if isinstance(lookup, Exception):
+                raise lookup
+            return lookup
+        assert url == feeds.IRM + "/company/question" and questions is not None
+        assert params["stockcode"] == CODE and params["orgId"] == "gshk123"
+        assert "data" not in kwargs and params["pageSize"] == 20
+        return questions
+
+    monkeypatch.setattr(feeds.requests, "request", post)
+    return calls, session
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SimpleNamespace(status_code=500),
+        SimpleNamespace(status_code=200, json=lambda: {"code": 503}),
+        feeds.requests.exceptions.Timeout("private"),
+    ],
+)
+def test_irm_company_error_uses_one_exact_catalog_match(tmp_path, monkeypatch, failure):
+    from test_cninfo_transport import Response
+
+    catalog = Response(
+        {"stockList": [{"code": "000001", "orgId": "other"}, {"code": CODE, "orgId": "gshk123"}]}
+    )
+    rows = [
+        dict(
+            stockCode=CODE,
+            indexId=1,
+            mainContent="private",
+            attachedContent="reply",
+            pubDate=1735749000000,
+        )
+    ]
+    questions = SimpleNamespace(status_code=200, json=lambda: dict(rows=rows, totalPage=1))
+    calls, session = _mock_irm(monkeypatch, failure, catalog, questions)
+    store = records.InvestorSources(tmp_path)
+    result = store.check("irm", CODE)
+    assert result["status"] == "ready" and "巨潮备用目录" in result["message"]
+    assert result["data"] == dict(
+        count=1, answered=1, start="2025-01-02", end="2025-01-02", org_source="cninfo"
+    )
+    assert len(calls) == 2 and len(session.calls) == 1 and catalog.closed
+    assert session.calls[0][:2] == ("GET", "https://www.cninfo.com.cn/new/data/szse_stock.json")
+    assert "private" not in json.dumps(store.read("irm", CODE))
+    rows[0]["stockCode"] = "000001"
+    _mock_irm(
+        monkeypatch,
+        failure,
+        Response({"stockList": [{"code": CODE, "orgId": "gshk123"}]}),
+        questions,
+    )
+    failed = store.check("irm", CODE)
+    assert failed["status"] == "failed" and "股票代码不符" in failed["message"]
+    assert failed["last_success"]["data"] == result["data"]
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_irm_does_not_retry_access_errors(tmp_path, monkeypatch, status):
+    calls, session = _mock_irm(monkeypatch, SimpleNamespace(status_code=status), None)
+    result = records.InvestorSources(tmp_path).check("irm", CODE)
+    assert result["status"] == "failed" and f"HTTP {status}" in result["message"]
+    assert len(calls) == 1 and not session.calls
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"code": "000001", "orgId": "gshk123"}],
+        [{"code": CODE, "orgId": "a"}, {"code": CODE, "orgId": "b"}],
+        [{"code": CODE, "orgId": "../bad"}],
+    ],
+)
+def test_irm_fallback_rejects_unverified_id(tmp_path, monkeypatch, rows):
+    from test_cninfo_transport import Response
+
+    calls, session = _mock_irm(
+        monkeypatch, SimpleNamespace(status_code=500), Response({"stockList": rows})
+    )
+    result = records.InvestorSources(tmp_path).check("irm", CODE)
+    assert result["status"] == "failed" and "巨潮备用目录" in result["message"]
+    assert len(calls) == len(session.calls) == 1
+
+
+def test_irm_failure_stages(tmp_path, monkeypatch):
+    from test_cninfo_transport import Response
+
+    store = records.InvestorSources(tmp_path)
+    failure = SimpleNamespace(status_code=500)
+    _mock_irm(monkeypatch, failure, Response(status=503))
+    error = store.check("irm", CODE)["message"]
+    assert "公司查询失败" in error and "500" in error and "503" in error
+    primary = SimpleNamespace(
+        status_code=200, json=lambda: {"data": [dict(secid="gshk123", stockCode=CODE)]}
+    )
+    calls, session = _mock_irm(monkeypatch, primary, None, failure)
+    error = store.check("irm", CODE)["message"]
+    assert "问答查询失败" in error and "500" in error
+    assert len(calls) == 2 and not session.calls
+    _mock_irm(
+        monkeypatch, failure, Response({"stockList": [{"code": CODE, "orgId": "gshk123"}]}), failure
+    )
+    error = store.check("irm", CODE)["message"]
+    assert "备用目录已匹配" in error and "问答查询失败" in error

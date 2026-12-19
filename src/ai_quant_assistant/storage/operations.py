@@ -773,6 +773,7 @@ class OperationsDashboard:
         alerts: OperationAlertRepository | None = None,
         audit: OperationAuditRepository | None = None,
         monitor: PlatformMonitor | None = None,
+        schedule_service: Any | None = None,
     ) -> None:
         self.database = database
         self.tasks = tasks
@@ -780,11 +781,16 @@ class OperationsDashboard:
         self.alerts = alerts
         self.audit = audit
         self.monitor = monitor
+        self.schedule_service = schedule_service
 
     def status(self) -> dict[str, Any]:
         database_status = self.database.status()
+        schedule_payload = self.schedule_service.get() if self.schedule_service is not None else None
         if not database_status.get("initialized"):
-            return {"database": database_status, "datasets": [], "tasks": [], "backups": []}
+            result = {"database": database_status, "datasets": [], "tasks": [], "backups": []}
+            if schedule_payload is not None:
+                result["schedule"] = schedule_payload
+            return result
         with self.database.connect(read_only=True) as connection:
             rows = connection.execute(
                 """
@@ -807,7 +813,7 @@ class OperationsDashboard:
             }
             for row in rows
         ]
-        return {
+        result = {
             "database": database_status,
             "datasets": datasets,
             "tasks": self.tasks.list(limit=20),
@@ -816,3 +822,6 @@ class OperationsDashboard:
             "audit": self.audit.list(limit=10) if self.audit else [],
             "quality": self.monitor.quality() if self.monitor else {},
         }
+        if schedule_payload is not None:
+            result["schedule"] = schedule_payload
+        return result

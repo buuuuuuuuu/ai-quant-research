@@ -84,9 +84,9 @@ def ordered(row):
     return (row["score"] is None, -(row["score"] or 0), -row["amount"], row["key"])
 
 
-def heat_router(cache, templates, version, actor):
+def heat_router(cache, templates, version, actor, store=None):
     router = APIRouter(tags=["market-heat"])
-    store = HeatStore(cache)
+    store = store or HeatStore(cache)
     guard = Lock()
     job = {"state": "idle", "message": ""}
 

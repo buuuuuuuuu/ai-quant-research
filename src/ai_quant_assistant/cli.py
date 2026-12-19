@@ -442,6 +442,43 @@ def build_parser() -> argparse.ArgumentParser:
     operation_check = operation_commands.add_parser("check", help="检查同步、备份、磁盘和登录异常")
     operation_check.add_argument("--fail-on-alert", action="store_true")
     operation_quality = operation_commands.add_parser("quality", help="查看数据质量与股票覆盖情况")
+    operation_schedule_show = operation_commands.add_parser(
+        "schedule-show", help="查看每日定时更新配置与最近执行状态"
+    )
+    operation_schedule_set = operation_commands.add_parser(
+        "schedule-set", help="设置每日定时更新时间、执行日策略与更新数据项"
+    )
+    operation_schedule_set.add_argument(
+        "--enabled",
+        dest="enabled",
+        action=argparse.BooleanOptionalAction,
+        required=True,
+        help="是否开启每日定时更新（--enabled 或 --no-enabled）",
+    )
+    operation_schedule_set.add_argument(
+        "--time",
+        dest="run_time",
+        default="18:30",
+        help="每日更新时间（北京时间 24 小时制 HH:MM，默认 18:30）",
+    )
+    operation_schedule_set.add_argument(
+        "--cadence",
+        choices=["weekdays", "every_day", "trading_days"],
+        default="weekdays",
+        help="执行日策略：weekdays（仅工作日）/ trading_days（仅交易日）/ every_day（每天）",
+    )
+    operation_schedule_set.add_argument(
+        "--targets",
+        nargs="*",
+        choices=["incremental_sync", "market_heat", "gold_price", "security_master"],
+        default=["incremental_sync"],
+        help="纳入定时更新的数据项（空格分隔）",
+    )
+    operation_schedule_set.add_argument(
+        "--confirm",
+        action="store_true",
+        help="明确确认保存每日定时更新设置",
+    )
     for command in (
         operation_sync,
         operation_backup,
@@ -456,6 +493,8 @@ def build_parser() -> argparse.ArgumentParser:
         operation_audit,
         operation_check,
         operation_quality,
+        operation_schedule_show,
+        operation_schedule_set,
         stock_pool_list,
         stock_pool_show,
         stock_pool_create,
@@ -974,6 +1013,28 @@ def main() -> None:
             payload = monitor.check()
         elif args.ops_command == "quality":
             payload = monitor.quality()
+        elif args.ops_command in {"schedule-show", "schedule-set"}:
+            from ai_quant_assistant.storage.daily_schedule import DailySyncScheduleService
+
+            schedule_service = DailySyncScheduleService(
+                database=database,
+                tasks=tasks,
+                audit=audit,
+            )
+            if args.ops_command == "schedule-show":
+                payload = schedule_service.get()
+            else:
+                try:
+                    payload = schedule_service.update(
+                        enabled=bool(args.enabled),
+                        run_time=args.run_time,
+                        cadence=args.cadence,
+                        targets=args.targets,
+                        confirm=bool(args.confirm),
+                        actor="cli",
+                    )
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
         else:
             provider = AkShareProvider(
                 cache_dir=settings.cache_dir,

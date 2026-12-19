@@ -9,6 +9,8 @@ from threading import Lock
 
 from curl_cffi import requests
 
+from ai_quant_assistant.storage.locks import InterProcessFileLock
+
 SYMBOL = "Au99.99"
 SOURCE = "https://www.sge.com.cn/sjzx/mrhq"
 ENDPOINT = "https://www.sge.com.cn/graph/Dailyhq"
@@ -59,6 +61,10 @@ class GoldHistory:
     def __init__(self, cache_dir: Path):
         self.path = cache_dir / "sge-au9999-daily.json"
         self.update_lock = Lock()
+        self.file_lock = InterProcessFileLock(
+            cache_dir / ".sge-au9999-daily.lock",
+            description="上海黄金交易所行情正在更新",
+        )
 
     def read(self):
         try:
@@ -70,20 +76,26 @@ class GoldHistory:
         if not self.update_lock.acquire(blocking=False):
             raise BlockingIOError("行情正在更新，请稍后刷新页面。")
         try:
-            incoming = fetch_closes()
-            snapshot = self.read()
-            closes = snapshot["closes"] | incoming
-            snapshot = {
-                "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "closes": dict(sorted(closes.items())),
-            }
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
-                temp_path = Path(tmp.name)
             try:
-                temp_path.write_text(json.dumps(snapshot, allow_nan=False), encoding="utf-8")
-                temp_path.replace(self.path)
-            finally:
-                temp_path.unlink(missing_ok=True)
+                with self.file_lock.hold(timeout_seconds=0):
+                    incoming = fetch_closes()
+                    snapshot = self.read()
+                    closes = snapshot["closes"] | incoming
+                    snapshot = {
+                        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                        "closes": dict(sorted(closes.items())),
+                    }
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
+                        temp_path = Path(tmp.name)
+                    try:
+                        temp_path.write_text(
+                            json.dumps(snapshot, allow_nan=False), encoding="utf-8"
+                        )
+                        temp_path.replace(self.path)
+                    finally:
+                        temp_path.unlink(missing_ok=True)
+            except RuntimeError as exc:
+                raise BlockingIOError("行情正在更新，请稍后刷新页面。") from exc
         finally:
             self.update_lock.release()

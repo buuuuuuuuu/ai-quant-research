@@ -795,6 +795,7 @@
     if (ticket===statusRevision) busy(false);
   }
   if(!demo) {
+    if (window.location.hash === "#heat-live") openLive(true);
     $("live-toggle").onclick=()=>openLive($("live").hidden);
     $("live-link").onclick=()=>{
       openLive(true);

@@ -68,6 +68,10 @@
       append(past, "summary", label + " · " + stamp(prior.checked) + "（历史样本）");
       metrics(past, card.dataset.source, prior.data);
     }
+    if (card.dataset.source === "fans" && (demo || record.code)) {
+      const link = append(out, "a", "查看投资者行为和关注走势 →");
+      link.href = "/market/heat/behavior?" + (demo ? "demo=true" : "code=" + encodeURIComponent(record.code));
+    }
     card.dataset.status = status;
     card.querySelector(".badge").textContent = labels[status];
     const count = key => cards.filter(c => c.dataset.status === key).length;

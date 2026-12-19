@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>投资者行为 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<link rel="stylesheet" href="/assets/investor-behavior.css?v={{ asset_version }}">
+<main class="behavior" data-demo="{{ '1' if demo else '0' }}">
+  <nav><a href="/market/heat{% if demo %}?demo=true{% endif %}">← 市场热度</a>
+    <a href="/market/heat/sources{% if demo %}?demo=true{% endif %}">数据源检查</a>
+    {% if demo %}<a href="/market/heat/behavior">退出模拟 →</a>
+    {% else %}<a href="?demo=true">查看模拟示例 →</a>{% endif %}
+  </nav>
+  <h1>投资者行为 {% if demo %}<small>模拟数据 · 未联网</small>{% endif %}</h1>
+  <p>个股看粉丝结构，市场看参与热度和多空分歧。两组数据独立更新，时间均为北京时间。</p>
+
+  <section class="zt-box" aria-labelledby="fan-title">
+    <header>
+      <div><h2 id="fan-title">个股关注结构</h2><p>东方财富 · 新晋和铁杆是平台的粉丝标签，无法判断真实身份或股龄。</p></div>
+      <form id="fan-form">
+        <label for="fan-code">股票代码</label>
+        <input id="fan-code" type="text" inputmode="numeric" autocomplete="off" required pattern="(00|30|60|68)[0-9]{4}"
+               value="{{ code }}" aria-describedby="fan-state" {% if demo %}disabled{% endif %}>
+        {% if not demo %}<button class="primary-button" id="fan-refresh">更新关注</button>{% endif %}
+      </form>
+    </header>
+    <p id="fan-state" role="status"></p>
+    <div id="fan-data" hidden>
+      <div class="track"><b id="fan-day"></b>
+        <div id="fan-period" class="period" aria-label="关注走势区间" role="group">
+          {% for n in [7,30,90,366] %}<button data-days="{{ n }}" aria-pressed="{{ 'true' if n == 30 else 'false' }}">{{ '全部' if n == 366 else '近' ~ n ~ '天' }}</button>{% endfor %}
+        </div>
+      </div>
+      <div class="fan-line">
+        {% for key, label in [('new','新晋关注'),('loyal','铁杆关注')] %}
+        <div><h3><i class="{{ key }}"></i>{{ label }}</h3>
+          <strong id="{{ key }}-score"></strong><span id="{{ key }}-delta"></span>
+        </div>
+        {% endfor %}
+      </div>
+      <div id="fan-chart" class="behavior-plot"></div>
+      <p>同日多条取最后一条，变化与上个有效样本比较。历史序列取自本次返回，无法证明当时已经可见。</p>
+    </div>
+  </section>
+
+  <section class="zt-box" aria-labelledby="market-title">
+    <header>
+      <div><h2 id="market-title">市场参与和分歧</h2><p>仅反映平台样本。选择个股不会改变这里的分数。</p></div>
+      <div class="actions">
+        <label for="channel">样本</label>
+        <select id="channel" {% if demo %}disabled{% endif %}><option value="live">独立舆情</option><option value="close">收盘快照</option></select>
+        {% if not demo %}<a href="/market/heat#heat-live">更新舆情 →</a>{% endif %}
+      </div>
+    </header>
+    <p id="market-state" role="status"></p>
+    <div id="market-data" hidden>
+      <div class="track">
+        <label>观察日期 <select id="market-day"></select></label>
+        <div id="market-period" class="period" aria-label="市场走势区间" role="group">
+          {% for n in [7,30,90] %}<button data-days="{{ n }}" aria-pressed="{{ 'true' if n == 30 else 'false' }}">近{{ n }}次</button>{% endfor %}
+        </div>
+      </div>
+      <div class="pair">
+        {% for key, label in [('activity','散户热情指数'),('split','多空分歧指数')] %}
+        <article>
+          <h3><i class="{{ key }}"></i>{{ label }}</h3>
+          <strong id="{{ key }}-score"></strong><span> / 100</span>
+          <p id="{{ key }}-info"></p>
+        </article>
+        {% endfor %}
+      </div>
+      <p id="market-warning" role="status"></p>
+      <div id="market-chart" class="behavior-plot"></div>
+      <h3 class="evidence">当日评分明细</h3>
+      <div class="grid" id="parts"></div>
+    </div>
+    <details>
+      <summary>评分公式和数据范围</summary>
+      <p>热情度比较雪球近七日讨论榜前 200 只的讨论量（60%）和百度上证指数投票总数（40%）。每项取同类前 60 次快照，至少 20 个有效值。原始分 = 100 ×（低于本次的次数 + 同值次数 ÷ 2）÷ 有效次数。越高表示参与越活跃，不能判断涨跌。</p>
+      <p>分歧度对百度投票和股吧方向明确的标题分别评分，各占 50%。原始分 = 200 × 多空较少一方的数量 ÷ 多空总数。至少 30 票或 10 条有方向的标题，股吧须完成抽样。中性标题不计。双方各半得 100 分，方向一致得 0 分。</p>
+      <p>热情度的有效权重须达到 60%，分歧度须达到 50%。贡献 = 原始分 × 权重 ÷ 有效权重。两类快照分开计算，最多展示最近 90 次。采集时间、股吧样本和平台人群会变化，数据仅作观察，不计入收盘评分或策略回测。</p>
+    </details>
+  </section>
+</main>
+{% include "workbench-chart-assets.html" %}
+<script src="/assets/investor-behavior.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

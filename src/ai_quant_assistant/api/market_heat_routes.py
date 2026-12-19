@@ -14,6 +14,7 @@ from ai_quant_assistant.providers import market_opinion
 from ai_quant_assistant.providers.investor_sources import Source, validate_code
 from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
 from ai_quant_assistant.providers.market_opinion import vote_counts
+from ai_quant_assistant.research.investor_behavior import behavior_series
 from ai_quant_assistant.research.market_attention import calculate_attention
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
@@ -23,6 +24,7 @@ from ai_quant_assistant.research.market_sentiment import (
     is_statistical_concept,
 )
 from ai_quant_assistant.research.sentiment_study import Dimension, Session, Snapshot, study
+from ai_quant_assistant.storage.investor_behavior import market_behavior
 from ai_quant_assistant.storage.investor_sources import InvestorSources
 from ai_quant_assistant.storage.live_opinion import LABELS, LiveOpinionStore
 from ai_quant_assistant.storage.market_heat import SUMMARY, HeatStore
@@ -400,6 +402,33 @@ def heat_router(cache, templates, version, actor, store=None):
                 "demo": demo,
             },
         )
+
+    @router.get("/market/heat/behavior", include_in_schema=False)
+    def behavior_page(request: Request, demo: bool = False, code: str = "002594"):
+        check_code("fans", code)
+        return templates.TemplateResponse(
+            request=request,
+            name="investor-behavior.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "code": code},
+        )
+
+    @router.get("/api/v1/market-heat/behavior")
+    def behavior(mode: Literal["auto", "live", "close"] = "auto", demo: bool = False):
+        if demo:
+            archive = {}
+            for day, (_, row) in _demo_bundle()[2].items():
+                archive[day] = dict(
+                    vote=row["vote"],
+                    forum=row["forum"],
+                    snowball=dict(
+                        status="ready",
+                        observed=day + "T15:30:00+08:00",
+                        count=200,
+                        discussions=round(58000 + 21000 * sin(len(archive) / 5)),
+                    ),
+                )
+            return dict(mode="close", demo=True, rows=behavior_series(archive))
+        return market_behavior(store, live, mode, market_opinion.now().date().isoformat())
 
     @router.get("/market/heat/sources", include_in_schema=False)
     def source_page(request: Request, demo: bool = False):

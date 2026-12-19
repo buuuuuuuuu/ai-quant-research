@@ -78,7 +78,7 @@ def _ratio(value):
     return pct
 
 
-def _fans(code):
+def _fans(code, today):
     symbol = ("SH" if code.startswith("6") else "SZ") + code
     body = dict(
         appId="appId01",
@@ -93,7 +93,7 @@ def _fans(code):
     if not rows:
         return None
     # The ranking and fan series are separate responses. Never zip them by position.
-    new, old = [], []
+    new, old, days, stamps = [], [], {}, set()
     for row in rows:
         if row.get("srcSecurityCode", symbol) != symbol:
             raise FeedError("返回的股票代码不匹配")
@@ -102,7 +102,24 @@ def _fans(code):
             raise FeedError("新晋和铁杆占比合计异常")
         new.append(a)
         old.append(b)
-    return dict(count=len(rows), new_mean=round(fmean(new), 2), loyal_mean=round(fmean(old), 2))
+        if "calcTime" in row:
+            try:
+                stamp = datetime.strptime(row["calcTime"], "%Y-%m-%d %H:%M:%S")
+            except (ValueError, TypeError) as exc:
+                raise FeedError("粉丝数据时间格式异常") from exc
+            day = stamp.date().isoformat()
+            if row.get("srcSecurityCode") != symbol or stamp.date() > today or stamp in stamps:
+                raise FeedError("粉丝数据代码或日期异常，无法核实逐日占比")
+            stamps.add(stamp)
+            clock = stamp.time().isoformat()
+            if day not in days or clock > days[day]["time"]:
+                days[day] = dict(date=day, time=clock, new=a, loyal=b)
+    result = dict(count=len(rows), new_mean=round(fmean(new), 2), loyal_mean=round(fmean(old), 2))
+    if days:
+        if len(stamps) != len(rows):
+            raise FeedError("粉丝数据缺少部分日期")
+        result["history"] = [days[d] for d in sorted(days)[-366:]]
+    return result
 
 
 def _irm_lookup(code):
@@ -311,7 +328,7 @@ def _sse():
 def collect(source: Source, code: str, today: date):
     validate_code(source, code)
     if source == "fans":
-        return _fans(code)
+        return _fans(code, today)
     if source == "irm":
         return _irm(code, today)
     return _sse()

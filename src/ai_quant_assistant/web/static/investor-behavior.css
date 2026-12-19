@@ -1,0 +1,59 @@
+.behavior { color:var(--ink); font:inherit; font-size:14px; font-variant-numeric:tabular-nums; --blue:#3879f7; --teal:#13a489; --orange:#e99733; --purple:#9064e8 }
+.behavior :is(h1,h2,h3,p,form,article) { margin:0; font-family:inherit }
+.behavior h1 { font-size:clamp(24px,2vw,30px); letter-spacing:-.035em; margin-top:16px }
+.behavior h1 small { color:var(--accent); background:var(--tint); padding:5px 9px; border-radius:7px; font-size:13px; vertical-align:middle; letter-spacing:0 }
+.behavior h2 { font-size:19px; letter-spacing:-.015em }
+.behavior h3 { font-size:14px; font-weight:600; line-height:1.5; color:var(--ink) }
+.behavior :is(nav,header,form,.actions,.track,.period,.track label) { display:flex; flex-wrap:wrap; gap:10px; align-items:center }
+.behavior :is(header,.track) { justify-content:space-between }
+.behavior nav { gap:16px }
+.behavior nav a:first-child { margin-right:auto }
+.behavior a { color:var(--accent); font-weight:550; text-decoration:none }
+.behavior a:hover { text-decoration:underline }
+.behavior :is(p,span,label,output,small,.behavior-plot a) { color:var(--muted); line-height:1.65; font-size:13px }
+.behavior p:not(:empty) { margin-top:6px }
+.behavior .zt-box { margin-top:18px; padding:clamp(16px,2vw,26px); min-width:0 }
+.behavior :is(select,button,input:not([type=range])) { border-radius:8px; height:38px; min-height:0; padding:0 12px; min-width:0; font:inherit; width:auto; margin:0 }
+.behavior input#fan-code { width:100px; letter-spacing:1px; border:1px solid var(--line); color:var(--ink) }
+.behavior label { font-weight:500; margin:0 }
+.behavior button { cursor:pointer; font-weight:600; border:0 }
+.behavior button:disabled { opacity:.55; cursor:default }
+.behavior .track { margin:18px 0 14px; padding-top:16px; border-top:1px solid var(--line-soft) }
+.behavior .period { gap:2px; background:var(--surface); padding:3px; border-radius:10px }
+.behavior .period button { height:31px; font-size:13px; color:var(--muted); padding:0 12px; background:transparent; font-weight:550 }
+.behavior .period button[aria-pressed=true] { color:var(--accent); background:var(--paper); box-shadow:0 1px 5px #172b5021 }
+.behavior :is(.pair,.fan-line,.grid) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px }
+.behavior i { display:inline-block; width:10px; height:10px; margin-right:8px; border-radius:50%; background:var(--blue) }
+.behavior i.loyal { background:var(--teal) }
+.behavior i.activity { background:var(--orange) }
+.behavior i.split { background:var(--purple) }
+.behavior strong { font-size:clamp(22px,2vw,30px); line-height:1.45; letter-spacing:-.03em; margin-right:10px }
+.behavior .pair article { background:var(--surface); border-radius:12px; padding:15px 18px }
+.behavior .behavior-plot { margin:14px 0 8px }
+.behavior .workbench-time-plot { height:clamp(210px,23vw,288px) }
+.behavior .behavior-plot :is(small,output,a) { display:block; margin-top:4px }
+.behavior .behavior-plot output { font-weight:550; color:var(--ink) }
+.behavior .behavior-plot a { font-size:11px }
+.behavior .evidence { font-size:16px; margin:22px 0 12px }
+.behavior .grid article { border:1px solid var(--line); border-radius:12px; padding:16px; min-width:0 }
+.behavior .grid h3 { margin-bottom:8px }
+.behavior .grid h4 { font-size:14px; font-weight:600; margin:0 }
+.behavior .metric { padding-top:12px; border-top:1px solid var(--line-soft) }
+.behavior .metric+.metric { margin-top:12px }
+.behavior .metric dl { display:grid; grid-template-columns:repeat(3,1fr); margin:10px 0 0 }
+.behavior .metric dt { color:var(--muted); font-size:12px }
+.behavior .metric dd { font-size:16px; font-weight:600; margin:3px 0 0 }
+.behavior details { margin-top:18px; padding-top:14px; border-top:1px solid var(--line-soft) }
+.behavior summary { cursor:pointer; font-weight:550 }
+.behavior [role=status]:not(:empty) { margin-top:12px }
+@media (max-width:700px) {
+  .behavior .grid { grid-template-columns:1fr }
+  .behavior .pair article { padding:10px }
+  .behavior :is(.pair,.fan-line) { gap:8px }
+  .behavior .fan-line span { display:block }
+  .behavior nav { gap:10px; font-size:13px }
+  .behavior .period button { padding:0 9px }
+  .behavior form,.behavior .actions { gap:8px }
+  .behavior .pair strong { margin-right:2px }
+  .behavior h3 { font-size:13px }
+}

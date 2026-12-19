@@ -53,3 +53,14 @@ test("opinion distinguishes no votes from a missing source and escapes warnings"
   assert.match(get("forum").innerHTML,/覆盖 1\/2 只/);
   assert.match(get("forum").innerHTML,/HTTP 429/);
 });
+
+test("independent updates do not overwrite the closing opinion or expose failed source markup", () => {
+  const {context,get} = harness();
+  context.opinion({vote:{status:"ready",total:100,up:62,down:38,up_pct:62}});
+  const closing = get("vote").innerHTML;
+  context.opinion({vote:{status:"ready",total:0,up:0,down:0},forum:{error:"<img>未采集"}}, "live-");
+  assert.equal(get("vote").innerHTML, closing);
+  assert.match(get("live-vote").innerHTML, /暂无投票/);
+  assert.match(get("live-forum").innerHTML, /&lt;img&gt;/);
+  assert.doesNotMatch(get("live-forum").innerHTML, /<img>/);
+});

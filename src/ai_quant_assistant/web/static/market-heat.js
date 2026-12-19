@@ -498,20 +498,20 @@
   }
 
   // ---- Sentiment Thermometer tab ----
-  function renderOpinion({vote,forum}) {
+  function renderOpinion({vote,forum},prefix="") {
     const stamp = r => demo ? "模拟数据" : "北京时间 "+esc(r.observed?.slice(11,19));
-    const missing = r => empty(r?.error || "该日未采集。可在更新数据前勾选本次来源。");
+    const missing = r => empty(r?.error || (prefix ? "该日未采集。" : "该收盘日未采集。独立舆情请在上方单独查看。"));
     const bar = (up,down,total) => total ? `<div class="opinion-bar" aria-hidden="true"><i style="width:${100*up/total}%"></i><i style="width:${100*down/total}%"></i></div>` : "";
-    $("vote").innerHTML = vote?.status==="ready" ?
+    $(prefix+"vote").innerHTML = vote?.status==="ready" ?
       `<div class="opinion-line"><b class="up">看涨 ${count(vote.up)} 票</b><b class="down">看跌 ${count(vote.down)} 票</b></div>
       ${bar(vote.up,vote.down,vote.total)}
       <p>${vote.total ? "看涨占比 "+fmt(vote.up_pct)+"% · 共 "+count(vote.total)+" 票" : "今日暂无投票，占比暂缺"}</p>
-      <small>百度股市通 · ${stamp(vote)}</small>` : missing(vote);
-    $("forum").innerHTML = forum?.count ?
+      ${prefix?"":`<small>百度股市通 · ${stamp(vote)}</small>`}` : missing(vote);
+    $(prefix+"forum").innerHTML = forum?.count ?
       `<div class="opinion-line"><b class="up">看多 ${count(forum.bullish)}</b><b>中性 ${count(forum.neutral)}</b><b class="down">看空 ${count(forum.bearish)}</b></div>
       ${bar(forum.bullish,forum.bearish,forum.posts)}
       <p>${count(forum.posts)} 篇 · 阅读 ${count(forum.reads)} · 评论 ${count(forum.comments)}</p>
-      <small>东财股吧 · 覆盖 ${count(forum.count)}/${count(forum.target)} 只 · ${stamp(forum)}</small>
+      <small>东财股吧 · 覆盖 ${count(forum.count)}/${count(forum.target)} 只${prefix?"":" · "+stamp(forum)}</small>
       ${forum.error ? empty("部分未采集 · "+forum.error) : ""}` : missing(forum);
   }
 
@@ -717,24 +717,124 @@
     }
   };
 
-  let timer;
+  const liveLabels = {vote:"百度投票",forum:"股吧抽样",snowball:"雪球讨论"};
+  let liveRevision = 0;
+  function renderLive(record) {
+    const {day, dates, today, sources} = record;
+    options($("live-day"), [...new Set([...dates,today,day])].sort());
+    $("live-day").hidden = false;
+    $("live-day").value = day;
+    renderOpinion(sources,"live-");
+    const snow = sources.snowball;
+    $("live-snowball").innerHTML = snow?.status === "ready"
+      ? '<div class="opinion-line"><b>'+count(snow.discussions)+' 次讨论</b></div><p>近七日讨论榜前 '+count(snow.count)+' 只合计</p>'
+      : empty(snow?.error || "该日未采集。");
+    for (const kind of Object.keys(liveLabels)) {
+      const row = sources[kind];
+      if (!row) continue;
+      const node = $("live-"+kind);
+      const note = (text,warning=false) => {
+        const line = document.createElement("small");
+        line.textContent = text;
+        if (warning) line.className = "live-warning";
+        node.append(line);
+      };
+      if (row.snapshot_day) note("选股依据 "+row.snapshot_day+" · "+row.method);
+      if (row.observed) note((row.status==="failed"?"尝试于 ":"采集于 ")+row.observed.slice(0,19).replace("T"," ")+" 北京时间");
+      if (row.last_error) note(row.attempted.slice(11,19)+" 更新未完成，已保留上次结果（"+row.last_error+"）",true);
+    }
+  }
+
+  async function loadLive(day="") {
+    const ticket = ++liveRevision;
+    $("live-day").disabled = true;
+    $("live-error").textContent = "";
+    for (const kind of Object.keys(liveLabels)) $("live-"+kind).textContent="读取中…";
+    try {
+      const result = await request("/opinion",day ? {day} : {});
+      if (ticket === liveRevision) renderLive(result);
+    } catch(e) {
+      if (ticket !== liveRevision) return;
+      for (const kind of Object.keys(liveLabels)) $("live-"+kind).textContent="未能读取";
+      $("live-error").textContent=e.message;
+    } finally {
+      if (ticket === liveRevision) $("live-day").disabled=false;
+    }
+  }
+  function openLive(show) {
+    $("live").hidden=!show;
+    $("live-toggle").setAttribute("aria-expanded",String(show));
+    if (show) loadLive();
+  }
+  function busy(value) {
+    $("refresh").disabled=$("live-run").disabled=value;
+    for (const kind of Object.keys(liveLabels)) $("live-"+kind+"-enable").disabled=value;
+  }
+
+  let timer, statusRevision=0;
   async function status(start=false) {
     clearTimeout(timer);
-    $("refresh").disabled=true;
+    const ticket=++statusRevision;
+    busy(true);
     try {
       const job=await request("/status");
-      $("status").textContent=job.message;
+      if (ticket!==statusRevision) return;
+      const live=job.mode==="opinion";
+      $("status").textContent=live ? "" : job.message;
+      if(live) {
+        $("live-message").textContent=job.message;
+        if (!start && job.state==="running") openLive(true);
+      }
       if(job.state==="running") {timer=setTimeout(()=>status(true),1800);return;}
-      if(start&&job.state==="done") await load(job.day);
-    } catch(e) {$("status").textContent=e.message;}
-    $("refresh").disabled=false;
+      if(start && live) await loadLive(job.day);
+      if(start && !live && job.state==="done") await load(job.day);
+    } catch(e) {
+      $("status").textContent=e.message;
+      $("live-message").textContent="状态查询失败，重新打开舆情面板查看已保存结果。";
+    }
+    if (ticket===statusRevision) busy(false);
   }
   if(!demo) {
+    $("live-toggle").onclick=()=>openLive($("live").hidden);
+    $("live-link").onclick=()=>{
+      openLive(true);
+      $("live").scrollIntoView({block:"start"});
+      $("live-vote-enable").focus({preventScroll:true});
+    };
+    $("live-day").onchange=()=>{
+      if (!$("live-run").disabled) $("live-message").textContent="";
+      loadLive($("live-day").value);
+    };
+    $("live-run").onclick=async()=>{
+      const selected=Object.keys(liveLabels).filter(k=>$("live-"+k+"-enable").checked);
+      if(!selected.length) {
+        $("live-error").textContent="请先勾选至少一个舆情来源。";
+        $("live-vote-enable").focus();
+        return;
+      }
+      const scope=selected.map(k=>liveLabels[k]).join("、");
+      const forum=selected.includes("forum") ? " 股吧按最近收盘快照选取最多 20 只股票，没有可用名单时改用成交额前 10 只，仅保留汇总。" : "";
+      if(!confirm("确认联网采集今天的"+scope+"？"+forum+" 同日刷新会更新对应的独立舆情记录，不修改收盘快照。")) return;
+      busy(true);
+      $("live-message").textContent="正在提交…";
+      $("live-error").textContent="";
+      try {
+        const body={confirm:true};
+        for (const kind of selected) body[kind]=true;
+        await request("/opinion/refresh",{},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        for (const kind of selected) $("live-"+kind+"-enable").checked=false;
+        await status(true);
+      } catch(e) {
+        $("live-message").textContent="";
+        $("live-error").textContent=e.message;
+        busy(false);
+      }
+    };
     $("refresh").onclick=async()=>{
       const vote=$("vote-enable").checked, forum=$("forum-enable").checked;
       const extra=(vote?" 本次还将读取上证指数今日投票。":"")+(forum?" 本次还将抽样最多 20 只股票的股吧列表，仅保存计数。":"");
       if (!confirm("确认联网读取东方财富当日收盘、全部行业与概念板块、涨跌停/炸板/昨日涨停池、人气榜、飙升榜、千股千评，以及雪球讨论和关注榜、百度热搜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，保留已采集数据，可在当天重试失败的关注来源。"+extra)) return;
-      $("refresh").disabled=true;
+      busy(true);
       $("status").textContent="正在提交…";
       try {
         await request("/refresh",{},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:true,vote,forum})});
@@ -742,7 +842,7 @@
         await status(true);
       } catch(e) {
         $("status").textContent=e.message;
-        $("refresh").disabled=false;
+        busy(false);
       }
     };
     status();

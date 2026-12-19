@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from ai_quant_assistant.providers.market_heat import FeedError
+from ai_quant_assistant.providers.market_opinion import vote_counts
 from ai_quant_assistant.research.market_attention import calculate_attention
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
@@ -27,6 +28,8 @@ log = logging.getLogger(__name__)
 class Refresh(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
+    vote: StrictBool = False
+    forum: StrictBool = False
 
 
 @lru_cache(maxsize=1)
@@ -239,6 +242,23 @@ def _demo_bundle():
                 "day": stamp,
                 **sent,
                 "enthusiasm": attention,
+                "vote": dict(
+                    status="ready",
+                    observed=stamp + "T15:30:00+08:00",
+                    **vote_counts(6200 + round(2000 * sin(i / 6)), 3800 + round(1000 * sin(i / 4))),
+                ),
+                "forum": dict(
+                    status="ready",
+                    observed=stamp + "T15:31:00+08:00",
+                    count=18,
+                    target=18,
+                    posts=240 + i,
+                    reads=78450 + i * 149,
+                    comments=742 + i,
+                    bullish=84 + i,
+                    bearish=62,
+                    neutral=94,
+                ),
                 "attention_boards": attention_boards,
                 "feeds": feeds,
                 "up_meta": up_meta,
@@ -295,6 +315,8 @@ def _public_sentiment(meta, row):
         amount_ratio=row["amount_ratio"],
         parts=row.get("parts") or [],
         enthusiasm=row.get("enthusiasm") or unavailable_attention(),
+        vote=row.get("vote", {"status": "unavailable"}),
+        forum=row.get("forum", {"status": "unavailable"}),
         meta=meta,
     )
 
@@ -511,9 +533,18 @@ def heat_router(cache, templates, version, actor, store=None):
         if demo:
             meta, row = _demo_bundle()[2][selected]
             return _public_sentiment(meta, row)
+        opinions = {}
+        for kind in ("vote", "forum"):
+            try:
+                item = store.opinion(selected, kind)
+                opinions[kind] = {k: v for k, v in item.items() if k != "samples"}
+            except (OSError, ValueError, KeyError, AttributeError):
+                log.warning("Unreadable optional %s snapshot for %s", kind, selected)
+                opinions[kind] = dict(status="failed", error="本地观点快照无法读取")
         if selected in store.sentiment.dates():
             meta, row = store.sentiment.read(selected)
             row["enthusiasm"] = store.attention.summary(selected)
+            row.update(opinions)
             return _public_sentiment(meta, row)
         # Graceful fallback for older v1 snapshots: compute only from recorded fields.
         v1_meta, _ = store.rows(selected)
@@ -537,7 +568,7 @@ def heat_router(cache, templates, version, actor, store=None):
         warnings.append("该日期为旧版快照，缺少炸板池与昨日涨停池。")
         return _public_sentiment(
             {**v1_meta, "warnings": warnings, "version": "v1-fallback"},
-            {"day": selected, **partial},
+            {"day": selected, **partial, **opinions},
         )
 
     @router.get("/api/v1/market-sentiment/history")
@@ -720,11 +751,26 @@ def heat_router(cache, templates, version, actor, store=None):
         tagged = assign_member_roles(result, board_avg)
         return sorted(tagged, key=lambda r: (-r["change"], r["key"]))
 
-    def collect():
+    def collect(body: Refresh):
         try:
             day = store.refresh(lambda message: job.update(message=message))
             info = store.attention.summary(day)
             warnings = info.get("warnings", []) if info else ["热情度未记录"]
+            stages = {}
+            for kind, label in (("vote", "上证指数投票"), ("forum", "股吧抽样")):
+                if not getattr(body, kind):
+                    continue
+                try:
+                    result = store.collect_opinion(
+                        day, kind, lambda message: job.update(message=message)
+                    )
+                    stages[kind] = result["status"]
+                    if result.get("error"):
+                        warnings.append(label + "采集不完整（" + result["error"] + "）")
+                except Exception:
+                    log.exception("Optional opinion stage failed: %s", kind)
+                    stages[kind] = "failed"
+                    warnings.append(label + "未完成，请检查日志")
             message = f"{day} 收盘快照已就绪"
             if warnings:
                 message += " · " + " · ".join(warnings)
@@ -733,6 +779,7 @@ def heat_router(cache, templates, version, actor, store=None):
                 message=message,
                 day=day,
                 sources=info.get("sources", []),
+                opinions=stages,
                 warnings=warnings,
             )
         except FeedError as exc:
@@ -756,8 +803,10 @@ def heat_router(cache, templates, version, actor, store=None):
             raise HTTPException(422, "请先确认联网采集")
         if not guard.acquire(blocking=False):
             raise HTTPException(409, "热度更新正在进行")
-        job.update(state="running", message="准备采集", day=None, sources=[], warnings=[])
-        background.add_task(collect)
+        job.update(
+            state="running", message="准备采集", day=None, sources=[], warnings=[], opinions={}
+        )
+        background.add_task(collect, body)
         return job.copy()
 
     return router

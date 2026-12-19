@@ -18,6 +18,14 @@
       {% if not demo %}<button type="button" class="primary-button" id="heat-refresh">↻　更新数据</button>{% endif %}
     </div>
   </div>
+  {% if not demo %}
+  <details class="heat-opt-in">
+    <summary>本次更新可选来源 · 默认关闭</summary>
+    <label><input type="checkbox" autocomplete="off" id="heat-vote-enable"> 百度股市通 · 读取上证指数今日投票</label>
+    <label><input type="checkbox" autocomplete="off" id="heat-forum-enable"> 东方财富 · 股吧公开列表抽样</label>
+    <p>股吧最多抽样 20 只股票，每秒最多一次。仅保存计数，不存标题或用户信息。样本可能有偏，站点可能限制访问，商业授权未经核实，仅供个人研究。每日采集需在系统管理中单独勾选。</p>
+  </details>
+  {% endif %}
   <p id="heat-status" role="status"></p>
   <p id="heat-error" role="alert"></p>
   <section id="heat-empty" class="zt-box" hidden>
@@ -131,6 +139,18 @@
           <div id="heat-att-parts" class="heat-scroll"></div>
         </section>
       </div>
+      <section class="zt-box heat-opinion">
+        <header><h2>观点倾向</h2><span class="heat-badge">仅供参考 · 不计分</span></header>
+        <div class="heat-opinion-grid">
+          <article><h3>上证指数 · 今日投票</h3><div id="heat-vote"></div></article>
+          <article><h3>股吧抽样 · 标题倾向</h3><div id="heat-forum"></div></article>
+        </div>
+        <details><summary>样本范围和局限</summary>
+          <p>百度股市通仅反映投票用户的观点。看涨占比按今日看涨票数除以今日总票数计算，零票不计算占比。</p>
+          <p>股吧取人气榜中有行情的前 10 只，再取热度前 5 个已收录概念各自成交额最大的 2 只，去重后最多 20 只。只统计各股吧首页当日发布的非置顶普通帖。阅读与评论为采集时的累计值。</p>
+          <p>标题含“看涨、涨停、利好”等归为看多，含“看跌、跌停、利空”等归为看空。无明确匹配、同时命中两类、疑问或否定句归为中性。规则无法可靠识别反讽，结果不代表全市场。</p>
+        </details>
+      </section>
       <p id="heat-att-warning" class="heat-warn" hidden></p>
       <details class="zt-box heat-att-note">
         <summary>数据来源、采集时间与评分规则</summary>

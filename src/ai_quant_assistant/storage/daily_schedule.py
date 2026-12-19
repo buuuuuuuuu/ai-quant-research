@@ -50,6 +50,16 @@ SCHEDULE_TARGETS: tuple[dict[str, str], ...] = (
         "description": "采集东方财富当日收盘市场热度快照（建议将更新时间设在 15:30 之后）。",
     },
     {
+        "code": "market_vote",
+        "label": "上证指数投票",
+        "description": "百度股市通今日看涨和看跌票数，仅供参考。",
+    },
+    {
+        "code": "market_forum",
+        "label": "股吧抽样",
+        "description": "仅限个人研究，最多抽样 20 只股票，存在样本偏差和站点限制。",
+    },
+    {
         "code": "gold_price",
         "label": "黄金走势",
         "description": "更新上海黄金交易所 Au99.99 日线收盘价。",
@@ -68,6 +78,8 @@ SCHEDULE_TARGET_EXECUTION_ORDER: tuple[str, ...] = (
     "security_master",
     "incremental_sync",
     "market_heat",
+    "market_vote",
+    "market_forum",
     "gold_price",
 )
 VALID_TARGET_CODES = frozenset(SCHEDULE_TARGET_DISPLAY_ORDER)
@@ -112,6 +124,12 @@ def normalize_targets(targets: Sequence[str], *, enabled: bool) -> list[str]:
     if invalid:
         raise ValueError(f"包含不支持的定时更新数据项：{', '.join(invalid)}")
     deduped = [code for code in SCHEDULE_TARGET_DISPLAY_ORDER if code in set(cleaned)]
+    if (
+        enabled
+        and {"market_vote", "market_forum"}.intersection(deduped)
+        and "market_heat" not in deduped
+    ):
+        raise ValueError("定时采集观点需要同时勾选市场热度快照")
     if enabled and not deduped:
         raise ValueError("开启每日定时更新时，请至少勾选 1 个数据项")
     return deduped
@@ -763,6 +781,18 @@ class DailySyncScheduleService:
                 label = SCHEDULE_TARGET_LABELS.get(code, code)
                 base_progress = 5 + int(90 * index / total)
                 report(base_progress, f"正在更新（{index + 1}/{total}）：{label}")
+                if (
+                    code in ("market_vote", "market_forum")
+                    and stage_results.get("market_heat", {}).get("status") != "succeeded"
+                ):
+                    stage_results[code] = dict(
+                        code=code,
+                        label=label,
+                        status="failed",
+                        message="跳过采集",
+                        error="当日收盘快照未就绪",
+                    )
+                    continue
                 stage_results[code] = self._run_target(
                     code,
                     as_of=as_of,
@@ -909,6 +939,21 @@ class DailySyncScheduleService:
                     "day": day,
                     "error": None,
                 }
+
+            if code in ("market_vote", "market_forum"):
+                if self.heat_store is None:
+                    raise RuntimeError("市场热度存储未配置")
+                item = self.heat_store.collect_opinion(
+                    as_of.isoformat(), code.removeprefix("market_"), report
+                )
+                ready = item["status"] == "ready"
+                return dict(
+                    code=code,
+                    label=label,
+                    status="succeeded" if ready else item["status"],
+                    message=f"{label}已就绪" if ready else f"{label}采集不完整",
+                    error=item.get("error"),
+                )
 
             if code == "gold_price":
                 if self.gold_history is None:

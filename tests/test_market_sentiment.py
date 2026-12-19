@@ -164,7 +164,7 @@ def test_plan_hand_calculated_money_effect_example():
     assert res["seal_rate"] == 80.0
     assert res["amount_ratio"] == 1.1
     assert res["enthusiasm"]["score"] is None
-    assert res["enthusiasm"]["status"] == "phase2"
+    assert res["enthusiasm"]["status"] == "unavailable"
 
 
 def test_sentiment_missing_weights_and_cutoff():
@@ -410,5 +410,6 @@ def test_new_endpoints_require_auth(tmp_path):
             "/api/v1/market-heat/boards",
             "/api/v1/market-sentiment",
             "/api/v1/market-sentiment/history",
+            "/api/v1/market-attention/boards",
         ):
             assert c.get(route).status_code == 401

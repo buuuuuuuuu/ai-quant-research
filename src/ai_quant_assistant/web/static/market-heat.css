@@ -72,7 +72,7 @@
 .heat-method { padding:12px 15px }
 .heat-method summary { cursor:pointer; font-weight:600 }
 .heat-method p { margin-top:8px }
-#heat-dialog { width:min(94vw,580px); max-height:75vh; padding:0; border-radius:13px; border:1px solid var(--line) }
+#heat-dialog { width:min(94vw,1150px); max-height:75vh; padding:0; border-radius:13px; border:1px solid var(--line) }
 #heat-dialog header { position:sticky; top:0; background:var(--paper) }
 @media(max-width:1180px) {
   #heat-strip .heat-meter,#heat-ranking i { display:none }
@@ -190,7 +190,7 @@
 .heat-member-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px }
 .heat-member-card-meta { display:flex; flex-wrap:wrap; gap:8px 12px; font-size:12px; color:var(--muted) }
 
-.heat-sent-top { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(260px,1fr); gap:15px; margin-bottom:15px }
+.heat-sent-top { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.12fr); gap:15px; margin-bottom:15px }
 .heat-sent-main #heat-sent-score { display:flex; align-items:baseline; gap:10px; padding:16px 15px 6px }
 .heat-sent-main #heat-sent-score strong { font-size:clamp(34px,3.6vw,46px); letter-spacing:-.04em; line-height:1 }
 .heat-sent-main #heat-sent-summary { margin:6px 15px 14px }
@@ -199,9 +199,6 @@
 .heat-sent-metrics div:nth-child(4n) { border-right:0 }
 .heat-sent-metrics span { display:block; font-size:12px; color:var(--muted); margin-bottom:3px }
 .heat-sent-metrics strong { font-size:16px }
-.heat-phase2-body { padding:16px 15px; display:grid; gap:10px; color:var(--muted); font-size:13px }
-.heat-phase2-body strong { font-size:32px; color:var(--muted); line-height:1 }
-.heat-phase2-body strong small { font-size:14px; font-weight:400 }
 .heat-sent-grid { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:15px; align-items:start }
 #heat-sent-chart { margin:10px 12px 12px; min-height:240px }
 #heat-sent-chart .workbench-time-plot { height:195px }
@@ -228,3 +225,28 @@
   #heat-sent-reasons :is(th,td) { padding-inline:6px; font-size:12px }
 }
 
+
+/* Attention shares the date and plot with the money-effect snapshot. */
+#heat-att-score { display:flex; align-items:baseline; gap:10px; padding:16px 15px 10px; color:var(--muted) }
+#heat-att-score strong { font-size:clamp(34px,3.6vw,46px); line-height:1; letter-spacing:-.04em; color:var(--accent) }
+#heat-att-score span:last-child { margin-left:auto; font-size:12px }
+#heat-att-parts :is(th,td) { padding:5px 10px; white-space:nowrap }
+#heat-att-parts small { display:block; color:var(--muted); font-size:11px }
+#heat-att-parts td:last-child { font-weight:650; color:var(--accent) }
+.heat-att-note { margin-bottom:15px; padding:11px 15px; font-size:13px; color:var(--muted) }
+.heat-att-note summary { cursor:pointer; color:var(--ink) }
+.heat-att-note p { margin-top:8px; line-height:1.65 }
+.heat-att-list { margin-top:15px }
+.heat-att-list small { color:var(--muted); margin-left:5px }
+#heat-att-boards :is(th,td),.heat-member-table-wrap :is(th,td) { white-space:nowrap }
+.heat-member-table-wrap { overflow:auto }
+@media (max-width:600px) {
+  #heat-att-parts :is(th,td) { padding:6px 3px; font-size:12px }
+  #heat-att-parts :is(th,td):first-child { padding-left:8px; white-space:normal }
+  #heat-att-parts :is(th,td):last-child { padding-right:8px }
+  #heat-att-boards :is(th,td):first-child { position:sticky; left:0; background:var(--paper); padding-left:6px }
+  .heat-att-list small { display:none }
+}
+.heat-att-legend { display:flex; gap:18px; color:var(--muted); font-size:12px; margin:12px 15px 0 }
+.heat-att-legend span::before { content:""; display:inline-block; width:15px; height:3px; border-radius:2px; margin:0 6px 3px 0; background:#dc394a }
+.heat-att-legend span:last-child::before { background:#397ce5 }

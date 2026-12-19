@@ -243,6 +243,8 @@
     el.hidden = false;
     const pieces = [
       sent.score != null ? `赚钱效应 ${fmt(sent.score)}（有效权重 ${sent.weight}%）` : "赚钱效应暂缺",
+      sent.enthusiasm?.score != null ? "热情度 "+fmt(sent.enthusiasm.score) : "热情度暂缺",
+      sent.enthusiasm?.quadrant,
       sent.seal_rate != null ? `封板率 ${fmt(sent.seal_rate)}%` : null,
       sent.zb_count != null ? `炸板 ${count(sent.zb_count)} 家` : null,
       sent.yesterday_zt_change != null ? `昨日涨停均涨 ${pct(sent.yesterday_zt_change)}` : null,
@@ -251,15 +253,52 @@
     el.innerHTML = esc(pieces) + '　<button type="button" data-jump-view="sentiment">查看情绪温度计 →</button>';
   }
 
-  async function loadSentimentLine() {
-    if (!data) return;
-    try {
-      const s = await apiFetch("/api/v1/market-sentiment", {day: data.meta.date});
-      sentData = s;
-      renderSentimentLine(s);
-    } catch {
-      $("sentiment-line").hidden = true;
-    }
+  let attentionRows = [], showAllAttention = false;
+  const multiple = n => n == null ? "—" : fmt(n)+"×";
+  const share = n => n == null ? "—" : fmt(100*n)+"%";
+
+  function renderAttention(a) {
+    const outlook = {
+      "亢奋":"赚钱效应和市场关注都较高。",
+      "冰点":"赚钱效应偏弱，市场关注也较低。",
+      "温和上行":"赚钱效应较强，市场关注仍偏低。",
+      "恐慌 / 分歧":"市场讨论活跃，赚钱效应偏弱。"
+    };
+    $("att-badge").textContent = a.quadrant || (a.score!=null ? "已评分" : a.parts ? "样本或权重不足" : "未记录");
+    $("att-summary").textContent = a.quadrant ? a.quadrant+" · "+outlook[a.quadrant] :
+      a.score!=null ? "缺少赚钱效应分，暂不判断市场状态。" : a.note;
+    $("att-score").innerHTML = '<strong>'+fmt(a.score)+'</strong><span>/ 100</span>'+
+      (a.parts ? '<span>有效权重 '+count(a.weight)+'%</span>' : "");
+    const parts = (a.parts || []).map(p => {
+      const isRatio = ["popular","turnover"].includes(p.key);
+      const value = isRatio && p.value!=null ? fmt(p.value)+"%" : count(p.value);
+      return `<tr><td>${esc(p.name)}<small>${esc(p.reason || "参考 "+p.samples+" 次")}</small></td>
+        <td>${value}</td><td>${fmt(p.raw)}</td><td>${p.weight}%</td><td>${fmt(p.points)}</td></tr>`;
+    }).join("");
+    $("att-parts").innerHTML = parts ? `<table><thead><tr><th>指标</th><th>原始值</th><th>分位</th><th>权重</th><th>贡献</th></tr></thead><tbody>${parts}</tbody></table>` : empty(a.note);
+    $("att-warning").textContent = (a.warnings||[]).join(" · ");
+    $("att-warning").hidden = !a.warnings?.length;
+    const sources = (a.sources||[]).map(s => s.label+" "+ (s.count==null?"未采集":count(s.count)+" 条")+" · "+s.observed.slice(11,19));
+    if(a.rank_time) sources.unshift("东财人气 · "+a.rank_time.slice(11,19));
+    $("att-sources").textContent = sources.join("　");
+    renderAttentionBoards();
+  }
+
+  function renderAttentionBoards() {
+    const key = $("att-sort").value;
+    const rows = attentionRows.slice().sort((a,b)=>(b[key]??-1)-(a[key]??-1));
+    $("att-more").hidden = rows.length<=10;
+    $("att-more").textContent = showAllAttention ? "收起" : "展开全部 "+rows.length+" 个板块";
+    const body = (showAllAttention ? rows : rows.slice(0,10)).map(r =>
+      `<tr><td><button type="button" data-att="${esc(r.key)}">${esc(r.name)}</button><small>${r.kind==="concept"?"概念":"行业"}</small></td>
+        <td>${share(r.share)}</td><td>${share(r.amount_share)}</td><td>${multiple(r.excess)}</td><td>${multiple(r.warming)}</td>
+        <td>${count(r.popular)}</td><td>${count(r.surge)}</td><td>${count(r.search)}</td></tr>`).join("");
+    $("att-boards").innerHTML = rows.length ? `<table><thead><tr><th>板块 · 点击看成分</th><th>讨论份额</th><th>成交份额</th><th>超额讨论</th><th>升温倍数</th><th>人气</th><th>飙升</th><th>热搜</th></tr></thead><tbody>${body}</tbody></table>` : empty("该日未记录板块关注数据。");
+  }
+
+  function attentionValues(r) {
+    const a = r.attention || {};
+    return [["七日讨论",count(a.tweet7d)],["新增关注",count(a.follow7d)],["飙升排名",a.surge!=null?"#"+a.surge:"—"],["热搜热度",count(a.search)],["关注指数",count(a.focus)]];
   }
 
   // ---- Boards (cold/hot/rising/falling + quadrant + inline members) ----
@@ -359,7 +398,8 @@
   function sortedMembers(rows) {
     const modeKey = $("member-sort").value;
     const copy = rows.slice();
-    if (modeKey === "amount") copy.sort((a,b) => (b.amount||0) - (a.amount||0));
+    if (modeKey === "tweet7d") copy.sort((a,b)=>(b.attention?.tweet7d??-1)-(a.attention?.tweet7d??-1));
+    else if (modeKey === "amount") copy.sort((a,b) => (b.amount||0) - (a.amount||0));
     else if (modeKey === "fbt") copy.sort((a,b) => (a.fbt||"99:99:99").localeCompare(b.fbt||"99:99:99") || b.change - a.change);
     else if (modeKey === "rank") copy.sort((a,b) => (a.rank??99999) - (b.rank??99999) || b.change - a.change);
     else copy.sort((a,b) => b.change - a.change);
@@ -380,28 +420,35 @@
     }
     const rows = sortedMembers(boardsMembers);
     const whyBox = activeRoleWhy ? `<p class="heat-role-why" role="status">${esc(activeRoleWhy)} <button type="button" data-close-why="1">收起</button></p>` : "";
+    $("side-members").innerHTML = whyBox + memberTable(rows, false);
+  }
+
+  function memberTable(rows, modal) {
+    const role = r => modal ? esc(r.role||"—") : rolePills(r);
     const tableBody = rows.map(r => {
       const link = demo ? esc(r.name) : `<a href="/stocks/${encodeURIComponent(r.key)}">${esc(r.name)} ↗</a>`;
       return `<tr>
         <td>${link} <small class="heat-muted">${esc(r.key)}</small>${limitTag(r)}</td>
-        <td>${rolePills(r)}</td>
+        <td>${role(r)}</td>
         <td class="${tone(r.change)}">${pct(r.change)}</td>
         <td>${money(r.amount)}</td>
         <td>${esc(r.fbt || "—")}</td>
         <td>${r.rank != null ? "#" + r.rank : "—"}</td>
         <td>${fmt(r.score)}</td>
+        ${attentionValues(r).map(([,v])=>`<td>${v}</td>`).join("")}
       </tr>`;
     }).join("");
     const cards = rows.map(r => {
       const link = demo ? `<b>${esc(r.name)}</b>` : `<a href="/stocks/${encodeURIComponent(r.key)}"><b>${esc(r.name)} ↗</b></a>`;
       return `<article class="heat-member-card">
         <div class="heat-member-card-top"><span>${link} <small class="heat-muted">${esc(r.key)}</small>${limitTag(r)}</span><strong class="${tone(r.change)}">${pct(r.change)}</strong></div>
-        <div>${rolePills(r)}</div>
+        <div>${role(r)}</div>
         <div class="heat-member-card-meta"><span>成交 ${money(r.amount)}</span><span>封板 ${esc(r.fbt||"—")}</span><span>人气 ${r.rank!=null?"#"+r.rank:"—"}</span><span>热度 ${fmt(r.score)}</span></div>
+        <div class="heat-member-card-meta">${attentionValues(r).map(([k,v])=>`<span>${k} ${v}</span>`).join("")}</div>
       </article>`;
     }).join("");
-    $("side-members").innerHTML = whyBox +
-      `<div class="heat-member-table-wrap"><table><thead><tr><th>股票</th><th>角色</th><th>涨跌幅</th><th>成交额</th><th>首封</th><th>人气</th><th>热度</th></tr></thead><tbody>${tableBody}</tbody></table></div>` +
+    return '<p class="heat-note">— 表示未上榜或未采集。关注指数来自东财千股千评。</p>' +
+      `<div class="heat-member-table-wrap"><table><thead><tr><th>股票</th><th>角色</th><th>涨跌幅</th><th>成交额</th><th>首封</th><th>人气</th><th>热度</th>${attentionValues({}).map(([k])=>`<th>${k}</th>`).join("")}</tr></thead><tbody>${tableBody}</tbody></table></div>` +
       `<div class="heat-member-cards">${cards}</div>`;
   }
 
@@ -454,6 +501,7 @@
   function renderSentimentTab() {
     if (!sentData) return;
     const s = sentData;
+    renderAttention(s.enthusiasm);
     $("sent-badge").textContent = s.weight != null ? `有效权重 ${s.weight}%` : "数据不足";
     $("sent-score").innerHTML = `<strong>${fmt(s.score)}</strong><span class="heat-muted">/ 100</span>`;
     $("sent-summary").textContent = s.summary || "暂无摘要";
@@ -502,8 +550,9 @@
     }
     sentChart = window.WorkbenchCharts.draw(
       $("sent-chart"), rows, "date",
-      [{key:"score", label:"赚钱效应", area:true, color:"#dc394a", format:fmt}],
-      {title:"赚钱效应走势", axisFormatter:fmt}
+      [{key:"score", label:"赚钱效应", color:"#dc394a", format:fmt},
+       {key:"enthusiasm",label:"热情度",color:"#397ce5",format:fmt}],
+      {title:"赚钱效应与热情度走势", axisFormatter:fmt}
     );
   }
 
@@ -511,15 +560,18 @@
     if (!data) return;
     const ticket = ++sentRevision;
     try {
-      const [detail, hist] = await Promise.all([
+      const [detail, hist, attention] = await Promise.all([
         apiFetch("/api/v1/market-sentiment", {day: data.meta.date}),
         apiFetch("/api/v1/market-sentiment/history", {day: data.meta.date, days: 90}),
+        apiFetch("/api/v1/market-attention/boards", {day:data.meta.date}).catch(e=>({items:[],error:e.message})),
       ]);
       if (ticket !== sentRevision) return;
       sentData = detail;
       sentHistory = hist;
+      attentionRows = attention.items;
       renderSentimentLine(detail);
       renderSentimentTab();
+      if (attention.error) $("att-boards").textContent=attention.error;
       if (view === "sentiment") drawSentChart();
     } catch(e) {
       if (ticket === sentRevision) $("sent-summary").textContent = e.message;
@@ -540,6 +592,14 @@
       $("data").hidden=$("date").hidden=!result.dates.length;
       if (!result.dates.length) return;
       data=result;
+      sentRevision++; boardsRevision++; sideMemberRevision++;
+      showAllAttention=false;
+      $("sentiment-line").hidden=true;
+      window.WorkbenchCharts.clear($("sent-chart"));
+      for(const id of ["sent-summary","sent-score","sent-badge","sent-metrics","sent-reasons","sent-warn","att-score","att-summary","att-badge","att-parts","att-warning","att-boards","att-sources"]) $(id).replaceChildren();
+      $("att-more").hidden=true;
+      $("sent-warn").hidden=$("att-warning").hidden=true;
+      attentionRows=[];
       series=chart=current=null;
       boardsData=null; boardsMembers=[]; boardsSelected="";
       sentData=null; sentHistory=null; activeRoleWhy="";
@@ -562,21 +622,21 @@
     } finally { if(ticket===revision) { $("date").disabled=false; $("data").inert=false; $("trend").removeAttribute("aria-busy"); } }
   }
 
-  async function members() {
+  async function members(key=selected, day=current, name=series.name) {
     const ticket=++memberRevision;
-    $("members-title").textContent=series.name+" · "+current;
+    $("members-title").textContent=name+" · "+day;
     $("members").innerHTML=empty("读取成分…");
     $("dialog").showModal();
     try {
-      const rows=await request("/members",{day:current,key:selected});
+      const rows=await request("/members",{day,key});
       if (ticket!==memberRevision) return;
-      $("members").innerHTML='<table><thead><tr><th>按涨幅排序</th><th>角色</th><th>涨跌幅</th><th>首封</th><th>个股热度</th></tr></thead><tbody>'+
-        rows.map(r=>`<tr><td>${demo?esc(r.name):'<a href="/stocks/'+encodeURIComponent(r.key)+'">'+esc(r.name)+' ↗</a>'}　${esc(r.key)}${limitTag(r)}</td><td>${r.role?esc(r.role):"—"}</td><td class="${tone(r.change)}">${pct(r.change)}</td><td>${esc(r.fbt||"—")}</td><td>${fmt(r.score)}</td></tr>`).join("")+'</tbody></table>';
+      $("members").innerHTML=memberTable(rows,true);
     } catch(e){if(ticket===memberRevision) $("members").textContent=e.message;}
   }
 
   $("date").onchange=()=>load($("date").value);
   $("day").onchange=()=>{selectDay($("day").value);chart?.select(current);};
+  $("att-sort").onchange=renderAttentionBoards;
   $("member-sort").onchange=renderSideMembers;
   $("stat").onchange=()=>{bstat=$("stat").checked;bExpanded=false;loadBoards();};
 
@@ -596,6 +656,12 @@
     const b=e.target.closest("button");
     if (!b) return;
     const d=b.dataset;
+    if (d.att) {
+      const r=attentionRows.find(item=>item.key===d.att);
+      if (r) members(r.key,data.meta.date,r.name);
+      return;
+    }
+    if (b===$("att-more")) { showAllAttention=!showAllAttention; renderAttentionBoards(); return; }
     if (d.view) { setView(d.view); return; }
     if (d.jumpView) { setView(d.jumpView); return; }
     if (d.bkind) { bkind=d.bkind; bExpanded=false; qFilter=""; boardsSelected=""; loadBoards(); return; }
@@ -647,7 +713,7 @@
   }
   if(!demo) {
     $("refresh").onclick=async()=>{
-      if (!confirm("确认联网读取东方财富当日收盘、全部行业与概念板块、涨跌停/炸板/昨日涨停池与人气榜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，已保存的日期不覆盖。")) return;
+      if (!confirm("确认联网读取东方财富当日收盘、全部行业与概念板块、涨跌停/炸板/昨日涨停池、人气榜、飙升榜、千股千评，以及雪球讨论和关注榜、百度热搜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，保留已采集数据，可在当天重试失败的关注来源。")) return;
       $("refresh").disabled=true;
       $("status").textContent="正在提交…";
       try {

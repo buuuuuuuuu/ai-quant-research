@@ -463,9 +463,9 @@ def compute_sentiment(snapshot, past_market):
         amount_ratio=amount_ratio,
         enthusiasm=dict(
             score=None,
-            status="phase2",
-            label="热情度（二期接入）",
-            note="公开讨论/关注榜将在二期接入；当前阶段仅展示赚钱效应与人气榜命中。",
+            status="unavailable",
+            label="热情度",
+            note="该日未记录关注榜，实时榜单无法补历史。",
         ),
     )
 

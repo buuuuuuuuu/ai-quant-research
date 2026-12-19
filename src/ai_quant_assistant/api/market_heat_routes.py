@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from ai_quant_assistant.providers.market_heat import FeedError
+from ai_quant_assistant.research.market_attention import calculate_attention
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
     assign_member_roles,
@@ -30,7 +31,7 @@ class Refresh(BaseModel):
 
 @lru_cache(maxsize=1)
 def _demo_bundle():
-    """Synthetic observations for v1 & Phase-1 v2 views, isolated from production cache."""
+    """Synthetic observations for heat, sentiment and attention views, isolated from production cache."""
     sectors = "航空装备 计算机 电子 自动化 小金属 电池 电力 化工 机械 食品饮料 汽车 医药".split()
     themes = "商业航天 人工智能 半导体 机器人 稀土永磁 储能 算力 低空经济 消费电子 白酒 智能驾驶 创新药".split()
     stat_themes = [("BK9001", "昨日涨停"), ("BK9002", "融资融券")]
@@ -40,6 +41,7 @@ def _demo_bundle():
     prior = []
     prior_boards = []
     prior_market = []
+    prior_attention = []
     prev_up_codes = set()
     for i in range(130):
         day = date(2026, 8, 3) + timedelta(days=i)
@@ -187,6 +189,27 @@ def _demo_bundle():
         sent = compute_sentiment(data, prior_market)
         prior_market.append({"amount": sent["amount"]})
         stamp = day.isoformat()
+        feeds = {
+            "tweet7d": {
+                c: round(300 + 140 * sin(i / 5) + 145 * sin(i / 4 + int(c) // 6)) for c in stocks
+            },
+            "follow7d": {c: round(150 + 110 * sin(i / 4 + int(c) / 90)) for c in stocks},
+            "search": {
+                c: round(8000 + 4000 * sin(i / 3 + int(c) / 80))
+                for c in stocks
+                if (int(c) + i) % 6 == 0
+            },
+            "surge": {c: 1 + (int(c) + i) % 72 for c in stocks if (int(c) + i) % 72 < 20},
+            "focus": {c: round(75 + 20 * sin(i / 6 + int(c))) for c in stocks},
+        }
+        attention, shares, attention_boards = calculate_attention(
+            list(rows.values()),
+            board_rows,
+            feeds,
+            dict(score=sent["score"], ranks=ranks, turnover=2 + sin(i / 4)),
+            prior_attention,
+        )
+        prior_attention.append(dict(raw=attention["raw"], shares=shares))
         history[stamp] = (
             dict(
                 date=stamp,
@@ -215,6 +238,9 @@ def _demo_bundle():
             {
                 "day": stamp,
                 **sent,
+                "enthusiasm": attention,
+                "attention_boards": attention_boards,
+                "feeds": feeds,
                 "up_meta": up_meta,
                 "zb": zb,
                 "down_codes": sorted(down.keys()),
@@ -242,6 +268,15 @@ def _board_sort_key(mode):
     return ordered
 
 
+def unavailable_attention():
+    return dict(
+        score=None,
+        status="unavailable",
+        label="热情度",
+        note="该日未记录关注榜，实时榜单无法补历史。",
+    )
+
+
 def _public_sentiment(meta, row):
     return dict(
         date=row["day"],
@@ -259,13 +294,7 @@ def _public_sentiment(meta, row):
         amount=row["amount"],
         amount_ratio=row["amount_ratio"],
         parts=row.get("parts") or [],
-        enthusiasm=row.get("enthusiasm")
-        or {
-            "score": None,
-            "status": "phase2",
-            "label": "热情度（二期接入）",
-            "note": "公开讨论/关注榜将在二期接入。",
-        },
+        enthusiasm=row.get("enthusiasm") or unavailable_attention(),
         meta=meta,
     )
 
@@ -453,6 +482,24 @@ def heat_router(cache, templates, version, actor, store=None):
             warnings=meta.get("warnings", []),
         )
 
+    @router.get("/api/v1/market-attention/boards")
+    def attention_boards(
+        day: date | None = None,
+        demo: bool = False,
+        sort: Literal["share", "excess", "warming", "popular", "surge", "search"] = "excess",
+    ):
+        dates = list(examples()) if demo else store.dates()
+        selected = day.isoformat() if day else (dates[-1] if dates else None)
+        if selected not in dates:
+            raise HTTPException(404, "该日没有本地快照")
+        rows = (
+            _demo_bundle()[2][selected][1]["attention_boards"]
+            if demo
+            else store.attention.read(selected, "boards") or []
+        )
+        items = sorted(rows, key=lambda r: (r[sort] is None, -(r[sort] or 0), r["key"]))
+        return dict(date=selected, sort=sort, items=items)
+
     @router.get("/api/v1/market-sentiment")
     def sentiment_detail(day: date | None = None, demo: bool = False):
         dates = list(examples()) if demo else store.dates()
@@ -466,6 +513,7 @@ def heat_router(cache, templates, version, actor, store=None):
             return _public_sentiment(meta, row)
         if selected in store.sentiment.dates():
             meta, row = store.sentiment.read(selected)
+            row["enthusiasm"] = store.attention.summary(selected)
             return _public_sentiment(meta, row)
         # Graceful fallback for older v1 snapshots: compute only from recorded fields.
         v1_meta, _ = store.rows(selected)
@@ -552,6 +600,10 @@ def heat_router(cache, templates, version, actor, store=None):
                         "amount_ratio": None,
                     }
                 )
+            attention = (
+                _demo_bundle()[2][d][1]["enthusiasm"] if demo else store.attention.summary(d)
+            )
+            items[-1]["enthusiasm"] = attention.get("score")
         return {"items": items}
 
     @router.get("/api/v1/market-heat/history")
@@ -630,6 +682,7 @@ def heat_router(cache, templates, version, actor, store=None):
         if not codes:
             raise HTTPException(404, "该日没有此板块成分记录")
 
+        feeds = sent_row["feeds"] if demo else store.attention.read(stamp, "feeds")
         result = []
         for r in stock_rows:
             code = r["key"]
@@ -661,6 +714,7 @@ def heat_router(cache, templates, version, actor, store=None):
                     "fbt": fbt,
                     "zbc": zbc,
                     "rank": ranks.get(code),
+                    "attention": {key: values.get(code) for key, values in feeds.items()},
                 }
             )
         tagged = assign_member_roles(result, board_avg)
@@ -669,7 +723,18 @@ def heat_router(cache, templates, version, actor, store=None):
     def collect():
         try:
             day = store.refresh(lambda message: job.update(message=message))
-            job.update(state="done", message=f"{day} 收盘快照已就绪", day=day)
+            info = store.attention.summary(day)
+            warnings = info.get("warnings", []) if info else ["热情度未记录"]
+            message = f"{day} 收盘快照已就绪"
+            if warnings:
+                message += " · " + " · ".join(warnings)
+            job.update(
+                state="done",
+                message=message,
+                day=day,
+                sources=info.get("sources", []),
+                warnings=warnings,
+            )
         except FeedError as exc:
             log.warning("Market heat collection stopped: %s", exc)
             job.update(state="error", message=str(exc))
@@ -691,7 +756,7 @@ def heat_router(cache, templates, version, actor, store=None):
             raise HTTPException(422, "请先确认联网采集")
         if not guard.acquire(blocking=False):
             raise HTTPException(409, "热度更新正在进行")
-        job.update(state="running", message="准备采集", day=None)
+        job.update(state="running", message="准备采集", day=None, sources=[], warnings=[])
         background.add_task(collect)
         return job.copy()
 

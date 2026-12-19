@@ -1,6 +1,7 @@
 """Versioned daily display snapshots. Atomic Parquet publication outside the research catalog."""
 
 import json
+import logging
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -9,7 +10,9 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_quant_assistant.providers.market_attention import AttentionFeed
 from ai_quant_assistant.providers.market_heat import SHANGHAI, HeatFeed
+from ai_quant_assistant.research.market_attention import calculate_attention, turnover
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
     compute_boards,
@@ -246,6 +249,8 @@ class SentimentStore:
             if snapshot.get("down") is not None
             else None,
             "ranks": snapshot.get("ranks"),
+            "rank_time": snapshot.get("rank_time"),
+            "turnover": turnover(snapshot["stocks"]),
         }
         record = {
             "day": day,
@@ -278,11 +283,93 @@ class SentimentStore:
         return {r[0]: dict(zip(cols, r, strict=True)) for r in rows}
 
 
+class AttentionStore:
+    """A single atomic daily file. Retry only missing sources under HeatStore's lock."""
+
+    def __init__(self, cache):
+        self.root = cache / "market-attention-v1"
+
+    def path(self, day):
+        return self.root / (date.fromisoformat(day).isoformat() + ".parquet")
+
+    def summary(self, day):
+        path = self.path(day)
+        if not path.exists():
+            return {}
+        return json.loads(pq.read_metadata(path).metadata[b"attention"])
+
+    def read(self, day, field):
+        path = self.path(day)
+        if not path.exists():
+            return {}
+        return json.loads(pq.read_table(path, columns=[field], use_threads=False)[field][0].as_py())
+
+    def refresh(self, heat, day, report):
+        previous = self.summary(day)
+        sources = {s["key"]: s for s in previous.get("sources", []) if s["count"] is not None}
+        feeds = self.read(day, "feeds")
+        if len(feeds) == 5:
+            return
+        added, attempts, warnings = AttentionFeed(day).collect(report, existing=feeds)
+        if datetime.now(SHANGHAI).date().isoformat() != day:
+            raise ValueError("热情度采集跨日")
+        if not attempts:
+            return
+        feeds.update(added)
+        sources.update({s["key"]: s for s in attempts})
+        _, sent = heat.sentiment.read(day)
+        if not sent.get("ranks"):
+            warnings.append("当日人气榜未采集")
+        # Load only board payloads and stock summaries. No second quote request on retry.
+        _, rows = heat.rows(day)
+
+        def groups(path):
+            if not path.exists():
+                return []
+            table = pq.read_table(
+                path,
+                columns=["key", "kind", "name", "payload"],
+                filters=[("kind", "in", ["concept", "industry"])],
+                use_threads=False,
+            )
+            result = table.to_pylist()
+            for r in result:
+                r["members"] = json.loads(r.pop("payload"))["members"]
+            return result
+
+        rows = [r for r in rows if r["kind"] == "stock"] + groups(heat.path(day))
+        extra = groups(heat.boards.path(day))
+        past = []
+        dates = [d for d in heat.dates() if d < day][-60:]
+        for d in dates:
+            meta = self.summary(d)
+            past.append(
+                dict(
+                    raw=meta.get("raw", {}),
+                    shares=self.read(d, "shares") if d in dates[-5:] else {},
+                )
+            )
+        summary, shares, boards = calculate_attention(rows, extra, feeds, sent, past)
+        summary.update(
+            date=day,
+            version="v1",
+            rank_time=sent.get("rank_time"),
+            sources=list(sources.values()),
+            warnings=warnings,
+        )
+        record = {
+            k: json.dumps(v, ensure_ascii=False, allow_nan=False)
+            for k, v in dict(feeds=feeds, shares=shares, boards=boards).items()
+        }
+        _atomic_write(self.root, self.path(day), [record], b"attention", summary)
+
+
 class HeatStore:
     def __init__(self, cache):
         self.root = cache / "market-heat-v1"
         self.boards = BoardStore(cache)
         self.sentiment = SentimentStore(cache)
+        self.attention = AttentionStore(cache)
         self.lock = InterProcessFileLock(self.root / ".update", description="市场热度正在更新")
 
     def dates(self):
@@ -291,13 +378,17 @@ class HeatStore:
     def refresh(self, report):
         with self.lock.hold(timeout_seconds=0):
             feed = HeatFeed()
-            if feed.day in self.dates():
-                return feed.day
-            snapshot = feed.fetch(report, extra_board_picker=pick_extra_concepts)
-            report("计算得分并校验快照")
-            if datetime.now(SHANGHAI).date().isoformat() != feed.day:
-                raise ValueError("采集跨日，请在收盘后重试。")
-            self.save(snapshot)
+            if feed.day not in self.dates():
+                snapshot = feed.fetch(report, extra_board_picker=pick_extra_concepts)
+                report("计算得分并校验快照")
+                if datetime.now(SHANGHAI).date().isoformat() != feed.day:
+                    raise ValueError("采集跨日，请在收盘后重试。")
+                self.save(snapshot)
+            try:
+                self.attention.refresh(self, feed.day, report)
+            except Exception:
+                logging.getLogger(__name__).exception("Market attention update failed")
+                report("热情度更新失败，收盘快照已保留")
             return feed.day
 
     def path(self, day):

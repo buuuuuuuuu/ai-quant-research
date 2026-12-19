@@ -108,6 +108,7 @@
             <option value="amount">按成交额</option>
             <option value="fbt">按封板时间</option>
             <option value="rank">按人气排名</option>
+            <option value="tweet7d">按七日讨论</option>
           </select>
         </header>
         <p class="heat-note">规则标签（龙头 / 中军 / 跟风 / 掉队）仅按当日快照生成，不构成推荐。点击标签查看依据。</p>
@@ -122,35 +123,53 @@
           <div id="heat-sent-score"></div>
           <p id="heat-sent-summary" class="heat-summary-line"></p>
           <div id="heat-sent-metrics" class="heat-sent-metrics"></div>
+          <p class="heat-note" id="heat-att-summary"></p>
         </section>
-        <section class="zt-box heat-sent-phase2">
-          <header><h2>热情度与观点</h2><span class="heat-badge">二期接入</span></header>
-          <div class="heat-phase2-body">
-            <strong>— <small>/ 100</small></strong>
-            <p>热情度（雪球讨论/关注排行、百度热搜、人气飙升榜）将在二期接入。当前不伪造分数，以免与赚钱效应混淆。</p>
-            <p>观点倾向（看多/看空投票）与股吧抽样计数规划在三期，股吧默认关闭。</p>
-          </div>
+        <section class="zt-box heat-att">
+          <header><h2>市场热情度</h2><span id="heat-att-badge" class="heat-badge"></span></header>
+          <div id="heat-att-score"></div>
+          <div id="heat-att-parts" class="heat-scroll"></div>
         </section>
       </div>
+      <p id="heat-att-warning" class="heat-warn" hidden></p>
+      <details class="zt-box heat-att-note">
+        <summary>数据来源、采集时间与评分规则</summary>
+        <p id="heat-att-sources"></p>
+        <p>北京时间。榜单随采集时间变化，跨时段比较需谨慎。雪球近七日讨论和本周新增关注各取前 200 名合计，百度取今日 A 股热搜前 12 名热度合计。人气上涨占比按东财前 100 名中有行情的股票计算，换手率按成交额除以对应流通市值计算。</p>
+        <p>分位是此前 60 次快照中低于今日的有效样本占比。每项至少需 20 次，有效权重满 60% 才按比例计分。赚钱效应与热情度都达到 50 为亢奋，都低于 50 为冰点，仅前者达标为温和上行，仅后者达标为恐慌 / 分歧。</p>
+      </details>
       <div class="heat-sent-grid">
         <section class="zt-box">
-          <header><h2>赚钱效应走势</h2><div id="heat-sent-range" class="heat-tabs">
+          <header><h2>情绪走势</h2><div id="heat-sent-range" class="heat-tabs">
             <button type="button" data-srange="7">近7天</button>
             <button type="button" data-srange="30" aria-pressed="true">近30天</button>
             <button type="button" data-srange="90">近90天</button>
           </div></header>
+          <div class="heat-att-legend"><span>赚钱效应</span><span>热情度</span></div>
           <div id="heat-sent-chart" class="workbench-time-chart"></div>
         </section>
         <section class="zt-box">
-          <header><h2>子项明细</h2><span class="heat-muted">点击展开计算依据</span></header>
+          <header><h2>赚钱效应明细</h2><span class="heat-muted">点击展开计算依据</span></header>
           <div id="heat-sent-reasons"></div>
         </section>
       </div>
+      <section class="zt-box heat-att-list">
+        <header><h2>板块热情度</h2>
+          <select id="heat-att-sort" aria-label="板块热情度排序">
+            <option value="excess">按超额讨论</option><option value="share">按讨论份额</option>
+            <option value="warming">按升温倍数</option><option value="popular">按人气命中</option>
+            <option value="surge">按飙升命中</option><option value="search">按热搜命中</option>
+          </select>
+        </header>
+        <p class="heat-note">仅统计有成分记录的板块。超额讨论为雪球榜内讨论份额 ÷ 成交份额，升温倍数对比前 5 次平均讨论份额。人气、飙升、热搜显示上榜股数。未上榜不代表无人讨论。</p>
+        <div id="heat-att-boards" class="heat-scroll"></div>
+        <button type="button" id="heat-att-more" class="heat-more" hidden>展开全部</button>
+      </section>
       <p id="heat-sent-warn" class="heat-warn" hidden></p>
     </div>
 
     <p id="heat-source"></p>
-    <details class="zt-box heat-method"><summary>评分规则与数据范围 · v1 + 一期扩展</summary>
+    <details class="zt-box heat-method"><summary>评分规则与数据范围 · 热度与情绪</summary>
       <p><strong>原市场热度 v1</strong>：按交易活跃度 25%、相对市场强度 20%、板块联动性 20%、涨停与连板 15%、持续性 10%、市场关注度 10% 加权。单项 0–100，缺失项不计入分母，必要项缺失或有效权重低于 40% 不评分。</p>
       <p><strong>全量板块冷热分</strong>：按交易活跃度 30%、相对市场强度 30%、板块联动性 25%、换手活跃 15% 加权；最冷榜仅保留有效成分 ≥10 家的板块。冷门表示成交/强度萎缩，不等同于跌幅最大。升温/降温为较前 5 次快照均分的差值，至少需 2 条历史。</p>
       <p><strong>赚钱效应分</strong>：按上涨占比 25%、涨跌停对比 20%、封板率 15%、昨日涨停今日表现 20%、连板高度 10%、成交额放量 10% 加权；缺失项不计入分母，有效权重低于 60% 不评分。昨日涨停表现优先使用当日有效行情交集。</p>

@@ -14,6 +14,7 @@
 .sources .zt-box { padding:var(--inset); margin:12px 0 16px }
 .sources .badge { padding:3px 12px; border-radius:20px; background:var(--surface); margin-left:auto; font-weight:600; white-space:nowrap }
 .sources [data-status=ready] .badge { color:var(--fall); background:color-mix(in srgb,var(--fall) 10%,transparent) }
+.sources [data-status=partial] .badge { color:var(--accent); background:var(--tint) }
 .sources [data-status=failed] .badge,.sources [data-status=invalid] .badge { color:var(--rise); background:color-mix(in srgb,var(--rise) 10%,transparent) }
 .sources .controls:not(:empty) { margin-top:14px }
 .sources .controls:empty { display:none }

@@ -182,14 +182,19 @@ def test_midnight_does_not_store(tmp_path, monkeypatch):
     assert store.read("sse", "")["status"] == "unchecked"
 
 
-def _mock_irm(monkeypatch, lookup, directory, questions=None):
+def _mock_irm(monkeypatch, lookup, directory, questions=None, mirror=None):
     from test_cninfo_transport import Session
 
     session = Session([directory] if directory is not None else [])
     monkeypatch.setattr(feeds.requests, "Session", lambda **kwargs: session)
     calls = []
 
-    def post(method, url, **kwargs):
+    def request(method, url, **kwargs):
+        if method == "GET":
+            assert mirror is not None and url == feeds.EM_QA.format(CODE)
+            assert kwargs["allow_redirects"] is False
+            calls.append(url)
+            return mirror
         assert method == "POST" and kwargs["timeout"] == 7
         assert kwargs["allow_redirects"] is False
         params = kwargs["params"]
@@ -205,7 +210,7 @@ def _mock_irm(monkeypatch, lookup, directory, questions=None):
         assert "data" not in kwargs and params["pageSize"] == 20
         return questions
 
-    monkeypatch.setattr(feeds.requests, "request", post)
+    monkeypatch.setattr(feeds.requests, "request", request)
     return calls, session
 
 
@@ -287,18 +292,121 @@ def test_irm_failure_stages(tmp_path, monkeypatch):
 
     store = records.InvestorSources(tmp_path)
     failure = SimpleNamespace(status_code=500)
-    _mock_irm(monkeypatch, failure, Response(status=503))
+    _mock_irm(monkeypatch, failure, Response(status=503), mirror=failure)
     error = store.check("irm", CODE)["message"]
     assert "公司查询失败" in error and "500" in error and "503" in error
     primary = SimpleNamespace(
         status_code=200, json=lambda: {"data": [dict(secid="gshk123", stockCode=CODE)]}
     )
-    calls, session = _mock_irm(monkeypatch, primary, None, failure)
+    calls, session = _mock_irm(monkeypatch, primary, None, failure, failure)
     error = store.check("irm", CODE)["message"]
     assert "问答查询失败" in error and "500" in error
-    assert len(calls) == 2 and not session.calls
+    assert len(calls) == 3 and not session.calls
     _mock_irm(
-        monkeypatch, failure, Response({"stockList": [{"code": CODE, "orgId": "gshk123"}]}), failure
+        monkeypatch,
+        failure,
+        Response({"stockList": [{"code": CODE, "orgId": "gshk123"}]}),
+        failure,
+        failure,
     )
     error = store.check("irm", CODE)["message"]
     assert "备用目录已匹配" in error and "问答查询失败" in error
+
+
+def _reply(post_id, day="2025-01-02"):
+    link = f"/news,{CODE},{post_id}.html"
+    return f"""<div class="qa_list_item">
+    <div class="avatar_code">{CODE}</div>
+    <div class="qa_question"><a href="{link}"><div class="qa_question_text">作者：private</div></a></div>
+    <div class="qa_answer"><a href="{link}"><div class="qa_answer_text">
+    <p>公司：答复正文<span class="link">查看全部</span></p>
+    <div class="qa_answer_date"><span>来自深交所互动易</span> {day} 14:05:12</div>
+    </div></a></div>
+    <div class="qa_social_btn" data-code="{CODE}" data-postid="{post_id}"></div></div>"""
+
+
+def test_irm_500_returns_only_verified_reply_aggregates(tmp_path, monkeypatch):
+    from test_cninfo_transport import Response
+
+    def catalog():
+        return Response({"stockList": [{"code": CODE, "orgId": "gshk123"}]})
+
+    failure = SimpleNamespace(status_code=500)
+    mirror = SimpleNamespace(
+        status_code=200, text=_reply(11) + _reply(12) + _reply(13, "2025-01-01")
+    )
+    questions = SimpleNamespace(
+        status_code=200,
+        json=lambda: dict(
+            rows=[
+                dict(
+                    stockCode=CODE,
+                    indexId=1,
+                    mainContent="private",
+                    attachedContent=None,
+                    pubDate=1735749000000,
+                )
+            ],
+            totalPage=1,
+        ),
+    )
+    _mock_irm(monkeypatch, failure, catalog(), questions)
+    with TestClient(create_app(_settings(tmp_path))) as client:
+
+        def run():
+            return client.post(BASE + "irm", json=dict(confirm=True, code=CODE)).json()
+
+        direct = run()
+        assert direct["status"] == "ready"
+        calls, session = _mock_irm(monkeypatch, failure, catalog(), failure, mirror)
+        result = run()
+        assert result["status"] == "partial" and "HTTP 500" in result["message"]
+        assert result["last_success"]["data"] == direct["data"]
+        assert result["data"] == dict(
+            sample_source="eastmoney_irm",
+            reply_count=3,
+            reply_start="2025-01-01",
+            reply_end="2025-01-02",
+            primary_error=result["message"],
+        )
+        assert client.get(BASE + "irm?code=" + CODE).json() == result
+        assert len(calls) == 3 and len(session.calls) == 1
+        assert "private" not in str(result) and "答复正文" not in str(result)
+        _mock_irm(monkeypatch, failure, catalog(), failure, failure)
+        error = run()
+        assert error["status"] == "failed" and "东方财富" in error["message"]
+        assert error["last_partial"]["data"] == result["data"]
+        assert error["last_success"] == result["last_success"]
+        _mock_irm(monkeypatch, failure, catalog(), questions)
+        recovered = run()
+        assert recovered["status"] == "ready" and "last_partial" not in recovered
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<html>无内容</html>",
+        _reply(1) + _reply(1),
+        _reply(1).replace("来自深交所互动易", "来自其他平台"),
+        _reply(1).replace("答复正文", ""),
+        _reply(1).replace("private", ""),
+        _reply(1).replace('data-code="002594"', 'data-code="000001"'),
+        _reply(1).replace("news,002594", "news,000001", 1),
+        _reply(1, "2025-01-04"),
+        _reply(1, "2025-01-01").replace("14:05:12", "25:00:00"),
+        "".join(_reply(i) for i in range(21)),
+    ],
+)
+def test_irm_reply_sample_rejects_unverified_content(page):
+    with pytest.raises(ValueError):
+        feeds._parse_irm_replies(page, CODE, TODAY)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_irm_question_access_restriction_stops_without_mirror(tmp_path, monkeypatch, status):
+    primary = SimpleNamespace(
+        status_code=200, json=lambda: {"data": [dict(secid="gshk123", stockCode=CODE)]}
+    )
+    calls, _ = _mock_irm(monkeypatch, primary, None, SimpleNamespace(status_code=status))
+    result = records.InvestorSources(tmp_path).check("irm", CODE)
+    assert result["status"] == "failed" and str(status) in result["message"] and len(calls) == 2

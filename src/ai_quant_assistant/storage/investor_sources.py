@@ -29,9 +29,12 @@ class InvestorSources:
             if (
                 record["code"] != code
                 or record["source"] != source
-                or record["status"] not in ("ready", "failed", "empty")
+                or record["status"] not in ("ready", "partial", "failed", "empty")
                 or not record["checked"]
-                or (record["status"] == "ready" and not isinstance(record["data"], dict))
+                or (
+                    record["status"] in ("ready", "partial")
+                    and not isinstance(record["data"], dict)
+                )
             ):
                 raise ValueError
             return record
@@ -51,6 +54,8 @@ class InvestorSources:
                 data = feeds.collect(source, code, started.date())
                 if data is None:
                     result.update(status="empty", message="来源响应正常，当前没有样本")
+                elif source == "irm" and data.get("sample_source") == "eastmoney_irm":
+                    result.update(status="partial", data=data, message=data["primary_error"])
                 else:
                     result.update(status="ready", data=data)
                     if source == "irm" and data.get("org_source") == "cninfo":
@@ -71,5 +76,10 @@ class InvestorSources:
                     result["last_success"] = {key: previous[key] for key in ("checked", "data")}
                 elif previous.get("last_success"):
                     result["last_success"] = previous["last_success"]
+            if result["status"] in ("failed", "empty"):
+                if previous["status"] == "partial":
+                    result["last_partial"] = {key: previous[key] for key in ("checked", "data")}
+                elif previous.get("last_partial"):
+                    result["last_partial"] = previous["last_partial"]
             write_json(directory / f"{finished.date()}.json", result)
             return result

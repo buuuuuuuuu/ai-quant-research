@@ -20,6 +20,7 @@ from ai_quant_assistant.providers.market_heat import (
 Source = Literal["fans", "irm", "sse"]
 PROFILE = "https://emappdata.eastmoney.com/stockrank/getHisProfileList"
 IRM = "https://irm.cninfo.com.cn/newircs"
+EM_QA = "https://guba.eastmoney.com/qa/qa_search.aspx?company={}&keyword=&qatype=1&questioner="
 SSE = "https://sns.sseinfo.com/index.do"
 SZ = r"(?:00|30)[0-9]{4}"
 SH = r"(?:60|68)[0-9]{4}"
@@ -37,7 +38,7 @@ def validate_code(source: Source, code: str):
         raise ValueError("请输入以 00、30、60 或 68 开头的六位沪深股票代码")
 
 
-def _request(url, **kwargs):
+def _request(url, *, html=False, **kwargs):
     try:
         response = requests.request(
             "POST" if kwargs else "GET", url, timeout=7, allow_redirects=False, **kwargs
@@ -50,7 +51,7 @@ def _request(url, **kwargs):
         raise TemporaryFeedError(f"上游 HTTP {response.status_code}")
     if response.status_code != 200:
         raise FeedError(f"上游 HTTP {response.status_code}，请稍后重试")
-    if url == SSE:
+    if html or url == SSE:
         return response.text
     try:
         data = response.json()
@@ -145,9 +146,10 @@ def _irm(code, today):
             }.get(
                 exc.reason, f"HTTP {exc.status}" if exc.status and exc.status != 200 else "响应异常"
             )
-            raise FeedError(
-                f"互动易公司查询失败（{primary}），巨潮备用目录也未成功（{reason}）"
-            ) from exc
+            message = f"互动易公司查询失败（{primary}），巨潮备用目录也未成功（{reason}）"
+            if exc.reason == "network" or (exc.status and 500 <= exc.status < 600):
+                return _irm_reply_fallback(code, today, message)
+            raise FeedError(message) from exc
         via_catalog = True
     except FeedError as exc:
         raise FeedError(f"互动易公司查询失败（{exc}）") from exc
@@ -159,6 +161,8 @@ def _irm(code, today):
         raise FeedError(f"{origin}返回的公司标识无效")
     try:
         data = _irm_questions(code, org, today)
+    except TemporaryFeedError as exc:
+        return _irm_reply_fallback(code, today, f"{origin}已匹配，互动易问答查询失败（{exc}）")
     except FeedError as exc:
         raise FeedError(f"{origin}已匹配，互动易问答查询失败（{exc}）") from exc
     except FEED_ERRORS as exc:
@@ -208,6 +212,65 @@ def _irm_questions(code, org, today):
         dates.append(day.isoformat())
         answered += bool(str(row["attachedContent"] or "").strip())
     return dict(count=len(dates), answered=answered, start=min(dates), end=max(dates))
+
+
+def _irm_reply_fallback(code, today, reason):
+    """A reply-only listing cannot establish question volume or unanswered counts."""
+    try:
+        page = _request(EM_QA.format(code), html=True)
+        result = _parse_irm_replies(page, code, today)
+    except FeedError as exc:
+        raise FeedError(f"{reason}。东方财富问董秘也未成功（{exc}）") from exc
+    except FEED_ERRORS as exc:
+        raise FeedError(f"{reason}。东方财富问董秘页面格式异常") from exc
+    return dict(result, sample_source="eastmoney_irm", primary_error=reason)
+
+
+def _parse_irm_replies(page, code, today):
+    items = BeautifulSoup(page, "html.parser").select(".qa_list_item")
+    if not items or len(items) > PAGE_SIZE:
+        raise FeedError("无法核实首页答复列表")
+    seen, days = set(), []
+    for item in items:
+        badge = item.select_one(".avatar_code")
+        meta = item.select_one(".qa_social_btn")
+        if (
+            not badge
+            or badge.get_text(strip=True) != code
+            or not meta
+            or meta.get("data-code") != code
+        ):
+            raise FeedError("答复与股票代码不符")
+        post_id = meta.get("data-postid", "")
+        if not re.fullmatch(r"[0-9]{1,20}", post_id) or post_id in seen:
+            raise FeedError("答复编号缺失或重复")
+        seen.add(post_id)
+        for section in (".qa_question", ".qa_answer"):
+            link = item.select_one(section + " a[href]")
+            if not link or link["href"] != f"/news,{code},{post_id}.html":
+                raise FeedError("提问与答复链接不匹配")
+        question = item.select_one(".qa_question_text")
+        answer = item.select_one(".qa_answer_text p")
+        if not question or not answer:
+            raise FeedError("问答内容缺失")
+        for node in (question, answer):
+            for extra in node.select(".link"):
+                extra.decompose()
+            content = node.get_text(strip=True)
+            if not re.split(r"[：:]", content, maxsplit=1)[-1].strip():
+                raise FeedError("问答内容为空")
+        stamp = item.select_one(".qa_answer_date")
+        match = re.fullmatch(
+            r"来自深交所互动易\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
+            stamp.get_text(" ", strip=True) if stamp else "",
+        )
+        if not match:
+            raise FeedError("未核实深交所互动易来源或答复时间")
+        day = datetime.fromisoformat(match[1]).date()
+        if day > today:
+            raise FeedError("答复日期晚于检查日期")
+        days.append(day.isoformat())
+    return dict(reply_count=len(days), reply_start=min(days), reply_end=max(days))
 
 
 def _leaderboard(section, label):

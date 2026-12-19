@@ -10,8 +10,15 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_quant_assistant.providers import market_opinion as opinion
 from ai_quant_assistant.providers.market_attention import AttentionFeed
-from ai_quant_assistant.providers.market_heat import SHANGHAI, HeatFeed
+from ai_quant_assistant.providers.market_heat import (
+    FEED_ERRORS,
+    SHANGHAI,
+    FeedError,
+    HeatFeed,
+    _reason,
+)
 from ai_quant_assistant.research.market_attention import calculate_attention, turnover
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
@@ -374,6 +381,62 @@ class HeatStore:
 
     def dates(self):
         return sorted(p.stem for p in self.root.glob("????-??-??.parquet"))
+
+    def opinion(self, day, kind):
+        if kind not in ("vote", "forum"):
+            raise ValueError("未知观点来源")
+        path = self.root.parent / "market-opinion-v1" / kind / self.path(day).name
+        if not path.exists():
+            return {"status": "unavailable"}
+        return json.loads(pq.read_metadata(path).metadata[b"opinion"])
+
+    def collect_opinion(self, day, kind, report):
+        with self.lock.hold(timeout_seconds=0):
+            if day != opinion.now().date().isoformat() or not self.path(day).exists():
+                raise FeedError("请先采集当日收盘快照")
+            saved = self.opinion(day, kind)
+            if saved["status"] == "ready":
+                return saved
+            label = "上证指数投票" if kind == "vote" else "股吧抽样"
+            report("读取" + label)
+            try:
+                if kind == "vote":
+                    result = opinion.collect_vote()
+                else:
+                    _, rows = self.rows(day)
+                    groups = pq.read_table(
+                        self.path(day),
+                        columns=["key", "payload"],
+                        filters=[("kind", "=", "concept")],
+                        use_threads=False,
+                    )
+                    members = {
+                        r["key"]: json.loads(r["payload"])["members"] for r in groups.to_pylist()
+                    }
+                    for r in rows:
+                        if r["kind"] == "concept":
+                            r["members"] = members[r["key"]]
+                    ranks = (
+                        self.sentiment.read(day)[1].get("ranks")
+                        if self.sentiment.path(day).exists()
+                        else {}
+                    )
+                    codes = opinion.sample_codes(rows, ranks or {})
+                    result = opinion.collect_forum(day, codes, saved.get("samples", {}), report)
+            except FEED_ERRORS as exc:
+                result = {**saved, "error": _reason(exc)}
+            stamp = opinion.now()
+            if stamp.date().isoformat() != day:
+                raise FeedError("观点采集跨日，未保存")
+            status = (
+                "ready"
+                if not result.get("error")
+                else ("partial" if result.get("count") else "failed")
+            )
+            result.update(status=status, day=day, observed=stamp.isoformat(timespec="seconds"))
+            path = self.root.parent / "market-opinion-v1" / kind / self.path(day).name
+            _atomic_write(path.parent, path, [dict(day=day, status=status)], b"opinion", result)
+            return result
 
     def refresh(self, report):
         with self.lock.hold(timeout_seconds=0):

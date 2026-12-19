@@ -12,6 +12,7 @@ function harness() {
   vm.runInContext(source.split('  $("date").onchange')[0] + `
     globalThis.render = (a,rows) => {attentionRows=rows; renderAttention(a);};
     globalThis.member = row => memberTable([row],true);
+    globalThis.opinion = renderOpinion;
   })();`,context);
   return {context, get:key=>byId("heat-"+key)};
 }
@@ -38,4 +39,17 @@ test("board ranking puts absent values last and escapes board and stock names", 
   assert.match(member,/七日讨论/);
   assert.match(member,/1,234/);
   assert.doesNotMatch(member,/<img>/);
+});
+
+test("opinion distinguishes no votes from a missing source and escapes warnings", () => {
+  const {context,get} = harness();
+  context.opinion({vote:{status:"ready",total:0,up:0,down:0},forum:{error:"<b>未采集</b>"}});
+  assert.match(get("vote").innerHTML,/暂无投票/);
+  assert.doesNotMatch(get("vote").innerHTML,/50%|opinion-bar/);
+  assert.match(get("forum").innerHTML,/&lt;b&gt;/);
+  context.opinion({vote:{status:"ready",total:100,up:62,down:38,up_pct:62},
+    forum:{count:1,target:2,posts:3,bullish:2,bearish:0,neutral:1,error:"HTTP 429"}});
+  assert.match(get("vote").innerHTML,/62.00%/);
+  assert.match(get("forum").innerHTML,/覆盖 1\/2 只/);
+  assert.match(get("forum").innerHTML,/HTTP 429/);
 });

@@ -267,6 +267,14 @@
                 <span><strong>市场热度快照</strong><small>采集东财收盘行情与关注榜、雪球讨论和关注榜、百度热搜（建议将更新时间设在 15:30 之后）。</small></span>
               </label>
               <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="market_vote">
+                <span><strong>上证指数投票</strong><small>需勾选市场热度快照。读取百度股市通今日票数，不参与评分。</small></span>
+              </label>
+              <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="market_forum">
+                <span><strong>股吧抽样</strong><small>需勾选市场热度快照。读取东财最多 20 只股票的公开列表，每秒最多一次。仅限个人研究，有样本偏差和站点限制，未核实商业授权。仅保存计数。</small></span>
+              </label>
+              <label class="schedule-target-card">
                 <input type="checkbox" name="schedule-target" value="gold_price">
                 <span><strong>黄金走势</strong><small>更新上海黄金交易所 Au99.99 日线收盘价。</small></span>
               </label>

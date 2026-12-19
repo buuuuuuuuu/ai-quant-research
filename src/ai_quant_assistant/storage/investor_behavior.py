@@ -7,13 +7,20 @@ from ai_quant_assistant.research.investor_behavior import DISPLAY, WINDOW, behav
 READ_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError)
 
 
+def closing_opinion(heat, day, kind):
+    try:
+        row = heat.opinion(day, kind)
+        if row.get("source") != "模拟数据" and not row.get("demo"):
+            return row
+    except READ_ERRORS:
+        pass
+    return None
+
+
 def _closing(heat, day):
     sources = {}
     for kind in ("vote", "forum"):
-        try:
-            sources[kind] = heat.opinion(day, kind)
-        except READ_ERRORS:
-            sources[kind] = None
+        sources[kind] = closing_opinion(heat, day, kind)
     try:
         record = heat.attention.summary(day)
         if record.get("date") == day:
@@ -51,4 +58,4 @@ def market_behavior(heat, live, mode, today):
             archive[day] = live.sources(day) if mode == "live" else _closing(heat, day)
         except READ_ERRORS:
             archive[day] = {}
-    return dict(mode=mode, rows=behavior_series(archive), demo=False)
+    return dict(mode=mode, rows=behavior_series(archive, close=mode == "close"), demo=False)

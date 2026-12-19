@@ -4,6 +4,7 @@ from zipfile import ZipFile
 
 gold_library = "ai_quant_assistant/web/static/vendor/lightweight-charts-5.3.0"
 required = {
+    "ai_quant_assistant/research/investor_topics.py",
     "ai_quant_assistant/research/investor_behavior.py",
     "ai_quant_assistant/storage/investor_behavior.py",
     "ai_quant_assistant/web/static/investor-behavior.css",

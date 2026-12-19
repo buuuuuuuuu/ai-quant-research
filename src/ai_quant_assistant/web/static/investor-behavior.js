@@ -30,16 +30,38 @@
     return record;
   }
 
+  // A change in the pane width should keep the chosen time span in view.
+  // Observe width only so pointer zoom and the changing height of readouts stay independent.
+  const plotted = new WeakMap();
+  const resize = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
+    for (const {target, contentRect} of entries) {
+      const current = plotted.get(target);
+      if (!current || !contentRect.width || current.width === contentRect.width) continue;
+      current.width = contentRect.width;
+      requestAnimationFrame(() => {
+        if (plotted.get(target) === current) current.chart?.timeScale?.fitContent();
+      });
+    }
+  }) : null;
+  function clearPlot(host) {
+    resize?.unobserve(host);
+    plotted.delete(host);
+    charts.clear(host);
+  }
+
   function plot(id, rows, keys, title, select) {
     const host = $(id+"-chart");
-    charts.clear(host);
+    clearPlot(host);
     if (!rows.some(row => keys.some(key => Number.isFinite(row[key])))) {
-      host.textContent = "当前区间暂无可绘制的分数，可在下方查看采样情况。";
+      host.textContent = id === "topic" ? "所选区间没有可绘制的话题分数。" : "当前区间暂无可绘制的分数，可在下方查看采样情况。";
       return;
     }
     const format = v => fmt(v) + (id === "fan" ? "%" : "");
     const lines = keys.map(key => ({key, label:names[key], color:colors[key], format}));
-    return charts.draw(host, rows, "date", lines, {title, axisFormatter:format, onSelect:select, resetOnEscape:true});
+    const chart = charts.draw(host, rows, "date", lines, {title, axisFormatter:format, onSelect:select, resetOnEscape:true});
+    plotted.set(host, {chart, width:host.getBoundingClientRect().width});
+    resize?.observe(host);
+    return chart;
   }
 
   function showFans(day) {
@@ -87,7 +109,7 @@
     const state = $("fan-state");
     fanRows = [];
     $("fan-data").hidden = true;
-    charts.clear($("fan-chart"));
+    clearPlot($("fan-chart"));
     if (!input.validity.valid) {
       state.textContent = "请输入以 00、30、60 或 68 开头的六位股票代码。";
       return;
@@ -123,10 +145,81 @@
     }
   }
 
+  const topicButtons = [...$("topic-cards").querySelectorAll("button")];
+  const topicColors = {family:"#c05f9e", novice:"#3976f3", veteran:"#0caa89", frenzy:"#df7623", panic:"#9064e8"};
+  const topicKeys = topicButtons.map(b => b.dataset.topic);
+  let topicChart;
+  for (const button of topicButtons) {
+    const key = button.dataset.topic;
+    names[key] = button.dataset.name;
+    colors[key] = topicColors[key];
+    button.style.setProperty("--topic", colors[key]);
+  }
+
+  function showTopics(row) {
+    const topic = row.topics;
+    const signed = n => (n > 0 ? "+" : "") + fmt(n);
+    const sample = [row.date, $("channel").selectedOptions[0].textContent, demo ? "模拟股吧" : "东方财富股吧"];
+    if (topic.observed) sample.push(stamp(topic.observed).slice(11));
+    if (topic.titles != null) sample.push(topic.titles+" 条标题",topic.bars+" / "+topic.target+" 个股吧有帖");
+    if (topic.method) sample.push(topic.method);
+    if (topic.retained) sample.push("更新失败，沿用同日上次记录");
+    if (topic.coverage) sample.push("样本量"+topic.coverage);
+    if (topic.reason) sample.push(topic.reason);
+    if (!demo && topic.reason && topic.titles == null) {
+      sample.push($("channel").value === "live" ? "请在更新舆情时勾选股吧抽样" : "请在收盘采集时勾选股吧抽样");
+    }
+    $("topic-state").textContent = sample.join(" · ");
+    for (const button of topicButtons) {
+      const key = button.dataset.topic;
+      button.querySelector("strong").textContent = fmt(topic.scores?.[key]);
+      button.querySelector(".hits").textContent = topic.hits ? "命中 "+topic.hits[key]+" / "+topic.titles : "无有效样本";
+      button.querySelector(".delta").textContent = topic.delta ? "较均分 "+signed(topic.delta[key]) : "";
+    }
+    $("base-info").textContent = topic.groups ?
+      topic.since+" 至 "+topic.until+" · 对比前五次均分，反向变化各达 1 分时标记。" :
+      topic.scores ? "前五次快照中有 "+topic.comparable+" 次有效，满 5 次可判断。" : "当次样本不足，暂不判断。";
+    for (const [pair,keys] of [["experience",["novice","veteran"]],["emotion",["frenzy","panic"]]]) {
+      const article = $("signal-"+pair);
+      article.querySelector("strong").textContent = topic.groups?.[pair] ?? "待积累";
+      article.querySelector("p").textContent = topic.groups ?
+        keys.map(key => names[key]+" "+fmt(topic.baseline[key])+" → "+fmt(topic.scores[key])).join("　") : "";
+    }
+  }
+
+  function drawTopics() {
+    const rows = marketRows.slice(-period("market"));
+    const keys = topicButtons.filter(b => b.getAttribute("aria-pressed") === "true").map(b => b.dataset.topic);
+    for (const preset of $("comparisons").children) {
+      preset.setAttribute("aria-pressed", String(preset.dataset.show === "all" ? keys.length === topicKeys.length :
+        preset.dataset.show === keys.join(",")));
+    }
+    for (const button of topicButtons) {
+      button.disabled = keys.length === 1 && button.dataset.topic === keys[0];
+    }
+    topicChart = plot("topic", rows.map(r => ({date:r.date, ...r.topics.scores})),
+      keys, "股吧五类话题指数对比", day => {showMarket(day); marketChart?.select(day);});
+    if ($("market-day").value !== rows.at(-1).date) topicChart?.select($("market-day").value);
+  }
+
+  $("comparisons").onclick = event => {
+    const choice = event.target.closest("button")?.dataset.show;
+    if (!choice) return;
+    for (const b of topicButtons) b.setAttribute("aria-pressed", String(choice === "all" || choice.split(",").includes(b.dataset.topic)));
+    drawTopics();
+  };
+  for (const button of topicButtons) {
+    button.onclick = () => {
+      button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+      drawTopics();
+    };
+  }
+
   function showMarket(day) {
     const row = marketRows.find(r => r.date === day);
     if (!row) return;
     $("market-day").value = day;
+    showTopics(row);
     $("market-warning").textContent = row.warnings.join(" · ");
     $("parts").replaceChildren();
     for (const key of ["activity","split"]) {
@@ -159,15 +252,18 @@
     $("market-data").hidden = false;
     $("market-day").replaceChildren(...rows.slice().reverse().map(r => new Option(r.date,r.date)));
     showMarket(rows.at(-1).date);
+    drawTopics();
     marketChart = plot("market", rows.map(r => ({date:r.date, activity:r.activity.score, split:r.split.score})),
-      ["activity","split"], "市场热情和多空分歧走势", showMarket);
+      ["activity","split"], "市场热情和多空分歧走势", day => {showMarket(day); topicChart?.select(day);});
   }
 
   async function loadMarket(mode) {
     const ticket = ++marketTicket;
     marketRows = [];
-    charts.clear($("market-chart"));
-    $("market-data").hidden = true;
+    clearPlot($("market-chart"));
+    clearPlot($("topic-chart"));
+    marketChart = topicChart = null;
+    $("topic-empty").hidden = $("market-data").hidden = true;
     const state = $("market-state");
     state.textContent = "正在读取舆情记录…";
     try {
@@ -175,6 +271,7 @@
       if (ticket !== marketTicket) return;
       $("channel").value = result.mode;
       marketRows = result.rows;
+      $("topic-empty").hidden = marketRows.length > 0;
       state.textContent = marketRows.length ? "最近记录 " + marketRows.at(-1).date + " · 可查看 " + marketRows.length + " 次快照" :
         result.mode === "live" ? "暂无独立舆情。点击「更新舆情」，勾选百度投票、股吧抽样和雪球讨论并确认。" :
           "尚无收盘快照。可以切换至独立舆情，或在收盘后更新市场热度。";
@@ -194,6 +291,7 @@
   $("market-day").onchange = () => {
     showMarket($("market-day").value);
     marketChart?.select($("market-day").value);
+    topicChart?.select($("market-day").value);
   };
   for (const id of ["market","fan"]) {
     $(id+"-period").onclick = event => {
@@ -204,5 +302,6 @@
     };
   }
   loadFans();
-  loadMarket("auto");
+  const mode = new URLSearchParams(location.search).get("mode");
+  loadMarket(["live","close"].includes(mode) ? mode : "auto");
 })();

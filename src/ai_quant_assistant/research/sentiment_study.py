@@ -8,7 +8,21 @@ from math import isfinite, prod
 from statistics import fmean, median
 from typing import Literal
 
-Dimension = Literal["money", "attention", "quadrant"]
+from ai_quant_assistant.research.investor_topics import PAIRS, TOPICS, labels
+
+Dimension = Literal[
+    "money",
+    "attention",
+    "quadrant",
+    "family",
+    "novice",
+    "veteran",
+    "frenzy",
+    "panic",
+    "experience",
+    "emotion",
+]
+TOPIC_BANDS = ("低于 1", "1 至不足 3", "3 至不足 5", "5 至 100")
 MIN_SAMPLES = 60
 BANDS = ("低于 30", "30 至不足 50", "50 至不足 70", "70 至 100")
 QUADRANTS = ("冰点", "恐慌 / 分歧", "温和上行", "亢奋")
@@ -19,6 +33,7 @@ class Snapshot:
     change: float | None
     money: float | None
     attention: float | None
+    topics: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -30,6 +45,11 @@ class Session:
 
 
 def _group(point: Snapshot, dimension: Dimension) -> str | None:
+    if dimension in PAIRS:
+        return (point.topics or {}).get("groups", {}).get(dimension)
+    if dimension in TOPICS:
+        score = (point.topics or {}).get("scores", {}).get(dimension)
+        return None if score is None else TOPIC_BANDS[bisect_right((1, 3, 5), score)]
     if dimension == "quadrant":
         if point.money is None or point.attention is None:
             return None
@@ -113,7 +133,12 @@ def study(
     if horizon is None or status != "ready":
         return result
 
-    buckets = {name: [] for name in (QUADRANTS if dimension == "quadrant" else BANDS)}
+    names = QUADRANTS if dimension == "quadrant" else BANDS
+    if dimension in TOPICS:
+        names = TOPIC_BANDS
+    elif dimension in PAIRS:
+        names = labels(dimension)
+    buckets = {name: [] for name in names}
     rows = []
     for day in reversed(days):
         point = points[day]
@@ -127,8 +152,27 @@ def study(
             reason, end, change, gap = _outcome(points, sessions, positions[day], horizon, days[-1])
             if change is not None:
                 buckets[group].append(change)
+        detail = {}
+        if dimension in TOPICS or dimension in PAIRS:
+            topic = point.topics or {}
+            detail = dict(
+                titles=topic.get("titles"),
+                bars=topic.get("bars"),
+                observed=topic.get("observed"),
+                reason=topic.get("reason"),
+            )
+            if dimension in PAIRS:
+                detail["changes"] = [topic.get("delta", {}).get(k) for k in PAIRS[dimension]]
+                if group is None and not detail["reason"]:
+                    detail["reason"] = "前五次快照不完整"
+            else:
+                detail.update(
+                    score=topic.get("scores", {}).get(dimension),
+                    hits=topic.get("hits", {}).get(dimension),
+                )
         rows.append(
             dict(
+                **detail,
                 day=day,
                 money=point.money,
                 attention=point.attention,

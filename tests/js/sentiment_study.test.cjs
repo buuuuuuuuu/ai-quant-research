@@ -57,3 +57,22 @@ test("a late response cannot unlock a different dimension below the threshold", 
   assert.equal(get("report").hidden, true);
   assert.match(get("guide-title").textContent, /还需 1 份/);
 });
+
+test("topic studies display their own evidence, with no automatic analysis or live samples", async () => {
+  const {get, calls, form} = setup();
+  for (const dimension of ["experience", "emotion", "family", "money"]) {
+    get("dimension").value = dimension;
+    form.onchange({target:get("dimension")});
+    const call = calls.at(-1);
+    assert.ok(call.url.includes("dimension=" + dimension));
+    assert.doesNotMatch(call.url, /horizon=/);
+    call.reply({...coverage, dimension, status:"collecting", scored:1, verified:1});
+    await flush();
+    assert.equal(get("analyze").disabled, true);
+    assert.equal(get("topic-note").hidden, dimension === "money");
+    if (dimension !== "money") assert.match(get("guide-note").textContent, /股吧抽样/);
+    assert.equal(get("first-field").textContent, {
+      experience:"小白变化（分）", emotion:"狂热变化（分）", family:"话题分", money:"赚钱效应"
+    }[dimension]);
+  }
+});

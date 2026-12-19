@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>市场情绪研究 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<link rel="stylesheet" href="/assets/sentiment-study.css?v={{ asset_version }}">
+<main class="study" data-demo="{{ '1' if demo else '0' }}">
+  <header>
+    <div>
+      <h1>市场情绪研究 {% if demo %}<small>模拟数据</small>{% endif %}</h1>
+      <p>不同收盘情绪下，沪深 300 随后表现如何？</p>
+    </div>
+    <nav>
+      <a href="/market/heat{% if demo %}?demo=true{% endif %}">市场热度</a>
+      {% if demo %}<a href="/research/market-sentiment">返回本地数据 →</a>
+      {% else %}<a href="?demo=true">查看模拟示例 →</a>{% endif %}
+    </nav>
+  </header>
+  <section class="zt-box study-tools" aria-label="研究设置">
+    <form id="study-form">
+      <label>分组依据
+        <select id="dimension">
+          <option value="money">赚钱效应</option>
+          <option value="attention">热情度</option>
+          <option value="quadrant">情绪四象限</option>
+        </select>
+      </label>
+      <label>数据截至<input id="cutoff" type="date"></label>
+      <fieldset>
+        <legend>后续交易日</legend>
+        {% for n in [1,5,10,20] %}
+        <label><input type="radio" name="horizon" value="{{ n }}" {% if n==5 %}checked{% endif %}><span>{{ n }} 日</span></label>
+        {% endfor %}
+      </fieldset>
+      <button class="primary-button" id="analyze" disabled>分析样本</button>
+    </form>
+    <div class="coverage">
+      <strong id="progress"></strong>
+      <progress max="60" value="0" aria-label="达到研究门槛的有效交易日"></progress>
+      <span id="range"></span>
+    </div>
+    <p role="status" id="feedback"></p>
+    <p role="alert" id="error"></p>
+    <button type="button" id="reload" hidden>重新检查</button>
+  </section>
+  <section class="zt-box study-guide" id="guide" hidden>
+    <h2 id="guide-title"></h2>
+    <p id="guide-note"></p>
+    <a href="/research/market-sentiment?demo=true" id="guide-link">用模拟数据体验分析 →</a>
+  </section>
+  <div id="report" hidden>
+    <section class="zt-box comparison">
+      <header>
+        <h2 id="result-title"></h2>
+        <p id="sample-label"></p>
+      </header>
+      <div id="summary"></div>
+      <div id="groups"></div>
+      <p class="hint">横条从零向两侧延伸，表示组内平均涨跌幅。均值差为组内均值减全部有效样本均值，单位为百分点。少于 10 个样本的分组标为小样本。</p>
+    </section>
+    <section class="zt-box ledger">
+      <header>
+        <h2>逐日核对</h2>
+        <select aria-label="筛选样本" id="filter"></select>
+      </header>
+      <p id="reasons"></p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="逐日明细，可横向滚动">
+        <table>
+          <thead><tr><th>快照日期</th><th>赚钱效应</th><th>热情度</th><th>分组</th><th>结束日期</th><th>涨跌幅</th><th>样本状态</th></tr></thead>
+          <tbody id="daily"></tbody>
+        </table>
+      </div>
+      <div class="pages">
+        <button type="button" id="prev">上一页</button>
+        <span id="page" role="status"></span>
+        <button type="button" id="next">下一页</button>
+      </div>
+    </section>
+  </div>
+  <aside>
+    <h2>统计口径</h2>
+    <p>每个分组维度至少需要 60 个有评分且与日历匹配的交易日。四象限按赚钱效应和热情度是否达到 50 分划分。</p>
+    <p>仅使用逐日留存的收盘快照，不用今天的榜单补历史。关注与讨论数据受采集时刻、人群和来源覆盖影响。投票及股吧观点不计分。</p>
+    <p>从快照日的下一交易日起，按上交所日历复合计算沪深 300 每日涨跌幅，行情精度会影响结果。缺一天就排除该窗口。上涨比例只计涨幅大于零的样本。</p>
+    <p>收盘后才能取得情绪分，观察窗口可能重叠。统计仅描述历史，不能视为实际可交易收益或买卖建议。</p>
+  </aside>
+</main>
+<script src="/assets/sentiment-study.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

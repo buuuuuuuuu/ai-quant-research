@@ -1,0 +1,81 @@
+.study { font-size:14px; color:var(--ink); font-variant-numeric:tabular-nums; --pad:clamp(15px,2vw,26px) }
+.study :is(p,h1,h2,form,fieldset,table) { margin:0; font-family:inherit }
+.study h1 { font-size:clamp(23px,2vw,30px); letter-spacing:-.025em }
+.study h2 { font-size:17px; font-weight:650 }
+.study p,.study aside { color:var(--muted); line-height:1.7 }
+.study h1+p { margin-top:4px }
+.study header,.study nav,.study .pages,.study .coverage { display:flex; align-items:center; flex-wrap:wrap; gap:15px }
+.study header { justify-content:space-between; gap:10px }
+.study a { color:var(--accent); text-decoration:none; font-weight:550 }
+.study a:hover { text-decoration:underline }
+.study h1 small,.study .study-guide a { display:inline-block; font-size:13px; font-weight:550; vertical-align:middle; padding:5px 10px; background:var(--tint); color:var(--accent); border-radius:7px }
+.study .zt-box { padding:var(--pad); margin-top:17px }
+.study form { display:grid; grid-template-columns:1fr 1fr minmax(240px,1.25fr) auto; gap:18px; align-items:end }
+.study form>label,.study legend { font:inherit; color:var(--muted); padding:0; font-size:13px }
+.study form>label { display:grid; gap:7px; min-width:0 }
+.study :is(select,input[type=date],button) { height:40px; min-height:0; border-radius:8px; margin:0; font:inherit; font-size:14px; min-width:0; width:auto; padding:0 12px }
+.study :is(select,input[type=date]) { border:1px solid var(--line); width:100% }
+.study button { display:inline-flex; justify-content:center; align-items:center; padding:0 19px; cursor:pointer; font-weight:600; border:0; color:var(--accent); background:var(--tint) }
+.study button:disabled { opacity:.47; cursor:default }
+.study form fieldset { display:flex; border:0; padding:3px; background:var(--surface) !important; border-radius:9px; min-width:0 }
+
+.study fieldset { position:relative }
+.study fieldset legend { position:absolute; left:0; top:-26px }
+.study fieldset label { flex:1; position:relative; cursor:pointer; margin:0 }
+.study input[type=radio] { position:absolute; opacity:0; width:1px; height:1px }
+.study fieldset span { display:block; line-height:34px; text-align:center; font-size:14px; font-weight:550; color:var(--muted); border-radius:7px }
+.study input:checked+span { background:var(--paper); color:var(--accent); box-shadow:0 1px 4px #22397125 }
+.study input:focus-visible+span { outline:2px solid var(--ui-focus) }
+.study .coverage { font-size:13px; color:var(--muted); border-top:1px solid var(--line-soft); margin-top:19px; padding-top:16px; gap:10px }
+.study .coverage strong { color:var(--ink) }
+.study progress { accent-color:var(--action); width:112px; max-width:100%; height:9px }
+.study #range { margin-left:auto }
+.study :is(#feedback,#error):not(:empty) { margin-top:9px; font-size:13px }
+.study #error,body main.study .group .study-up,body main.study .ledger .study-up { color:var(--rise) }
+body main.study .group .study-down,body main.study .ledger .study-down { color:var(--fall) }
+.study .study-guide { padding:clamp(28px,5vw,60px) var(--pad); text-align:center }
+.study .study-guide p { max-width:545px; margin:12px auto 18px }
+.study #summary { display:grid; grid-template-columns:repeat(4,1fr); margin:20px 0; background:var(--surface); border-radius:10px; padding:15px 0; color:var(--muted); font-size:13px }
+.study #summary div { padding-left:var(--pad); border-left:1px solid var(--line) }
+.study #summary div:first-child { border:0 }
+.study #summary strong { display:block; margin-top:4px; font-size:clamp(21px,2vw,28px); color:var(--ink); line-height:1.3 }
+.study .group { display:grid; grid-template-columns:1.35fr .8fr 2.3fr 1fr 1fr .8fr; gap:12px; text-align:right; align-items:center; padding:15px 5px; border-bottom:1px solid var(--line-soft) }
+.study .group>:first-child { text-align:left }
+.study .group small { display:block; font-size:12px; color:var(--muted); font-weight:400; margin-top:2px }
+.study .headings { color:var(--muted); font-size:13px; padding-block:9px }
+.study .mean { display:grid; grid-template-columns:1fr 73px; align-items:center }
+.study .track { height:22px; position:relative; background:linear-gradient(to right,transparent calc(50% - 1px),var(--line) 0 50%,transparent 50%) }
+.study .track i { position:absolute; height:10px; top:6px; background:currentColor; border-radius:2px }
+.study .hint,.study #reasons { margin-top:14px; font-size:13px }
+.study #filter { max-width:170px; height:35px }
+.study .table-wrap { max-width:100%; overflow:auto; margin-top:12px }
+.study table { width:100%; min-width:715px; white-space:nowrap; font-size:13px; border-spacing:0; border:0 }
+.study :is(th,td) { background:var(--paper); color:var(--ink); text-align:right; border:0; border-bottom:1px solid var(--line-soft); padding:11px 9px }
+.study tr>:is(:first-child,:last-child) { text-align:left }
+.study th { background:var(--surface); color:var(--muted) }
+.study .pages { justify-content:center; margin-top:16px; font-size:13px }
+.study .pages button { font-size:13px; padding:0 12px; height:32px }
+.study aside { padding:20px 5px; font-size:13px }
+.study aside h2 { font-size:14px; color:var(--ink); margin-bottom:6px }
+@media(max-width:1100px) {
+  .study form { grid-template-columns:1fr 1fr; gap:15px }
+  .study form fieldset { margin-top:27px }
+  .study #range { flex-basis:100% }
+  .study .group { grid-template-columns:1.35fr .8fr 1.8fr 1fr 1fr .8fr; font-size:13px; gap:6px }
+}
+@media(max-width:700px) {
+  .study form { grid-template-columns:1fr 1.15fr; gap:12px }
+  .study form :is(fieldset,button) { grid-column:1/-1 }
+  .study :is(select,input[type=date]) { padding:0 6px; font-size:13px }
+  .study .coverage #range { font-size:12px; text-wrap:balance }
+  .study #summary { grid-template-columns:1fr 1fr; row-gap:16px; margin:14px 0 }
+  .study #summary div:nth-child(odd) { border:0 }
+  .study .headings { display:none }
+  .study .group:not(.headings) { grid-template-columns:1fr 1fr 1fr; gap:10px; text-align:left; padding-inline:0 }
+  .study .group>:first-child { grid-column:span 2; font-size:15px }
+  .study .group>:nth-child(2) { text-align:right }
+  .study .mean::before { content:"平均涨跌幅"; font-size:12px; font-weight:400; color:var(--muted); margin-right:6px }
+  .study .mean { grid-template-columns:auto 1fr 75px; grid-column:1/-1; text-align:right; font-size:16px }
+  .study .group>:nth-child(n+4)::before { content:attr(data-label); display:block; font-size:12px; color:var(--muted); margin-bottom:3px }
+  .study .pages { gap:7px }
+}

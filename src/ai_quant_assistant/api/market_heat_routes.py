@@ -1,7 +1,7 @@
 """Read-only exploration and explicit, single-flight heat collection."""
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from math import sin
 from threading import Lock
@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-from ai_quant_assistant.providers.market_heat import FeedError
+from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
 from ai_quant_assistant.providers.market_opinion import vote_counts
 from ai_quant_assistant.research.market_attention import calculate_attention
 from ai_quant_assistant.research.market_heat import compute
@@ -20,7 +20,9 @@ from ai_quant_assistant.research.market_sentiment import (
     compute_sentiment,
     is_statistical_concept,
 )
+from ai_quant_assistant.research.sentiment_study import Dimension, Session, Snapshot, study
 from ai_quant_assistant.storage.market_heat import SUMMARY, HeatStore
+from ai_quant_assistant.storage.sentiment_study import read_archive
 
 log = logging.getLogger(__name__)
 
@@ -381,6 +383,53 @@ def heat_router(cache, templates, version, actor, store=None):
                 "asset_version": version,
                 "demo": demo,
             },
+        )
+
+    @router.get("/research/market-sentiment", include_in_schema=False)
+    def study_page(request: Request, demo: bool = False):
+        return templates.TemplateResponse(
+            request=request,
+            name="sentiment-study.html",
+            context={"username": actor, "asset_version": version, "demo": demo},
+        )
+
+    @router.get("/api/v1/research/market-sentiment")
+    def sentiment_study(
+        request: Request,
+        dimension: Dimension = "money",
+        horizon: Literal["1", "5", "10", "20"] | None = None,
+        as_of: date | None = None,
+        demo: bool = False,
+    ):
+        """Omit horizon to inspect coverage only. No fetch or backfill."""
+        if demo:
+            heat, _, sentiment = _demo_bundle()
+            days = sorted(heat)
+            latest = days[-1]
+            points = {
+                d: Snapshot(
+                    heat[d][0]["benchmark"],
+                    sentiment[d][1]["score"],
+                    sentiment[d][1]["enthusiasm"]["score"],
+                )
+                for d in days
+            }
+            sessions = [
+                Session(
+                    d, i, days[i - 1] if i else None, days[i + 1] if i + 1 < len(days) else None
+                )
+                for i, d in enumerate(days)
+            ]
+        else:
+            now = datetime.now(SHANGHAI)
+            latest = (now.date() - timedelta(days=int(now.hour < 15))).isoformat()
+        cutoff = min(as_of.isoformat(), latest) if as_of else latest
+        if not demo:
+            points, sessions = read_archive(store, request.app.state.database, cutoff)
+        return dict(
+            demo=demo,
+            latest=latest,
+            **study(points, sessions, dimension, int(horizon) if horizon else None, cutoff),
         )
 
     @router.get("/api/v1/market-heat")

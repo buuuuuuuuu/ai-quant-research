@@ -12,9 +12,9 @@ class GoldRefresh(BaseModel):
     confirm: StrictBool
 
 
-def gold_router(cache_dir, templates, asset_version, actor):
+def gold_router(cache_dir, templates, asset_version, actor, history=None):
     router = APIRouter(tags=["gold-prices"])
-    history = GoldHistory(cache_dir)
+    history = history or GoldHistory(cache_dir)
 
     @router.get("/market/gold", include_in_schema=False)
     def page(request: Request, days: Literal["7", "30", "90", "365", "all"] = "90"):

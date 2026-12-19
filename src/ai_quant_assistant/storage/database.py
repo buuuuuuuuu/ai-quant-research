@@ -77,6 +77,7 @@ CORE_RELATIONS = (
     "national_team_batch",
     "national_team_observation",
     "national_team_schedule",
+    "daily_sync_schedule",
 )
 
 DATABASE_ACCESS_LOCK_TIMEOUT_SECONDS = 30.0

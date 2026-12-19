@@ -4,7 +4,7 @@ function stockResearchLink(symbol, name) {
   const label = `${escapeHtml(symbol)} · ${escapeHtml(name)}`;
   return /^[0-9]{6}$/.test(String(symbol)) ? `<a href="/stocks/${encodeURIComponent(symbol)}">${label}</a>` : label;
 }
-const state = { run: null, activeTab: "trades", conversationId: null, copilotPlan: null, explorerDataset: "prices", explorerEntity: null, explorerPage: 1, explorerEntityPage: 1, explorerGeneration: 0, explorerSelection: 0, explorerRecordRequest: 0, screenRun: null, stockPools: [], stockPool: null };
+const state = { run: null, activeTab: "trades", conversationId: null, copilotPlan: null, explorerDataset: "prices", explorerEntity: null, explorerPage: 1, explorerEntityPage: 1, explorerGeneration: 0, explorerSelection: 0, explorerRecordRequest: 0, screenRun: null, stockPools: [], stockPool: null, schedule: null, scheduleRevision: 0, scheduleDirty: false, scheduleSaving: false, schedulePollTaskId: null, operationsGeneration: 0 };
 
 const formatNumber = (value) => new Intl.NumberFormat("zh-CN").format(Number(value || 0));
 const formatMoney = (value) => new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(Number(value || 0));
@@ -27,11 +27,12 @@ async function requestJson(url, options = {}) {
   return payload;
 }
 
-const datasetLabels = { daily_bar: "股票行情", benchmark_daily_bar: "指数基准", announcement: "定期公告", financial_metric: "财务指标", data_platform_fixture: "样例数据" };
+const datasetLabels = { daily_bar: "股票行情", benchmark_daily_bar: "指数基准", announcement: "定期公告", financial_metric: "财务指标", data_platform_fixture: "样例数据", security_master: "证券主数据" };
 const taskTypeLabels = { sync: "增量同步", backup: "数据库备份", backtest: "策略回测", factor_lab: "因子实验", copilot: "AI 研究", document_ingest: "公告文档解析", document_event_extract: "公告事件提取", stock_pool_sync: "股票池缺失数据同步" };
 const documentEventTypeLabels = { performance_forecast: "业绩预告 / 快报", dividend: "分红派息", share_repurchase: "股份回购", major_contract: "重大合同", shareholder_change: "股东增减持" };
-const taskStatusLabels = { queued: "等待执行", running: "正在运行", succeeded: "执行成功", failed: "执行失败", published: "已发布" };
-const auditActionLabels = { security_master_refresh_requested: "请求更新证券主数据", security_master_refreshed: "证券主数据更新完成", login_succeeded: "管理员登录", login_failed: "登录失败", login_rate_limited: "登录限流", logout: "管理员退出", sync_requested: "发起增量同步", sync_completed: "增量同步完成", sync_failed: "增量同步失败", backup_requested: "发起数据库备份", backup_created: "数据库备份完成", backup_verified: "验证数据库备份", backup_restored: "恢复数据库备份", backup_pruned: "清理过期备份", backtest_requested: "发起策略回测", factor_lab_requested: "发起因子研究", copilot_conversation_created: "创建 AI 研究对话", copilot_plan_created: "生成 AI 研究计划", copilot_plan_confirmed: "确认 AI 研究计划", copilot_plan_execution_requested: "执行 AI 研究计划", point_in_time_screen_succeeded: "完成条件选股", screen_watchlist_saved: "保存候选股票池", stock_pool_created: "创建股票池", stock_pool_updated: "修改股票池", stock_pool_member_added: "添加股票池成员", stock_pool_member_removed: "移除股票池成员", stock_pool_duplicated: "复制股票池", stock_pool_archived: "归档股票池", stock_pool_default_changed: "切换默认股票池", stock_pool_sync_requested: "同步股票池缺失数据", document_event_extraction_requested: "发起公告事件提取", document_event_reviewed: "审核公告事件", document_event_study_completed: "完成公告事件研究", alert_acknowledged: "确认运行告警" };
+const taskStatusLabels = { queued: "等待执行", running: "正在运行", succeeded: "执行成功", failed: "执行失败", published: "已发布", partial: "部分成功", skipped: "已跳过" };
+const scheduleTargetLabels = { incremental_sync: "核心增量同步", market_heat: "市场热度快照", gold_price: "黄金走势", security_master: "证券主数据目录" };
+const auditActionLabels = { security_master_refresh_requested: "请求更新证券主数据", security_master_refreshed: "证券主数据更新完成", daily_schedule_updated: "更新每日定时计划", daily_schedule_triggered: "触发每日定时更新", daily_schedule_skipped: "跳过过期定时计划", daily_schedule_completed: "完成每日定时更新", login_succeeded: "管理员登录", login_failed: "登录失败", login_rate_limited: "登录限流", logout: "管理员退出", sync_requested: "发起增量同步", sync_completed: "增量同步完成", sync_failed: "增量同步失败", backup_requested: "发起数据库备份", backup_created: "数据库备份完成", backup_verified: "验证数据库备份", backup_restored: "恢复数据库备份", backup_pruned: "清理过期备份", backtest_requested: "发起策略回测", factor_lab_requested: "发起因子研究", copilot_conversation_created: "创建 AI 研究对话", copilot_plan_created: "生成 AI 研究计划", copilot_plan_confirmed: "确认 AI 研究计划", copilot_plan_execution_requested: "执行 AI 研究计划", point_in_time_screen_succeeded: "完成条件选股", screen_watchlist_saved: "保存候选股票池", stock_pool_created: "创建股票池", stock_pool_updated: "修改股票池", stock_pool_member_added: "添加股票池成员", stock_pool_member_removed: "移除股票池成员", stock_pool_duplicated: "复制股票池", stock_pool_archived: "归档股票池", stock_pool_default_changed: "切换默认股票池", stock_pool_sync_requested: "同步股票池缺失数据", document_event_extraction_requested: "发起公告事件提取", document_event_reviewed: "审核公告事件", document_event_study_completed: "完成公告事件研究", alert_acknowledged: "确认运行告警" };
 
 function splitStockSymbols(value) {
   return value.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean);
@@ -194,9 +195,238 @@ function operationRow(title, description, isError = false) {
   return `<div class="operation-row${isError ? " negative" : ""}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(description)}</span></div>`;
 }
 
+function setScheduleMessage(text, isError = false) {
+  const target = $("#schedule-message");
+  if (!target) return;
+  target.textContent = text;
+  target.classList.toggle("error", isError);
+  target.setAttribute("role", isError ? "alert" : "status");
+}
+
+function selectedScheduleTargets() {
+  return $$('input[name="schedule-target"]:checked').map((input) => input.value);
+}
+
+function renderDailySchedule(schedule, { forceForm = false } = {}) {
+  if (!schedule || !$("#daily-schedule-panel")) return;
+  state.schedule = schedule;
+  state.scheduleRevision = Number(schedule.revision || 0);
+
+  const badge = $("#schedule-badge");
+  if (schedule.enabled) {
+    badge.textContent = schedule.next_run_shanghai
+      ? `已开启 · 下次 ${schedule.next_run_shanghai}（北京时间）`
+      : "已开启 · 等待有效交易日";
+    badge.classList.remove("is-off");
+  } else {
+    badge.textContent = "未开启";
+    badge.classList.add("is-off");
+  }
+
+  const warning = $("#schedule-calendar-warning");
+  if (schedule.calendar_warning) {
+    warning.textContent = schedule.calendar_warning;
+    warning.hidden = false;
+  } else {
+    warning.textContent = "";
+    warning.hidden = true;
+  }
+
+  if (forceForm || !state.scheduleDirty) {
+    $("#schedule-enabled").checked = Boolean(schedule.enabled);
+    $("#schedule-run-time").value = schedule.run_time || "18:30";
+    $("#schedule-cadence").value = schedule.cadence || "weekdays";
+    const selected = new Set(schedule.targets || []);
+    $$('input[name="schedule-target"]').forEach((input) => {
+      input.checked = selected.has(input.value);
+    });
+  }
+
+  const targetsText = (schedule.targets || []).length
+    ? schedule.targets.map((code) => scheduleTargetLabels[code] || code).join("、")
+    : "未勾选";
+  const lastStatusText = schedule.last_status
+    ? taskStatusLabels[schedule.last_status] || schedule.last_status
+    : "尚未执行";
+  const lastTimeText = schedule.last_run_shanghai
+    ? `${schedule.last_run_shanghai}（北京时间）`
+    : schedule.last_run_at
+      ? operationTime(schedule.last_run_at)
+      : "暂无记录";
+  const nextText = schedule.enabled
+    ? schedule.next_run_shanghai
+      ? `${schedule.next_run_shanghai}（${schedule.cadence_label || schedule.cadence}）`
+      : "暂未排期（请检查本地交易日历）"
+    : "已关闭";
+
+  const stageRows = [];
+  const lastTask = schedule.last_task;
+  if (lastTask && ["queued", "running"].includes(lastTask.status)) {
+    stageRows.push(
+      operationRow(
+        `当前任务进度 · ${taskStatusLabels[lastTask.status] || lastTask.status}`,
+        `${lastTask.message || "正在执行"} · ${lastTask.progress || 0}%`
+      )
+    );
+  }
+  const stages = lastTask?.result?.stages;
+  if (stages && typeof stages === "object") {
+    for (const [code, item] of Object.entries(stages)) {
+      const label = item.label || scheduleTargetLabels[code] || code;
+      const statusText = taskStatusLabels[item.status] || item.status || "未知";
+      const detail = item.error || item.message || "完成";
+      stageRows.push(operationRow(`${label} · ${statusText}`, detail, item.status !== "succeeded"));
+    }
+  } else if (schedule.last_error) {
+    stageRows.push(operationRow("最近异常 / 跳过说明", schedule.last_error, schedule.last_status !== "skipped"));
+  }
+
+  $("#schedule-summary").innerHTML = `
+    <div class="schedule-summary-meta">
+      <div class="schedule-summary-cell"><span>下次计划执行</span><strong>${escapeHtml(nextText)}</strong></div>
+      <div class="schedule-summary-cell"><span>已保存数据项</span><strong>${escapeHtml(targetsText)}</strong></div>
+      <div class="schedule-summary-cell"><span>上次执行与结果</span><strong>${escapeHtml(lastStatusText)} · ${escapeHtml(lastTimeText)}</strong></div>
+    </div>
+    ${stageRows.length ? `<div class="schedule-stage-list">${stageRows.join("")}</div>` : ""}
+  `;
+
+  if (lastTask && ["queued", "running"].includes(lastTask.status)) {
+    pollScheduleTask(lastTask.task_id);
+  }
+}
+
+async function pollScheduleTask(taskId) {
+  if (!taskId || state.schedulePollTaskId === taskId) return;
+  state.schedulePollTaskId = taskId;
+  try {
+    for (;;) {
+      const task = await requestJson(`/api/v1/ops/tasks/${encodeURIComponent(taskId)}`);
+      setScheduleMessage(
+        task.error || `${task.message || "正在执行每日定时更新"} · ${task.progress}%`,
+        task.status === "failed"
+      );
+      if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+        state.schedulePollTaskId = null;
+        await loadOperations();
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (state.schedulePollTaskId !== taskId) return;
+    }
+  } catch (error) {
+    state.schedulePollTaskId = null;
+    setScheduleMessage(error.message, true);
+  }
+}
+
+async function saveDailySchedule(event) {
+  event.preventDefault();
+  if (state.scheduleSaving) return;
+  const enabled = $("#schedule-enabled").checked;
+  const runTime = ($("#schedule-run-time").value || "").trim();
+  const cadence = $("#schedule-cadence").value;
+  const targets = selectedScheduleTargets();
+  const confirmBox = $("#schedule-confirm");
+
+  if (!/^([01][0-9]|2[0-3]):([0-5][0-9])$/.test(runTime)) {
+    setScheduleMessage("请输入有效的 24 小时制每日更新时间（例如 18:30）。", true);
+    $("#schedule-run-time").focus();
+    return;
+  }
+  if (enabled && !targets.length) {
+    setScheduleMessage("开启每日定时更新时，请至少勾选 1 个数据项。", true);
+    const firstTarget = $('input[name="schedule-target"]');
+    if (firstTarget) firstTarget.focus();
+    return;
+  }
+  if (!confirmBox.checked) {
+    setScheduleMessage("请先勾选确认框，再保存每日定时更新设置。", true);
+    confirmBox.focus();
+    return;
+  }
+
+  state.scheduleSaving = true;
+  const saveButton = $("#schedule-save");
+  const runNowButton = $("#schedule-run-now");
+  saveButton.disabled = true;
+  runNowButton.disabled = true;
+  setScheduleMessage("正在保存定时设置…");
+  try {
+    const updated = await requestJson("/api/v1/ops/schedule", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled,
+        run_time: runTime,
+        cadence,
+        targets,
+        confirm: true,
+        expected_revision: state.scheduleRevision,
+      }),
+    });
+    state.scheduleDirty = false;
+    confirmBox.checked = false;
+    renderDailySchedule(updated, { forceForm: true });
+    setScheduleMessage(
+      updated.enabled
+        ? updated.next_run_shanghai
+          ? `已保存并开启每日定时更新（下次执行：${updated.next_run_shanghai}，北京时间）。`
+          : "已保存并开启每日定时更新；请补充本地交易日历以便排期。"
+        : "已保存设置，每日定时更新已关闭。"
+    );
+    await loadOperations();
+  } catch (error) {
+    setScheduleMessage(error.message, true);
+    if (error.status === 409) {
+      state.scheduleDirty = false;
+      await loadOperations();
+    }
+  } finally {
+    saveButton.disabled = false;
+    runNowButton.disabled = false;
+    state.scheduleSaving = false;
+  }
+}
+
+async function runDailyScheduleNow() {
+  if (state.scheduleSaving) return;
+  if (state.scheduleDirty) {
+    setScheduleMessage("当前表单有未保存的改动，请先点击“保存定时设置”后再立即执行。", true);
+    $("#schedule-save").focus();
+    return;
+  }
+  const savedTargets = state.schedule?.targets || [];
+  if (!savedTargets.length) {
+    setScheduleMessage("当前未保存任何更新数据项，请先勾选并保存后再执行。", true);
+    return;
+  }
+  const labels = savedTargets.map((code) => scheduleTargetLabels[code] || code).join("、");
+  if (!window.confirm(`确认按已保存配置立即联网更新以下数据项？\n${labels}`)) return;
+
+  const button = $("#schedule-run-now");
+  button.disabled = true;
+  setScheduleMessage("正在提交更新任务…");
+  try {
+    const task = await requestJson("/api/v1/ops/schedule/run-now", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    setScheduleMessage(`已提交更新任务（${task.task_id}），正在执行…`);
+    await pollScheduleTask(task.task_id);
+  } catch (error) {
+    setScheduleMessage(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadOperations() {
+  const generation = ++state.operationsGeneration;
   try {
     const overview = await requestJson("/api/v1/ops/status");
+    if (generation !== state.operationsGeneration) return;
+    if (overview.schedule) renderDailySchedule(overview.schedule);
     const datasets = overview.datasets || [];
     const tasks = overview.tasks || [];
     const backups = overview.backups || [];
@@ -204,7 +434,14 @@ async function loadOperations() {
     const audits = overview.audit || [];
     const quality = overview.quality || {};
     $("#sync-status-list").innerHTML = datasets.length ? datasets.map((item) => operationRow(`${datasetLabels[item.dataset] || item.dataset} · ${taskStatusLabels[item.status] || item.status}`, item.error || `${formatNumber(item.row_count)} 行 · ${operationTime(item.ended_at || item.started_at)}`, Boolean(item.error))).join("") : '<p class="empty-state">还没有数据同步记录。</p>';
-    $("#operations-task-list").innerHTML = tasks.length ? tasks.slice(0, 5).map((item) => operationRow(`${item.spec?.dataset === "security_master" ? "证券主数据更新" : taskTypeLabels[item.task_type] || item.task_type} · ${taskStatusLabels[item.status] || item.status}`, item.error || `${item.progress}% · ${operationTime(item.created_at)}`, item.status === "failed")).join("") : '<p class="empty-state">还没有后台任务。</p>';
+    $("#operations-task-list").innerHTML = tasks.length ? tasks.slice(0, 5).map((item) => {
+      const taskLabel = item.spec?.dataset === "security_master"
+        ? "证券主数据更新"
+        : item.spec?.dataset === "daily_scheduled_sync"
+          ? "每日定时更新"
+          : taskTypeLabels[item.task_type] || item.task_type;
+      return operationRow(`${taskLabel} · ${taskStatusLabels[item.status] || item.status}`, item.error || `${item.progress}% · ${operationTime(item.created_at)}`, item.status === "failed");
+    }).join("") : '<p class="empty-state">还没有后台任务。</p>';
     $("#backup-status-list").innerHTML = backups.length ? backups.slice(0, 4).map((item) => operationRow(`${(Number(item.size_bytes) / 1024 / 1024).toFixed(1)} MB · ${item.exists ? "文件正常" : "文件缺失"}`, operationTime(item.created_at), !item.exists)).join("") : '<p class="empty-state">还没有数据库备份。</p>';
     $("#alert-status-list").innerHTML = alerts.length ? alerts.slice(0, 5).map((item) => operationRow(`${item.severity === "critical" ? "严重" : "提醒"} · ${item.title}`, item.message, item.severity === "critical")).join("") : '<p class="empty-state">当前没有运行告警。</p>';
     const checks = quality.checks || [];
@@ -215,6 +452,7 @@ async function loadOperations() {
     $("#quality-status-list").innerHTML = checkRows.join("");
     $("#audit-status-list").innerHTML = audits.length ? audits.slice(0, 5).map((item) => operationRow(auditActionLabels[item.action] || item.action, `${item.actor} · ${operationTime(item.created_at)}`, item.outcome === "failure")).join("") : '<p class="empty-state">还没有运维审计记录。</p>';
   } catch (error) {
+    if (generation !== state.operationsGeneration) return;
     const message = $("#operations-message");
     message.textContent = error.message;
     message.classList.add("error");
@@ -1016,10 +1254,22 @@ $("#factor-lab-form").addEventListener("submit", submitFactorLab);
 $("#refresh-lab-history").addEventListener("click", loadLabHistory);
 $("#refresh-universe").addEventListener("click", loadUniverse);
 $("#refresh-history").addEventListener("click", loadHistory);
-$("#refresh-operations").addEventListener("click", loadOperations);
+$("#refresh-operations").addEventListener("click", () => { state.scheduleDirty = false; loadOperations(); });
 $("#run-health-check").addEventListener("click", checkOperations);
 $("#run-sync").addEventListener("click", () => runOperation("sync"));
 $("#run-backup").addEventListener("click", () => runOperation("backup"));
+if ($("#daily-schedule-form")) {
+  $("#daily-schedule-form").addEventListener("submit", saveDailySchedule);
+  $("#daily-schedule-form").addEventListener("change", (event) => {
+    if (event.target && event.target.id !== "schedule-confirm") state.scheduleDirty = true;
+  });
+  $("#daily-schedule-form").addEventListener("input", (event) => {
+    if (event.target && event.target.id !== "schedule-confirm") state.scheduleDirty = true;
+  });
+}
+if ($("#schedule-run-now")) {
+  $("#schedule-run-now").addEventListener("click", runDailyScheduleNow);
+}
 $$("[data-explorer-dataset]").forEach((button) => button.addEventListener("click", () => openExplorer(button.dataset.explorerDataset)));
 $("#open-data-explorer").addEventListener("click", (event) => {event.preventDefault(); openExplorer(state.explorerDataset);});
 $("#refresh-data-explorer").addEventListener("click", () => openExplorer(state.explorerDataset, {scroll:false}));

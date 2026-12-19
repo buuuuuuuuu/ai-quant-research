@@ -1,0 +1,182 @@
+import json
+from datetime import date, datetime
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from test_platform_operations import _settings as authenticated
+from test_web_workbench import _settings
+
+from ai_quant_assistant.api.app import create_app
+from ai_quant_assistant.providers import investor_sources as feeds
+from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
+from ai_quant_assistant.storage import investor_sources as records
+
+BASE = "/api/v1/market-heat/investor-sources/"
+CODE = "002594"
+TODAY = date(2025, 1, 3)
+BOARD = """<h2>90天内提问数最多公司</h2>
+<div>600001 甲 提问数：12</div><div>600002 乙 提问数： 9</div>
+<a>更多...</a><h2>90天内回复数最多公司</h2>
+<div>600003 丙 回复数：25</div>
+<h2>90天内提问数最多投资者</h2><div>提问数：999</div>"""
+
+
+def test_read_only_demo_code_and_confirmation(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(feeds, "_request", lambda *a, **kw: pytest.fail("unexpected network"))
+    with TestClient(create_app(settings)) as c:
+        assert "/market/heat/sources?demo=true" in c.get("/market/heat?demo=true").text
+        assert "检查全部来源" in c.get("/market/heat/sources").text
+        assert "检查全部来源" not in c.get("/market/heat/sources?demo=true").text
+        assert c.get(BASE + "fans?code=" + CODE).json()["status"] == "unchecked"
+        assert c.get(BASE + "irm?code=600000").status_code == 422
+        for suffix, payload in [
+            ("fans", dict(code=CODE, confirm=False)),
+            ("fans", dict(code=CODE, confirm="true")),
+            ("fans", dict(code=CODE)),
+            ("irm", dict(code="600000", confirm=True)),
+            ("irm", dict(code="../001", confirm=True)),
+            ("sse", dict(code=CODE, confirm=True)),
+            ("sse", dict(confirm=True, url="bad")),
+            ("sse?demo=true", dict(confirm=True)),
+            ("unknown", dict(confirm=True)),
+        ]:
+            assert c.post(BASE + suffix, json=payload).status_code in (400, 422)
+    assert not (settings.cache_dir / "investor-sources-v1").exists()
+
+
+def test_auth(tmp_path):
+    settings = authenticated(
+        tmp_path, web_password="test-password", web_session_secret="test-secret"
+    )
+    with TestClient(create_app(settings)) as c:
+        assert c.get(BASE + "sse").status_code == 401
+        assert c.post(BASE + "sse", json={"confirm": True}).status_code == 401
+
+
+def test_fans_history_and_failure_isolation(tmp_path, monkeypatch):
+    rows = [dict(newUidRate="15%", oldUidRate="85%"), dict(newUidRate="20%", oldUidRate="80%")]
+
+    def request(method, url, json, timeout, allow_redirects):
+        assert (method, url, timeout, allow_redirects) == ("POST", feeds.PROFILE, 7, False)
+        assert json["srcSecurityCode"] == "SZ002594"
+        return SimpleNamespace(status_code=200, json=lambda: {"data": rows})
+
+    monkeypatch.setattr(feeds.requests, "request", request)
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings)) as c:
+
+        def run():
+            return c.post(BASE + "fans", json=dict(confirm=True, code=CODE)).json()
+
+        first = run()
+        assert first["status"] == "ready"
+        assert first["data"] == dict(count=2, new_mean=17.5, loyal_mean=82.5)
+        assert c.get(BASE + "fans?code=" + CODE).json() == first
+        for bad in ("0.2", "27%", "101%", None):
+            rows[0]["newUidRate"] = bad
+            failed = run()
+            assert failed["status"] == "failed" and "data" not in failed
+            assert failed["last_success"] == dict(checked=first["checked"], data=first["data"])
+        rows.clear()
+        empty = run()
+        assert empty["status"] == "empty" and empty["last_success"] == failed["last_success"]
+        assert c.get(BASE + "fans?code=600000").json()["status"] == "unchecked"
+        assert c.get(BASE + "irm?code=" + CODE).json()["status"] == "unchecked"
+    assert len(list((settings.cache_dir / "investor-sources-v1").rglob("*.json"))) == 1
+
+
+def test_irm_scope_and_privacy(tmp_path, monkeypatch):
+    def question(key, reply):
+        return dict(
+            stockCode=CODE,
+            indexId=key,
+            mainContent="private",
+            authorName="private",
+            attachedContent=reply,
+            pubDate=1735749000000,
+        )
+
+    rows = [question("1", "private"), question("2", None)]
+
+    def request(url, **kwargs):
+        if url.endswith("queryKeyboardInfo"):
+            assert kwargs["data"] == dict(keyWord=CODE)
+            return {"data": [{"secid": "org", "stockCode": CODE}]}
+        assert url == feeds.IRM + "/company/question"
+        params = kwargs["params"]
+        assert (params["orgId"], params["stockcode"], params["pageNum"], params["pageSize"]) == (
+            "org",
+            CODE,
+            1,
+            20,
+        )
+        return {"rows": rows, "totalPage": int(bool(rows))}
+
+    monkeypatch.setattr(feeds, "_request", request)
+    store = records.InvestorSources(tmp_path)
+    result = store.check("irm", CODE)
+    assert result["data"] == dict(count=2, answered=1, start="2025-01-02", end="2025-01-02")
+    assert "private" not in json.dumps(result)
+    assert "private" not in next(tmp_path.rglob("*.json")).read_text()
+    for bad in (dict(indexId="1"), dict(stockCode="000001"), dict(pubDate=1893456000000)):
+        rows[1] = question("2", None) | bad
+        with pytest.raises(FeedError):
+            feeds.collect("irm", CODE, TODAY)
+    rows.clear()
+    assert feeds.collect("irm", CODE, TODAY) is None
+
+
+def test_sse_separate_leaderboards(monkeypatch):
+    def check(page):
+        monkeypatch.setattr(feeds, "_request", lambda url: page)
+        return feeds.collect("sse", "", TODAY)
+
+    assert check(BOARD) == dict(
+        questions=dict(companies=2, total=21), replies=dict(companies=1, total=25)
+    )
+    for broken in (
+        "blocked",
+        BOARD.replace("600002", "600001"),
+        BOARD.replace("：12", "：1"),
+        BOARD.replace("回复数：25", ""),
+        BOARD.replace("600003", ""),
+        BOARD.replace("：12", "：12.5万"),
+    ):
+        with pytest.raises(FeedError):
+            check(broken)
+    assert (
+        check("90天内提问数最多公司 暂无数据 90天内回复数最多公司 暂无记录 90天内提问数最多投资者")
+        is None
+    )
+
+
+def test_transport_and_corrupt_cache(tmp_path, monkeypatch):
+    store = records.InvestorSources(tmp_path)
+
+    def timeout(*args, **kwargs):
+        raise feeds.requests.exceptions.Timeout("private")
+
+    monkeypatch.setattr(feeds.requests, "request", timeout)
+    result = store.check("sse", "")
+    assert "超时" in result["message"] and "private" not in result["message"]
+    path = next(tmp_path.rglob("*.json"))
+    path.write_text('{"source":"sse","code":"","status":"ready"}')
+    assert store.read("sse", "")["status"] == "failed"
+    monkeypatch.setattr(
+        feeds.requests, "request", lambda *args, **kwargs: SimpleNamespace(status_code=403)
+    )
+    assert "403" in store.check("sse", "")["message"]
+
+
+def test_midnight_does_not_store(tmp_path, monkeypatch):
+    store = records.InvestorSources(tmp_path)
+    times = iter(
+        [datetime(2025, 1, 1, 23, 59, tzinfo=SHANGHAI), datetime(2025, 1, 2, tzinfo=SHANGHAI)]
+    )
+    monkeypatch.setattr(records, "datetime", SimpleNamespace(now=lambda tz: next(times)))
+    monkeypatch.setattr(feeds, "_request", lambda url: BOARD)
+    with pytest.raises(FeedError, match="零点"):
+        store.check("sse", "")
+    assert store.read("sse", "")["status"] == "unchecked"

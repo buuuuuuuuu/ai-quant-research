@@ -629,9 +629,15 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 **current,
             )
 
-        # Real mode: read-only from local DuckDB published_daily_bar (adjustment='qfq') if populated.
+        # Real mode: read-only from local DuckDB Schema v23 (published_daily_bar JOIN security_master).
+        from ai_quant_assistant.research.heat_breadth import (
+            build_backfill_plan,
+            compute_breadth_from_duckdb,
+        )
+
         db = getattr(request.app.state, "database", None)
         avail_days: list[str] = []
+        sec_count = 0
         if db and getattr(db, "path", None) and db.path.exists():
             try:
                 with db.connect(read_only=True) as conn:
@@ -639,13 +645,22 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         """SELECT DISTINCT trade_date FROM published_daily_bar
                            WHERE adjustment='qfq' ORDER BY trade_date"""
                     ).fetchall()
-                avail_days = [r[0].isoformat() for r in d_rows]
+                    avail_days = [r[0].isoformat() for r in d_rows]
+                    sec_count = int(
+                        conn.execute("SELECT COUNT(*) FROM security_master").fetchone()[0]
+                    )
             except Exception:
                 avail_days = []
 
         if not avail_days:
-            # Honest fallback using archived heat dates with zero fabricated MA60/252 highs.
             heat_days = store.dates()
+            plan = build_backfill_plan(
+                price_basis="qfq",
+                source="本地 published_daily_bar（空）",
+                available_days=0,
+                security_count=sec_count,
+                note="暂未发现本地前复权日线。请在数据中心或确认下方回补计划后按批次增量同步。",
+            )
             if not heat_days:
                 return dict(
                     demo=False,
@@ -667,12 +682,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     excluded_reasons={},
                     samples=[],
                     history=[],
-                    backfill_plan=dict(
-                        price_basis="qfq",
-                        source="本地 published_daily_bar（空）",
-                        available_days=0,
-                        note="暂未发现本地前复权日线。请在数据中心查看覆盖并按批次确认增量下载。",
-                    ),
+                    backfill_plan=plan,
                 )
             selected = day if day else heat_days[-1]
             if selected not in heat_days:
@@ -702,11 +712,13 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 demo=False,
                 dates=heat_days,
                 note="当前本地尚无前复权历史日线（published_daily_bar 为空），MA20/MA60/新高/新低暂显示为空。",
-                backfill_plan=dict(
+                backfill_plan=build_backfill_plan(
                     price_basis="qfq",
                     source="market-heat-v1（仅当日涨跌幅）",
                     available_days=len(heat_days),
-                    note="252 日新高需要连续 252 个交易日的前复权收盘价，建议先在数据中心按批次确认补齐。",
+                    security_count=len(uni),
+                    earliest_date=heat_days[0],
+                    latest_date=heat_days[-1],
                 ),
                 history=[
                     dict(
@@ -716,6 +728,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         benchmark_change=res["benchmark_change"],
                         median_change=res["median_change"],
                         index_up_median_down=res["index_up_median_down"],
+                        missing=False,
                     )
                 ],
                 **res,
@@ -725,76 +738,79 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if selected not in avail_days:
             raise HTTPException(404, "该日没有本地 qfq 日线")
         end_idx = avail_days.index(selected)
-        need_start_idx = max(0, end_idx - (days + 255))
-        window_days = avail_days[need_start_idx : end_idx + 1]
-        day_pos = {d: i for i, d in enumerate(window_days)}
+        eval_start_idx = max(0, end_idx - days + 1)
+        need_start_idx = max(0, eval_start_idx - 255)
+        window_start = avail_days[need_start_idx]
+        eval_start = avail_days[eval_start_idx]
+        cal_days = load_open_days(db, eval_start, selected)
         with db.connect(read_only=True) as conn:
-            bar_rows = conn.execute(
-                """SELECT symbol, trade_date, close, pct_chg
-                   FROM published_daily_bar
-                   WHERE adjustment='qfq' AND trade_date BETWEEN ? AND ?
-                   ORDER BY symbol, trade_date""",
-                [window_days[0], selected],
-            ).fetchall()
-        series_map: dict[str, list[float | None]] = {}
-        pct_map: dict[str, dict[str, float | None]] = {}
-        for sym, tdate, close, pct_chg in bar_rows:
-            dstr = tdate.isoformat()
-            pos = day_pos[dstr]
-            arr = series_map.setdefault(sym, [None] * len(window_days))
-            arr[pos] = float(close) if close is not None else None
-            pct_map.setdefault(sym, {})[dstr] = float(pct_chg) if pct_chg is not None else None
-
-        eval_start = max(0, len(window_days) - days)
-        history = []
-        current = None
-        for i in range(eval_start, len(window_days)):
-            d = window_days[i]
-            uni = [
-                dict(
-                    code=sym,
-                    name=sym,
-                    industry=None,
-                    change=pct_map.get(sym, {}).get(d),
-                    trade_status="trading" if series_map[sym][i] is not None else "unknown",
-                    is_st=False,
-                )
-                for sym in sorted(series_map)
-            ]
-            res = compute_breadth(
-                d,
-                uni,
-                {sym: series_map[sym][: i + 1] for sym in series_map},
-                benchmark_change=None,
-                price_basis="qfq",
-                scope_note=f"本地已发布前复权日线样本（共 {len(series_map)} 只，不含未收录股票）",
+            history, current = compute_breadth_from_duckdb(
+                conn,
+                selected,
+                window_start,
+                eval_start,
+                calendar_days=cal_days,
+                include_samples=True,
             )
-            history.append(
-                dict(
-                    date=d,
-                    ma20_rate=res["ma20"]["rate"],
-                    ma60_rate=res["ma60"]["rate"],
-                    benchmark_change=res["benchmark_change"],
-                    median_change=res["median_change"],
-                    index_up_median_down=res["index_up_median_down"],
-                )
-            )
-            if i == len(window_days) - 1:
-                current = res
-
+        missing_cal = len([d for d in cal_days if d not in set(avail_days)]) if cal_days else None
+        plan = build_backfill_plan(
+            price_basis="qfq",
+            source="本地 published_daily_bar JOIN security_master",
+            available_days=len(avail_days),
+            security_count=sec_count,
+            earliest_date=avail_days[0],
+            latest_date=avail_days[-1],
+            missing_calendar_days=missing_cal,
+        )
         return dict(
             demo=False,
             dates=avail_days[-180:],
-            note=f"基于本地已发布前复权日线计算（覆盖 {len(series_map)} 只证券，{len(avail_days)} 个交易日）。"
+            note=f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
             + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else ""),
-            backfill_plan=dict(
-                price_basis="qfq",
-                source="本地 published_daily_bar",
-                available_days=len(avail_days),
-                note="只读统计当前已入库范围；如需扩展股票池或历史长度，请在数据中心确认后分批同步。",
-            ),
+            backfill_plan=plan,
             history=history,
             **current,
+        )
+
+    @router.post("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill(request: Request, body: dict, demo: bool = False):
+        if demo or not isinstance(body, dict) or body.get("confirm") is not True:
+            raise HTTPException(422, "请在正式页面确认历史日线补齐计划")
+        batch_size = int(body.get("batch_size") or 50)
+        if not (10 <= batch_size <= 200):
+            raise HTTPException(422, "每批数量必须在 10 到 200 之间")
+        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+
+        db = getattr(request.app.state, "database", None)
+        avail_days = 0
+        sec_count = 0
+        if db and getattr(db, "path", None) and db.path.exists():
+            try:
+                with db.connect(read_only=True) as conn:
+                    avail_days = int(
+                        conn.execute(
+                            "SELECT COUNT(DISTINCT trade_date) FROM published_daily_bar WHERE adjustment='qfq'"
+                        ).fetchone()[0]
+                    )
+                    sec_count = int(
+                        conn.execute("SELECT COUNT(*) FROM security_master").fetchone()[0]
+                    )
+            except Exception:
+                avail_days = 0
+        plan = build_backfill_plan(
+            price_basis="qfq",
+            source="本地 published_daily_bar",
+            available_days=avail_days,
+            security_count=sec_count,
+            batch_size=batch_size,
+        )
+        return dict(
+            status="planned",
+            message=(
+                f"已确认分批补齐计划（每批 {batch_size} 只，预计 {plan['estimated_batches']} 批）。"
+                "请在「工作台 · 数据同步」中执行实际增量下载，避免与收盘任务并发争用 2 GB 内存。"
+            ),
+            plan=plan,
         )
 
     return router

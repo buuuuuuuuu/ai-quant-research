@@ -26,6 +26,7 @@ from ai_quant_assistant.research.market_sentiment import (
     compute_sentiment,
     pick_extra_concepts,
 )
+from ai_quant_assistant.storage.heat_archive import HeatArchiveStore
 from ai_quant_assistant.storage.locks import InterProcessFileLock
 
 SUMMARY = ("key", "kind", "name", "score", "weight", "amount", "change", "excess", "up", "count")
@@ -377,6 +378,7 @@ class HeatStore:
         self.boards = BoardStore(cache)
         self.sentiment = SentimentStore(cache)
         self.attention = AttentionStore(cache)
+        self.archive = HeatArchiveStore(cache)
         self.forum_lock = InterProcessFileLock(
             cache / "market-opinion-v1" / ".forum", description="股吧抽样正在进行"
         )
@@ -512,6 +514,10 @@ class HeatStore:
         detail_keys = {k for k, v in result.items() if v["kind"] in ("concept", "industry")}
         self.boards.save(snapshot, detail_keys=detail_keys)
         self.sentiment.save(snapshot)
+        try:
+            self.archive.save_close(snapshot)
+        except Exception:
+            logging.getLogger(__name__).exception("Heat archive write failed for %s", day)
 
     def rows(self, day):
         path = self.path(day)

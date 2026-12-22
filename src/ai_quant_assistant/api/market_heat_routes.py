@@ -1020,4 +1020,7 @@ def heat_router(cache, templates, version, actor, store=None):
         background.add_task(collect, body)
         return job.copy()
 
+    from ai_quant_assistant.api.heat_research_routes import heat_research_router
+
+    router.include_router(heat_research_router(store, templates, version, actor, _demo_bundle))
     return router

@@ -313,8 +313,16 @@ def test_feed_pools_and_board_listing(monkeypatch):
     monkeypatch.setattr(feed, "request", reply)
     up, meta = feed.zt_detail()
     assert up == {"600001": 2}
-    assert meta["600001"] == {"lbc": 2, "fbt": "09:31:05", "lbt": "09:35:00", "zbc": 1}
-    assert feed.zb_pool() == {"600003": {"fbt": "10:02:30", "zbc": 2}}
+    assert {k: meta["600001"][k] for k in ("lbc", "fbt", "lbt", "zbc")} == {
+        "lbc": 2,
+        "fbt": "09:31:05",
+        "lbt": "09:35:00",
+        "zbc": 1,
+    }
+    assert meta["600001"]["open_count"] == 1 and meta["600001"]["reason"] is None
+    zb = feed.zb_pool()
+    assert zb["600003"]["fbt"] == "10:02:30" and zb["600003"]["zbc"] == 2
+    assert zb["600003"]["open_count"] == 2
     assert feed.yesterday_zt_pool() == {}
     boards = feed.board_listing("concept")
     assert (

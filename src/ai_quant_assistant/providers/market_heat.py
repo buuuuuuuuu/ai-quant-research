@@ -272,13 +272,46 @@ class HeatFeed:
             if lbc < 1:
                 raise FeedError("涨停池连板数异常")
             up[code] = lbc
+            seal = _number(row.get("fund"))
             meta[code] = dict(
                 lbc=lbc,
                 fbt=_fmt_time(row.get("fbt")),
                 lbt=_fmt_time(row.get("lbt")),
                 zbc=_opt_int(row.get("zbc")),
+                open_count=_opt_int(row.get("zbc")),
+                seal_amount=seal,
+                seal_unit="元" if seal is not None else None,
+                amount=_number(row.get("amount")),
+                price=_number(row.get("p")) / 1000 if _number(row.get("p")) is not None else None,
+                change=_number(row.get("zdp")),
+                industry=str(row["hybk"]).strip() if row.get("hybk") else None,
+                # Eastmoney ZTPool exposes industry (hybk), not verified limit-up reason text.
+                reason=None,
+                reason_source=None,
             )
         return up, meta
+
+    def dt_detail(self):
+        rows = self._pool("getTopicDTPool", "fund:asc")
+        down = {}
+        meta = {}
+        for row in rows:
+            code = row["c"]
+            down[code] = 1
+            seal = _number(row.get("fund"))
+            meta[code] = dict(
+                fbt=_fmt_time(row.get("fbt")),
+                lbt=_fmt_time(row.get("lbt")),
+                open_count=_opt_int(row.get("oc") if "oc" in row else row.get("zbc")),
+                seal_amount=seal,
+                seal_unit="元" if seal is not None else None,
+                amount=_number(row.get("amount")),
+                price=_number(row.get("p")) / 1000 if _number(row.get("p")) is not None else None,
+                change=_number(row.get("zdp")),
+                industry=str(row["hybk"]).strip() if row.get("hybk") else None,
+                days_down=_opt_int(row.get("days")),
+            )
+        return down, meta
 
     def zb_pool(self):
         rows = self._pool("getTopicZBPool", "fbt:asc", pagesize=5000)
@@ -286,6 +319,11 @@ class HeatFeed:
             row["c"]: dict(
                 fbt=_fmt_time(row.get("fbt")),
                 zbc=_opt_int(row.get("zbc")),
+                open_count=_opt_int(row.get("zbc")),
+                amount=_number(row.get("amount")),
+                price=_number(row.get("p")) / 1000 if _number(row.get("p")) is not None else None,
+                change=_number(row.get("zdp")),
+                industry=str(row["hybk"]).strip() if row.get("hybk") else None,
             )
             for row in rows
         }
@@ -296,6 +334,10 @@ class HeatFeed:
             row["c"]: dict(
                 change=_number(row.get("zdp")),
                 lbc=_opt_int(row.get("lbc")),
+                price=_number(row.get("p")) / 1000 if _number(row.get("p")) is not None else None,
+                amount=_number(row.get("amount")),
+                fbt=_fmt_time(row.get("yfbt")),
+                industry=str(row["hybk"]).strip() if row.get("hybk") else None,
             )
             for row in rows
         }
@@ -363,7 +405,7 @@ class HeatFeed:
         return ranks
 
     def stocks(self):
-        return self._valid_stocks(self.listing(STOCKS, fields="f12,f14,f3,f6,f100,f124,f21"))
+        return self._valid_stocks(self.listing(STOCKS, fields="f12,f14,f3,f6,f100,f124,f21,f2,f8"))
 
     def _valid_stocks(self, rows):
         stocks = {}
@@ -382,12 +424,25 @@ class HeatFeed:
                 cap = _number(r.get("f21"))
             except FEED_ERRORS:
                 cap = None
+            try:
+                price = _number(r.get("f2"))
+            except FEED_ERRORS:
+                price = None
+            try:
+                turn = _number(r.get("f8"))
+            except FEED_ERRORS:
+                turn = None
+            name = str(r["f14"])
             sector = r.get("f100")
             stocks[code] = dict(
-                name=str(r["f14"]),
+                name=name,
                 float_cap=cap,
+                price=price,
+                turnover=turn,
                 amount=amount,
                 change=change,
+                trade_status="trading",
+                is_st=("ST" in name.upper()),
                 industry=sector if isinstance(sector, str) and sector not in ("-", "--") else "",
             )
         if len(stocks) < 1000 or len(stocks) < 0.9 * len(rows):
@@ -436,7 +491,8 @@ class HeatFeed:
 
         up_pair = optional("涨停池", self.zt_detail)
         up, up_meta = up_pair if up_pair is not None else (None, None)
-        down = optional("跌停池", lambda: self.limits(False))
+        down_pair = optional("跌停池", self.dt_detail)
+        down, dt_meta = down_pair if down_pair is not None else (None, None)
         zb = optional("炸板池", self.zb_pool)
         yesterday_zt = optional("昨日涨停池", self.yesterday_zt_pool)
         ranks = optional("人气榜", self.popularity)
@@ -489,6 +545,7 @@ class HeatFeed:
             up=up,
             up_meta=up_meta,
             down=down,
+            dt_meta=dt_meta,
             zb=zb,
             yesterday_zt=yesterday_zt,
             ranks=ranks,

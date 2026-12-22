@@ -1,24 +1,41 @@
-"""Read-only quality, archive recovery drill, and Phase 07-09 research routes."""
+"""Read-only quality, archive recovery drill, backup, retry, and schedule routes (Phase 06)."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ai_quant_assistant.providers.market_heat import SHANGHAI
 from ai_quant_assistant.research.heat_quality import (
     CANDIDATE_SOURCES,
     FIELD_DICTIONARY,
-    SCHEDULE_TEMPLATES,
     compute_quality,
+    filter_due_days,
 )
 
 
 class ConfirmBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
+
+
+class RetryBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    day: str | None = None
+    allow_network: StrictBool = False
+
+
+class ScheduleUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    enabled: StrictBool | None = None
+    time: str | None = None
+    max_retries: int | None = Field(default=None, ge=0, le=5)
+    timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
 
 
 def load_open_days(database, start_day: str, end_day: str) -> list[str] | None:
@@ -62,7 +79,6 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if demo:
             heat, _, _ = demo_bundle()
             all_days = sorted(heat)[-days:]
-            # Deterministic mix showcasing complete, partial, and missing days.
             records = {}
             for idx, d in enumerate(all_days):
                 if idx == len(all_days) - 2:
@@ -71,7 +87,14 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         version="v1",
                         source="模拟数据",
                         observed=d + "T15:35:00+08:00",
+                        market_time=d + "T15:00:00+08:00",
+                        fetched_at=d + "T15:35:00+08:00",
+                        available_at=d + "T15:35:00+08:00",
+                        published_at=d + "T15:35:02+08:00",
                         missing_fields=["炸板池", "涨停原因文本（暂无可靠源）"],
+                        required_missing=["炸板池"],
+                        conflict_count=0,
+                        conflicts=[],
                         errors=["模拟炸板池超时"],
                         backfillable="近 30 个交易日可重试",
                     )
@@ -82,6 +105,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         source=None,
                         observed=None,
                         missing_fields=["全部必需数据"],
+                        required_missing=["全部必需数据"],
                         errors=["模拟当日未执行采集"],
                         backfillable="实时榜不可回补",
                     )
@@ -91,7 +115,14 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         version="v1",
                         source="模拟数据",
                         observed=d + "T15:32:00+08:00",
+                        market_time=d + "T15:00:00+08:00",
+                        fetched_at=d + "T15:32:00+08:00",
+                        available_at=d + "T15:32:00+08:00",
+                        published_at=d + "T15:32:02+08:00",
                         missing_fields=["涨停原因文本（暂无可靠源）"],
+                        required_missing=[],
+                        conflict_count=0,
+                        conflicts=[],
                         errors=[],
                         backfillable="已完成",
                     )
@@ -107,35 +138,56 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             return dict(
                 demo=True,
                 last_success_at=last_success,
+                archive_failures=[],
                 field_dictionary=FIELD_DICTIONARY,
-                schedule_templates=SCHEDULE_TEMPLATES,
+                schedule_templates=store.schedules.list_tasks(),
                 candidate_sources=CANDIDATE_SOURCES,
                 **summary,
             )
 
         now = datetime.now(SHANGHAI)
-        end_date = now.date() if now.hour >= 15 else (now.date() - timedelta(days=1))
+        end_date = now.date()
         start_date = end_date - timedelta(days=max(days * 2, 30))
         open_days = load_open_days(
             getattr(request.app.state, "database", None),
             start_date.isoformat(),
             end_date.isoformat(),
         )
-        expected = open_days[-days:] if open_days else None
+        due_days = filter_due_days(open_days, now=now, due_hhmm="15:30")
+        expected = due_days[-days:] if due_days is not None else None
+
+        tasks = store.schedules.list_tasks()
+        live_enabled = any(t["code"] == "live_opinion" and t["enabled"] for t in tasks)
+        source_enabled = {"live_opinion": live_enabled}
 
         records = {}
         last_success = None
         known_days = set(store.dates()) | set(store.archive.dates("close"))
+        failures_by_day: dict[str, list[str]] = {}
+        all_failures = store.archive.read_failures()
+        for item in all_failures:
+            failures_by_day.setdefault(item.get("date", ""), []).append(
+                f"{item.get('stage', 'archive')}: {item.get('reason', '')}"
+            )
+
         for d in sorted(known_days):
             arch_meta = store.archive.read_meta(d, "close")
+            day_errs = failures_by_day.get(d, [])
             if arch_meta:
                 records[d] = dict(
                     status=arch_meta.get("status", "partial"),
                     version=arch_meta.get("version"),
                     source=arch_meta.get("source"),
-                    observed=arch_meta.get("observed"),
+                    observed=arch_meta.get("fetched_at") or arch_meta.get("observed"),
+                    market_time=arch_meta.get("market_time"),
+                    fetched_at=arch_meta.get("fetched_at") or arch_meta.get("observed"),
+                    available_at=arch_meta.get("available_at"),
+                    published_at=arch_meta.get("published_at"),
                     missing_fields=arch_meta.get("missing_fields") or [],
-                    errors=arch_meta.get("warnings") or [],
+                    required_missing=arch_meta.get("required_missing") or [],
+                    conflict_count=int(arch_meta.get("conflict_count") or 0),
+                    conflicts=arch_meta.get("conflicts") or [],
+                    errors=list(arch_meta.get("warnings") or []) + day_errs,
                     backfillable="实时榜不可回补，其余可按来源保留期补采",
                 )
             elif store.path(d).exists():
@@ -149,20 +201,24 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     version="legacy-v1",
                     source=v1_meta.get("source"),
                     observed=v1_meta.get("observed"),
+                    fetched_at=v1_meta.get("observed"),
+                    available_at=v1_meta.get("observed"),
                     missing_fields=missing,
-                    errors=v1_meta.get("warnings") or [],
-                    backfillable="旧版快照保持不变，后续交易日自动生成完整归档",
+                    required_missing=missing,
+                    errors=list(v1_meta.get("warnings") or []) + day_errs,
+                    backfillable="旧版快照保持不变，可使用缺项修复生成独立归档版本",
                 )
             obs = records.get(d, {}).get("observed")
             if obs and (last_success is None or obs > last_success):
                 last_success = obs
 
-        summary = compute_quality(expected, records)
+        summary = compute_quality(expected, records, source_enabled=source_enabled, now=now)
         return dict(
             demo=False,
             last_success_at=last_success,
+            archive_failures=all_failures[-20:],
             field_dictionary=FIELD_DICTIONARY,
-            schedule_templates=SCHEDULE_TEMPLATES,
+            schedule_templates=tasks,
             candidate_sources=CANDIDATE_SOURCES,
             **summary,
         )
@@ -172,6 +228,44 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if demo or not body.confirm:
             raise HTTPException(422, "请在正式页面确认隔离恢复校验")
         return store.archive.restore_drill()
+
+    @router.post("/api/v1/market-heat/quality/backup")
+    def backup_archive(body: ConfirmBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行归档增量备份")
+        return store.archive.backup_archive()
+
+    @router.post("/api/v1/market-heat/quality/retry-missing")
+    def retry_missing(body: RetryBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行缺项重试")
+        target = body.day or datetime.now(SHANGHAI).date().isoformat()
+        try:
+            return store.repair_archive(target, allow_network_missing=bool(body.allow_network))
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @router.get("/api/v1/market-heat/quality/schedules")
+    def list_schedules():
+        return {"tasks": store.schedules.list_tasks()}
+
+    @router.post("/api/v1/market-heat/quality/schedules/{code}")
+    def update_schedule(code: str, body: ScheduleUpdateBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认修改归档调度配置")
+        try:
+            task = store.schedules.update_task(
+                code,
+                enabled=body.enabled,
+                run_time=body.time,
+                max_retries=body.max_retries,
+                timeout_seconds=body.timeout_seconds,
+            )
+            return {"task": task}
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     def _load_relay_day(day: str, *, demo: bool, demo_heat, demo_sent) -> dict | None:
         if demo:
@@ -211,6 +305,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     "change",
                     "trade_status",
                     "limit_status",
+                    "pool_memberships",
+                    "conflict_flags",
                     "lbc",
                     "fbt",
                     "lbt",
@@ -225,6 +321,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             up_meta = {}
             zb = {}
             down = set()
+            conflicts = {}
             for r in rows:
                 c = r["code"]
                 if r.get("change") is not None or r.get("trade_status") == "suspended":
@@ -234,19 +331,31 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         trade_status=r.get("trade_status") or "trading",
                     )
                 ls = r.get("limit_status")
-                if ls == "limit_up" and r.get("lbc"):
-                    up[c] = r["lbc"]
+                raw_pools = set((r.get("pool_memberships") or "").split(",")) - {""}
+                raw_flags = r.get("conflict_flags")
+                if raw_flags:
+                    try:
+                        parsed = (
+                            json.loads(raw_flags) if isinstance(raw_flags, str) else list(raw_flags)
+                        )
+                    except (TypeError, ValueError):
+                        parsed = ["pool_conflict"]
+                    if parsed:
+                        conflicts[c] = parsed
+                if ls == "limit_up" or "up" in raw_pools:
+                    if r.get("lbc"):
+                        up[c] = r["lbc"]
                     up_meta[c] = dict(
-                        lbc=r["lbc"],
+                        lbc=r.get("lbc"),
                         fbt=r.get("fbt"),
                         lbt=r.get("lbt"),
                         open_count=r.get("open_count"),
                         seal_amount=r.get("seal_amount"),
                         seal_unit=r.get("seal_unit"),
                     )
-                elif ls == "broken":
+                if ls == "broken" or "zb" in raw_pools:
                     zb[c] = dict(fbt=r.get("fbt"), open_count=r.get("open_count"))
-                elif ls == "limit_down":
+                if ls == "limit_down" or "down" in raw_pools:
                     down.add(c)
             meta = store.archive.read_meta(day, "close", arch_path) or {}
             req_missing = set(meta.get("required_missing") or ())
@@ -256,6 +365,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 up_meta=up_meta,
                 zb=None if "炸板池" in req_missing else zb,
                 down=None if "跌停池" in req_missing else down,
+                conflicts=conflicts,
             )
 
         if day not in store.dates():
@@ -321,6 +431,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 ladder=[],
                 fates=[],
                 fate_counts={},
+                conflict_evidence=[],
                 groups=[],
                 yesterday_zt_summary={},
                 limit_down_continuation={},
@@ -346,7 +457,11 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 return open_days[idx - 1] if idx > 0 else None
             return None
 
-        window = [d for d in available if d <= selected][-days:]
+        # Strictly align window to trading calendar dates so missing sessions stay empty!
+        if open_days:
+            window = [d for d in open_days if d <= selected][-days:]
+        else:
+            window = [d for d in available if d <= selected][-days:]
         loaded: dict[str, dict | None] = {}
 
         def get_day(d: str | None) -> dict | None:
@@ -359,8 +474,21 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         history = []
         current_result = None
         for d in window:
+            day_data = get_day(d)
+            if day_data is None and d != selected:
+                history.append(
+                    dict(
+                        date=d,
+                        one_to_two=None,
+                        two_to_three=None,
+                        high_promotion=None,
+                        yzt_median=None,
+                        missing=True,
+                    )
+                )
+                continue
             pd = prev_trading_day(d)
-            res = compute_relay(d, pd, get_day(d), get_day(pd))
+            res = compute_relay(d, pd, day_data, get_day(pd))
             history.append(
                 dict(
                     date=d,
@@ -368,6 +496,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     two_to_three=res["promotions"]["two_to_three"]["rate"],
                     high_promotion=res["promotions"]["high_promotion"]["rate"],
                     yzt_median=res["yesterday_zt_summary"]["median"],
+                    missing=False,
                 )
             )
             if d == selected:
@@ -376,6 +505,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         note = None
         if not demo and open_days is None:
             note = "本地交易日历未覆盖，无法确认相邻上一交易日，晋级率已留空。"
+        elif current_result and current_result.get("conflict_evidence"):
+            note = f"检测到 {len(current_result['conflict_evidence'])} 条跨池冲突证据，受影响档位已暂停输出确定比例。"
         elif current_result and not current_result["can_compare"]:
             note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
         return dict(demo=demo, dates=available, note=note, history=history, **current_result)

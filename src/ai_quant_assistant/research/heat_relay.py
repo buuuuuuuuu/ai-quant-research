@@ -2,6 +2,7 @@
 
 All calculations are strictly backward-looking on adjacent trading days P (previous) and T (today).
 Missing pools or unmatched stocks are never treated as zero return or silently dropped from denominators.
+Cross-pool conflicts (up/zb/down overlap) pause rate output for affected buckets and preserve evidence.
 """
 
 from __future__ import annotations
@@ -107,21 +108,39 @@ def _group_returns(codes: set[str] | None, stocks_t: dict[str, dict], *, label: 
     )
 
 
+def _detect_pool_conflicts(
+    up: dict | None,
+    zb: dict | None,
+    down: set[str] | None,
+    explicit: dict[str, list[str]] | None = None,
+) -> dict[str, list[str]]:
+    """Detect stocks appearing in multiple mutually-exclusive pools (up/zb/down)."""
+    conflicts: dict[str, list[str]] = defaultdict(list)
+    if explicit:
+        for code, flags in explicit.items():
+            conflicts[code].extend(flags)
+    up_s = set(up.keys()) if up is not None else set()
+    zb_s = set(zb.keys()) if zb is not None else set()
+    dn_s = set(down) if down is not None else set()
+    for c in sorted(up_s & zb_s):
+        if "up_and_zb" not in conflicts[c]:
+            conflicts[c].append("up_and_zb")
+    for c in sorted(up_s & dn_s):
+        if "up_and_down" not in conflicts[c]:
+            conflicts[c].append("up_and_down")
+    for c in sorted(zb_s & dn_s):
+        if "zb_and_down" not in conflicts[c]:
+            conflicts[c].append("zb_and_down")
+    return dict(conflicts)
+
+
 def compute_relay(
     day: str,
     prev_day: str | None,
     today: dict | None,
     prev: dict | None,
 ) -> dict:
-    """Compute Phase-07 short-term relay metrics for trading day `day` given `prev_day`.
-
-    `today` / `prev` dicts accept optional keys:
-      - stocks: {code: {name, change, amount, trade_status, is_st}}
-      - up: {code: lbc} | None
-      - up_meta: {code: {lbc, fbt, lbt, open_count, zbc, seal_amount, seal_unit}} | None
-      - zb: {code: {fbt, open_count, zbc}} | None
-      - down: set/dict of codes | None
-    """
+    """Compute Phase-07 short-term relay metrics for trading day `day` given `prev_day`."""
     today = today or {}
     stocks_t = today.get("stocks") or {}
     up_t = today.get("up")
@@ -130,10 +149,8 @@ def compute_relay(
     down_t = (
         set(today["down"].keys())
         if isinstance(today.get("down"), dict)
-        else (set(today["down"]) if today.get("down") is not None else None)
+        else (set(today["down"]) if today["down"] is not None else None)
     )
-
-    # 1. Limit-up ladder on T (does not require P for heights, marks new/promoted when P exists).
     up_p = prev.get("up") if prev else None
     zb_p = prev.get("zb") if prev else None
     down_p = (
@@ -142,6 +159,22 @@ def compute_relay(
         else None
     )
 
+    conflicts_t = _detect_pool_conflicts(up_t, zb_t, down_t, today.get("conflicts"))
+    conflicts_p = _detect_pool_conflicts(up_p, zb_p, down_p, (prev or {}).get("conflicts"))
+    conflict_evidence = [
+        dict(day=day, code=c, name=(stocks_t.get(c) or {}).get("name") or c, flags=flags)
+        for c, flags in sorted(conflicts_t.items())
+    ] + [
+        dict(
+            day=prev_day or "",
+            code=c,
+            name=((prev or {}).get("stocks") or {}).get(c, {}).get("name") or c,
+            flags=flags,
+        )
+        for c, flags in sorted(conflicts_p.items())
+    ]
+
+    # 1. Limit-up ladder on T (exclude conflicting stocks from clean promoted counts).
     ladder = []
     broken_names = []
     max_height = 0
@@ -154,7 +187,9 @@ def compute_relay(
             meta = up_meta_t.get(code) or {}
             stock = stocks_t.get(code) or {}
             p_lbc = up_p.get(code) if up_p is not None else None
-            if up_p is not None:
+            if code in conflicts_t or code in conflicts_p:
+                tag = "口径冲突"
+            elif up_p is not None:
                 tag = (
                     "晋级"
                     if (p_lbc is not None and lbc == p_lbc + 1)
@@ -190,7 +225,7 @@ def compute_relay(
                 )
             )
 
-    # 2. Promotion rates & yesterday's fate breakdown (strictly requires adjacent trading day P + both pools).
+    # 2. Promotion rates & yesterday's fate breakdown (strictly excludes conflicts from success!).
     promotion_keys = ("one_to_two", "two_to_three", "high_promotion")
     promotion_labels = {
         "one_to_two": "一进二",
@@ -224,7 +259,10 @@ def compute_relay(
         buckets: dict[str, list[str]] = {k: [] for k in promotion_keys}
         promoted_set: dict[str, set[str]] = {k: set() for k in promotion_keys}
         conflict_set: dict[str, set[str]] = {k: set() for k in promotion_keys}
-        for code, p_lbc in sorted(up_p.items()):
+        # Include any stock from prev up_p OR prev conflicts that had a recorded up lbc.
+        prev_codes = sorted(set(up_p.keys()))
+        for code in prev_codes:
+            p_lbc = up_p.get(code)
             b = _bucket_prev(p_lbc)
             if not b:
                 continue
@@ -233,9 +271,14 @@ def compute_relay(
             t_lbc = up_t.get(code)
             in_zb = zb_t is not None and code in zb_t
             in_dt = down_t is not None and code in down_t
-            conflict = False
-            if t_lbc is not None:
-                if t_lbc == p_lbc + 1:
+            c_flags = list(conflicts_t.get(code) or []) + list(conflicts_p.get(code) or [])
+            conflict = bool(c_flags)
+            if conflict:
+                conflict_set[b].add(code)
+                fate = "口径冲突"
+                fate_counts["conflict"] += 1
+            elif t_lbc is not None:
+                if t_lbc == p_lbc + 1 and not in_zb and not in_dt:
                     promoted_set[b].add(code)
                     fate = "继续涨停"
                     fate_counts["promoted"] += 1
@@ -244,13 +287,14 @@ def compute_relay(
                     conflict_set[b].add(code)
                     fate = "口径冲突"
                     fate_counts["conflict"] += 1
-                if in_zb or in_dt:
-                    conflict = True
-                    fate_counts["conflict"] += 1
+                    if t_lbc != p_lbc + 1:
+                        c_flags.append(f"lbc_{p_lbc}_to_{t_lbc}")
             elif in_zb and in_dt:
                 conflict = True
+                conflict_set[b].add(code)
                 fate = "口径冲突"
                 fate_counts["conflict"] += 1
+                c_flags.append("zb_and_down")
             elif in_zb:
                 fate = "炸板未封"
                 fate_counts["broken"] += 1
@@ -283,6 +327,7 @@ def compute_relay(
                     change=(stock or {}).get("change"),
                     fate=fate,
                     conflict=conflict,
+                    conflict_flags=sorted(set(c_flags)) if c_flags else [],
                 )
             )
         for k in promotion_keys:
@@ -304,7 +349,7 @@ def compute_relay(
                     numerator=num,
                     denominator=den,
                     rate=None,
-                    reason=f"存在 {conflicts} 只连板口径冲突，暂不出确定比例",
+                    reason=f"存在 {conflicts} 只跨池或连板口径冲突，暂停输出确定比例",
                     conflicts=conflicts,
                 )
             else:
@@ -383,6 +428,7 @@ def compute_relay(
         broken_from_yesterday=broken_names,
         fates=fates,
         fate_counts=fate_counts,
+        conflict_evidence=conflict_evidence,
         groups=groups,
         yesterday_zt_summary=groups[0],
         limit_down_continuation=dict(

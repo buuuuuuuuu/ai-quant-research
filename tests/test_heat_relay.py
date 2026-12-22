@@ -94,6 +94,36 @@ def test_ladder_gap_and_unmatched_not_zero():
     assert res["yesterday_zt_summary"]["target_count"] == 2
 
 
+def test_cross_pool_conflict_pauses_promotion_rate():
+    prev = dict(
+        stocks={c: dict(name=c, change=10.0) for c in "ABC"},
+        up={"A": 1, "B": 1, "C": 1},
+        zb={},
+        down={},
+    )
+    # A appears in BOTH up and zb today -> conflict! Must NOT count as promoted and rate pauses.
+    today = dict(
+        stocks={
+            "A": dict(name="A", change=10.0),
+            "B": dict(name="B", change=10.0),
+            "C": dict(name="C", change=2.0),
+        },
+        up={"A": 2, "B": 2},
+        zb={"A": dict(fbt="09:55:00", open_count=2)},
+        down={},
+    )
+    res = compute_relay("2026-12-11", "2026-12-10", today, prev)
+    p12 = res["promotions"]["one_to_two"]
+    assert p12["rate"] is None
+    assert p12["conflicts"] == 1
+    assert p12["numerator"] == 1  # Only clean B counted; conflicting A excluded!
+    assert p12["denominator"] == 3
+    assert res["fate_counts"]["conflict"] == 1
+    assert res["fate_counts"]["promoted"] == 1
+    assert res["conflict_evidence"] and res["conflict_evidence"][0]["code"] == "A"
+    assert "up_and_zb" in res["conflict_evidence"][0]["flags"]
+
+
 def test_relay_api_demo_readonly_and_auth(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     monkeypatch.setattr(HeatFeed, "request", lambda *a, **kw: pytest.fail("read triggered network"))
@@ -103,6 +133,7 @@ def test_relay_api_demo_readonly_and_auth(tmp_path, monkeypatch):
         data = client.get("/api/v1/market-heat/relay?demo=true&days=30").json()
         assert data["demo"] is True and data["dates"]
         assert "one_to_two" in data["promotions"]
+        assert "conflict_evidence" in data
         assert len(data["history"]) <= 30
 
         empty = client.get("/api/v1/market-heat/relay").json()

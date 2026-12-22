@@ -3,11 +3,25 @@
   const demo = root.dataset.demo === "1";
   const $ = id => document.getElementById("hq-" + id);
   const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
-  const STATUS_LABEL = {complete:"完整", partial:"部分", missing:"缺失"};
+  const STATUS_LABEL = {complete:"完整", partial:"部分/异常", missing:"缺失", verified:"校验通过", empty:"归档为空", mismatch:"存在差异", failed:"失败"};
   const SRC_LABEL = {verified:"已核验主源", verified_subset:"部分字段备用", candidate:"候选源", unverified:"未核验"};
   let rev = 0;
   let selectedDay = root.dataset.day || "";
   let payload = null;
+
+  function linkUrl(path, day) {
+    const q = new URLSearchParams();
+    if (demo) q.set("demo", "true");
+    if (day) q.set("day", day);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  }
+
+  function syncNavLinks(day) {
+    if ($("back")) $("back").href = linkUrl("/market/heat", day);
+    if ($("sources-link")) $("sources-link").href = linkUrl("/market/heat/sources", day);
+    if ($("sources-link2")) $("sources-link2").href = linkUrl("/market/heat/sources", day);
+  }
 
   async function api(path, params={}, init={}) {
     const q = new URLSearchParams(params);
@@ -24,21 +38,28 @@
     if (!row) {
       $("detail-date").textContent = "未选择日期";
       $("detail-body").innerHTML = '<p class="heat-note">当前窗口内没有该日记录。</p>';
+      syncNavLinks(selectedDay);
       return;
     }
     selectedDay = row.date;
+    syncNavLinks(selectedDay);
     $("detail-date").textContent = `${row.date} · ${STATUS_LABEL[row.status] || row.status}`;
     for (const tr of $("days-table").querySelectorAll("tr.hq-row")) {
       tr.classList.toggle("active", tr.dataset.date === row.date);
     }
     const missing = row.missing_fields?.length ? row.missing_fields.map(esc).join("、") : "无";
     const errors = row.errors?.length ? row.errors.map(esc).join("；") : "无";
+    const conflictHtml = row.conflict_count
+      ? `${row.conflict_count} 只（${(row.conflicts || []).slice(0, 8).map(c => `${esc(c.code)}:${esc((c.pools||[]).join("/"))}`).join("，")}）`
+      : "无";
     $("detail-body").innerHTML = `<dl class="hq-detail-list">
       <div><dt>状态与版本</dt><dd><span class="hq-tag ${esc(row.status)}">${esc(STATUS_LABEL[row.status] || row.status)}</span> ${esc(row.version || "—")}</dd></div>
       <div><dt>来源</dt><dd>${esc(row.source || "—")}</dd></div>
-      <div><dt>最近成功采集时间</dt><dd>${esc(row.observed || "—")}</dd></div>
+      <div><dt>行情时间 / 采集时间</dt><dd>${esc(row.market_time || "—")} / ${esc(row.fetched_at || row.observed || "—")}</dd></div>
+      <div><dt>实际可用 / 发布时间</dt><dd>${esc(row.available_at || "—")} / ${esc(row.published_at || "—")}</dd></div>
+      <div><dt>跨池冲突证据</dt><dd>${conflictHtml}</dd></div>
       <div><dt>缺失字段</dt><dd>${missing}</dd></div>
-      <div><dt>失败原因</dt><dd>${errors}</dd></div>
+      <div><dt>失败原因 / 警告</dt><dd>${errors}</dd></div>
       <div><dt>可否补采</dt><dd>${esc(row.backfillable || "实时榜不可回补，其余视来源保留期")}</dd></div>
       <div><dt>相关任务</dt><dd>${esc(row.task_id || "—")}</dd></div>
     </dl>`;
@@ -51,7 +72,7 @@
       ["完整率", rate, d.calendar_known ? `${d.complete_count ?? "—"}/${d.expected_count ?? "—"}` : "日历未知"],
       ["应采天数", d.expected_count ?? "—", d.calendar_known ? "已到期交易日" : "待同步日历"],
       ["完整天数", d.complete_count ?? "—", "全部必需字段通过"],
-      ["部分天数", d.partial_count ?? "—", "存在可选缺项"],
+      ["部分/冲突", d.partial_count ?? "—", d.conflict_days ? `含冲突 ${d.conflict_days} 日` : "存在缺项或冲突"],
       ["缺失天数", d.missing_count ?? "—", "未采集"],
       ["最近成功", d.last_success_at ? d.last_success_at.slice(5, 16).replace("T", " ") : "—", "北京时间"],
     ];
@@ -62,17 +83,36 @@
     $("note").textContent = d.completeness_note || "";
     $("row-count").textContent = d.calendar_known ? `共 ${(d.rows || []).length} 个交易日` : "日历未知";
 
+    $("by-source").innerHTML = `<table><thead><tr><th>来源</th><th>必需</th><th>启用</th><th>到期时刻</th><th>完整 / 应采</th><th>完整率</th><th>说明</th></tr></thead><tbody>` +
+      (d.by_source || []).map(s => `<tr>
+        <td><strong>${esc(s.label)}</strong></td>
+        <td>${s.required ? "是" : "可选"}</td>
+        <td>${s.enabled ? "已启用" : "未启用"}</td>
+        <td>${esc(s.due_time)}</td>
+        <td>${s.enabled && s.due_days != null ? `${s.complete_days ?? "—"}/${s.due_days}` : "—"}</td>
+        <td>${s.completeness_rate != null ? s.completeness_rate.toFixed(1) + "%" : "—"}</td>
+        <td>${esc(s.note)}</td>
+      </tr>`).join("") + `</tbody></table>`;
+
     if (!d.rows?.length) {
       $("days-table").innerHTML = '<p class="heat-note">当前区间暂无归档记录或交易日历尚未同步。</p>';
     } else {
       const body = d.rows.slice().reverse().map(r => `<tr class="hq-row${r.date===selectedDay?" active":""}" data-date="${esc(r.date)}">
         <td><button type="button" class="hq-row-btn" data-pick="${esc(r.date)}">${esc(r.date)}</button></td>
-        <td><span class="hq-tag ${esc(r.status)}">${esc(STATUS_LABEL[r.status] || r.status)}</span></td>
+        <td><span class="hq-tag ${esc(r.status)}">${esc(STATUS_LABEL[r.status] || r.status)}</span>${r.conflict_count ? " ⚠" : ""}</td>
         <td>${esc(r.version || "—")}</td>
         <td>${esc((r.missing_fields || []).length ? r.missing_fields.join("、") : "无")}</td>
-        <td>${esc(r.observed ? r.observed.slice(11, 19) : "—")}</td>
+        <td>${esc(r.available_at ? r.available_at.slice(11, 19) : "—")}</td>
       </tr>`).join("");
-      $("days-table").innerHTML = `<table><thead><tr><th>交易日</th><th>状态</th><th>版本</th><th>缺失字段</th><th>采集时刻</th></tr></thead><tbody>${body}</tbody></table>`;
+      $("days-table").innerHTML = `<table><thead><tr><th>交易日</th><th>状态</th><th>版本</th><th>缺失字段</th><th>可用时刻</th></tr></thead><tbody>${body}</tbody></table>`;
+    }
+
+    const fails = d.archive_failures || [];
+    $("failures-card").hidden = !fails.length;
+    if (fails.length) {
+      $("failures").innerHTML = `<table><thead><tr><th>日期</th><th>阶段</th><th>原因</th><th>记录时间</th></tr></thead><tbody>` +
+        fails.slice().reverse().map(f => `<tr><td>${esc(f.date)}</td><td>${esc(f.stage)}</td><td>${esc(f.reason)}</td><td>${esc(f.recorded_at)}</td></tr>`).join("") +
+        `</tbody></table>`;
     }
 
     $("sources").innerHTML = `<table><thead><tr><th>来源</th><th>状态</th><th>说明</th></tr></thead><tbody>` +
@@ -85,9 +125,11 @@
         `<tr><td><strong>${esc(f.field)}</strong></td><td>${esc(f.source)}</td><td>${f.persisted ? "是" : "否（预留）"}</td><td><code>${esc(f.location)}</code></td><td>${esc(f.missing_meaning)}</td><td>${esc(f.backfill)}</td><td>${esc(f.downstream)}</td></tr>`
       ).join("") + `</tbody></table>`;
 
-    $("templates").innerHTML = `<table><thead><tr><th>时间（北京）</th><th>任务</th><th>日历口径</th><th>默认状态</th><th>说明</th></tr></thead><tbody>` +
+    $("templates").innerHTML = `<table><thead><tr><th>时间（北京）</th><th>任务</th><th>日历口径</th><th>状态</th><th>最近运行</th>${demo?"":"<th>操作</th>"}<th>说明</th></tr></thead><tbody>` +
       (d.schedule_templates || []).map(t =>
-        `<tr><td>${esc(t.time)}</td><td><strong>${esc(t.label)}</strong></td><td>${t.calendar === "trading_days" ? "交易日" : "自然日"}</td><td>${t.enabled ? "已开启" : "默认关闭"}</td><td>${esc(t.description)}</td></tr>`
+        `<tr><td>${esc(t.time)}</td><td><strong>${esc(t.label)}</strong></td><td>${t.calendar === "trading_days" ? "交易日" : "自然日"}</td><td>${t.enabled ? "已开启" : "已关闭"}</td><td>${esc(t.last_status || "idle")}</td>` +
+        (demo ? "" : `<td><button type="button" data-toggle-sched="${esc(t.code)}" data-next="${t.enabled?"0":"1"}">${t.enabled?"关闭":"开启"}</button></td>`) +
+        `<td>${esc(t.description)}</td></tr>`
       ).join("") + `</tbody></table>`;
 
     const pick = d.rows?.some(r => r.date === selectedDay) ? selectedDay : (d.rows?.[d.rows.length - 1]?.date || "");
@@ -112,10 +154,33 @@
     }
   }
 
+  function showDrillResult(res, prefix) {
+    $("drill-card").hidden = false;
+    $("drill-badge").textContent = STATUS_LABEL[res.status] || res.status;
+    $("drill-body").textContent = `${prefix}${res.note} 已校验 ${res.verified_files ?? 0}/${res.checked_files ?? 0} 个文件，总体积 ${((res.total_bytes || 0) / 1024).toFixed(1)} KB，时间 ${res.checked_at || res.created_at || "—"}。`;
+  }
+
   $("days").onchange = load;
   $("days-table").onclick = e => {
     const btn = e.target.closest("[data-pick]");
     if (btn) renderDetail(btn.dataset.pick);
+  };
+  $("templates").onclick = async e => {
+    const btn = e.target.closest("[data-toggle-sched]");
+    if (!btn || demo) return;
+    const enable = btn.dataset.next === "1";
+    const code = btn.dataset.toggleSched;
+    if (!confirm(`确认${enable ? "开启" : "关闭"}归档调度任务「${code}」？不会改动现有每日同步计划。`)) return;
+    try {
+      await api(`/api/v1/market-heat/quality/schedules/${encodeURIComponent(code)}`, {}, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({confirm: true, enabled: enable}),
+      });
+      await load();
+    } catch (err) {
+      $("error").textContent = err.message;
+    }
   };
   if (!demo && $("drill")) {
     $("drill").onclick = async () => {
@@ -129,15 +194,58 @@
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({confirm: true}),
         });
-        $("drill-card").hidden = false;
-        $("drill-badge").textContent = res.status === "verified" ? "校验通过" : "存在差异";
-        $("drill-body").textContent = `${res.note} 已校验 ${res.verified_files}/${res.checked_files} 个文件，总体积 ${(res.total_bytes / 1024).toFixed(1)} KB，校验时间 ${res.checked_at}。`;
+        showDrillResult(res, "");
         $("status").textContent = "";
       } catch (e) {
         $("status").textContent = "";
         $("error").textContent = e.message;
       } finally {
         $("drill").disabled = false;
+      }
+    };
+  }
+  if (!demo && $("backup")) {
+    $("backup").onclick = async () => {
+      if (!confirm("确认创建一份经过 SHA-256 校验的市场热度归档增量备份？")) return;
+      $("backup").disabled = true;
+      $("status").textContent = "正在创建归档备份…";
+      $("error").textContent = "";
+      try {
+        const res = await api("/api/v1/market-heat/quality/backup", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({confirm: true}),
+        });
+        showDrillResult(res, res.backup_id ? `备份编号 ${res.backup_id}：` : "");
+        $("status").textContent = "";
+      } catch (e) {
+        $("status").textContent = "";
+        $("error").textContent = e.message;
+      } finally {
+        $("backup").disabled = false;
+      }
+    };
+  }
+  if (!demo && $("retry")) {
+    $("retry").onclick = async () => {
+      const target = selectedDay || "";
+      if (!confirm(`确认针对 ${target || "今日"} 执行缺项重试修复归档？（不会覆盖已完整的版本）`)) return;
+      $("retry").disabled = true;
+      $("status").textContent = "正在执行缺项重试…";
+      $("error").textContent = "";
+      try {
+        const res = await api("/api/v1/market-heat/quality/retry-missing", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({confirm: true, day: target || null, allow_network: true}),
+        });
+        $("status").textContent = `重试结果：${res.status}（版本 ${res.version || "—"}）${res.error ? " · " + res.error : ""}`;
+        await load();
+      } catch (e) {
+        $("status").textContent = "";
+        $("error").textContent = e.message;
+      } finally {
+        $("retry").disabled = false;
       }
     };
   }

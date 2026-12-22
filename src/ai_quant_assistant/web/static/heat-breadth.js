@@ -1,0 +1,170 @@
+(() => {
+  const root = document.querySelector("main.hb");
+  const demo = root.dataset.demo === "1";
+  const $ = id => document.getElementById("hb-" + id);
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+  const fmt = n => Number.isFinite(n) ? n.toFixed(1) : "—";
+  const pct = n => Number.isFinite(n) ? (n > 0 ? "+" : "") + n.toFixed(2) + "%" : "—";
+  const pp = (cur, prev) => {
+    if (!Number.isFinite(cur) || !Number.isFinite(prev)) return "较昨日 —";
+    const diff = cur - prev;
+    if (diff === 0) return "较昨日 0.0 个百分点";
+    return `较昨日${diff > 0 ? "上升" : "下降"} ${Math.abs(diff).toFixed(1)} 个百分点`;
+  };
+  const tone = n => n > 0 ? "up" : n < 0 ? "down" : "";
+
+  let payload = null, range = 30, sampleFilter = "all", rev = 0;
+
+  async function api(params={}) {
+    const q = new URLSearchParams(params);
+    if (demo) q.set("demo", "true");
+    const res = await fetch("/api/v1/market-heat/breadth?" + q, {cache:"no-store"});
+    if (res.status === 401) throw Error("登录已过期，请重新登录。");
+    const json = await res.json();
+    if (!res.ok) throw Error(json.detail || "读取失败");
+    return json;
+  }
+
+  function renderKpis(d, prevPt) {
+    const m20 = d.ma20 || {}, m60 = d.ma60 || {}, hi = d.high252 || {}, lo = d.low60 || {};
+    const cards = [
+      ["站上 MA20 占比", m20.rate != null ? fmt(m20.rate) + "%" : "—",
+        `${m20.numerator ?? "—"}/${m20.denominator ?? "—"}（覆盖 ${fmt(m20.coverage)}%）`,
+        pp(m20.rate, prevPt?.ma20_rate)],
+      ["站上 MA60 占比", m60.rate != null ? fmt(m60.rate) + "%" : "—",
+        `${m60.numerator ?? "—"}/${m60.denominator ?? "—"}（覆盖 ${fmt(m60.coverage)}%）`,
+        pp(m60.rate, prevPt?.ma60_rate)],
+      ["60 日新低家数", lo.count != null ? String(lo.count) : "—",
+        `有效 ${lo.denominator ?? "—"} 家（不含平价）`,
+        lo.rate != null ? `占比 ${fmt(lo.rate)}%` : "历史不足"],
+      ["252 日新高家数", hi.count != null ? String(hi.count) : "—",
+        `有效 ${hi.denominator ?? "—"} 家（不含平价）`,
+        hi.rate != null ? `占比 ${fmt(hi.rate)}%` : "历史不足"],
+    ];
+    $("kpis").innerHTML = cards.map(([k, v, frac, sub]) =>
+      `<div><span>${esc(k)}</span><strong>${esc(v)}</strong><small>${esc(frac)} · ${esc(sub)}</small></div>`
+    ).join("");
+  }
+
+  function drawCharts(series) {
+    for (const b of $("range").children) b.setAttribute("aria-pressed", String(+b.dataset.range === range));
+    let rows = (series || []).slice(-range);
+    if ($("div-only").checked) rows = rows.filter(r => r.index_up_median_down);
+    const divDays = (series || []).filter(r => r.index_up_median_down);
+    $("div-days").innerHTML = divDays.length
+      ? '<span class="heat-muted">指数涨而中位数跌：</span>' + divDays.slice(-10).map(r => `<button type="button" class="hb-div-btn" data-jump="${esc(r.date)}">${esc(r.date)}</button>`).join("")
+      : '<span class="heat-muted">当前窗口无“指数涨、中位数跌”背离日。</span>';
+    if (!rows.length || !window.WorkbenchCharts) {
+      $("ma-chart").innerHTML = '<p class="heat-note">当前筛选暂无可绘制数据。</p>';
+      $("ret-chart").innerHTML = '<p class="heat-note">当前筛选暂无可绘制数据。</p>';
+      return;
+    }
+    window.WorkbenchCharts.draw(
+      $("ma-chart"), (series || []).slice(-range), "date",
+      [
+        {key:"ma20_rate", label:"MA20 %", color:"#dc394a", format:fmt},
+        {key:"ma60_rate", label:"MA60 %", color:"#377aff", format:fmt},
+      ],
+      {title:"站上均线占比 %", axisFormatter:v=>fmt(v)+"%", resetOnEscape:true, onSelect:day=>load(day)}
+    );
+    window.WorkbenchCharts.draw(
+      $("ret-chart"), rows, "date",
+      [
+        {key:"benchmark_change", label:"沪深300 %", color:"#377aff", format:pct},
+        {key:"median_change", label:"个股中位数 %", color:"#d97706", format:pct},
+      ],
+      {title:"指数 vs 等权中位数 %", axisFormatter:pct, resetOnEscape:true, onSelect:day=>load(day)}
+    );
+  }
+
+  function renderIndustries(d) {
+    const ib = d.industry_breadth || {};
+    $("ind-badge").textContent = `上涨 ${ib.up_count ?? 0}/${ib.total_count ?? 0} 个行业（${ib.rate != null ? fmt(ib.rate) + "%" : "—"}）`;
+    if (!ib.rows?.length) {
+      $("industries").innerHTML = '<p class="heat-note">暂无行业分类行情。</p>';
+      return;
+    }
+    $("industries").innerHTML = `<table><thead><tr><th>行业</th><th>有效成员</th><th>等权涨跌</th><th>状态</th></tr></thead><tbody>` +
+      ib.rows.map(r => `<tr><td>${esc(r.industry)}</td><td>${r.member_count}</td><td class="${tone(r.equal_weight_change)}">${pct(r.equal_weight_change)}</td><td>${r.is_up ? "上涨" : "下跌/持平"}</td></tr>`).join("") +
+      `</tbody></table>`;
+  }
+
+  function renderPlan(d) {
+    const plan = d.backfill_plan || {};
+    $("plan").innerHTML = `<p><strong>复权口径</strong>：${esc(plan.price_basis || "qfq")}（不混用不同来源与复权版本）</p>
+      <p><strong>当前日线来源</strong>：${esc(plan.source || "本地 published_daily_bar / 归档日线")}</p>
+      <p><strong>本地已覆盖交易日</strong>：${esc(plan.available_days ?? "—")} 天（252 日新高需连续 252 天，MA60 需 60 天）</p>
+      <p><strong>估算说明</strong>：${esc(plan.note || "补齐历史日线需在数据中心明确确认后按批次增量执行，本页绝不自动下载。")}</p>`;
+  }
+
+  function renderSamples(d) {
+    for (const b of $("sfilter").children) b.setAttribute("aria-pressed", String(b.dataset.sf === sampleFilter));
+    $("scope").textContent = `${d.scope_note || ""} · 复权口径：${d.price_basis || "qfq"} · 目标 ${d.target_count ?? 0} 只`;
+    let rows = d.samples || [];
+    if (sampleFilter === "excluded") rows = rows.filter(r => !r.included);
+    else if (sampleFilter === "high252") rows = rows.filter(r => r.is_high252 === true);
+    else if (sampleFilter === "low60") rows = rows.filter(r => r.is_low60 === true);
+    if (!rows.length) {
+      $("samples").innerHTML = '<p class="heat-note">当前筛选条件下无样本。</p>';
+      return;
+    }
+    $("samples").innerHTML = `<table><thead><tr><th>股票</th><th>行业</th><th>涨跌</th><th>MA20</th><th>MA60</th><th>252高 / 60低</th><th>纳入 / 排除原因</th></tr></thead><tbody>` +
+      rows.slice(0, 100).map(r => `<tr>
+        <td>${esc(r.name)} <small class="heat-muted">${esc(r.code)}</small>${r.is_st?" ST":""}</td>
+        <td>${esc(r.industry || "—")}</td>
+        <td class="${tone(r.change)}">${pct(r.change)}</td>
+        <td>${r.above_ma20 == null ? "—" : (r.above_ma20 ? "站上" : "未站上")}</td>
+        <td>${r.above_ma60 == null ? "—" : (r.above_ma60 ? "站上" : "未站上")}</td>
+        <td>${r.is_high252 ? "新高" : "—"} / ${r.is_low60 ? "新低" : "—"}</td>
+        <td>${r.included ? "完整纳入" : esc((r.exclude_reasons || []).join("；"))}</td>
+      </tr>`).join("") + `</tbody></table>`;
+  }
+
+  async function load(day="") {
+    const ticket = ++rev;
+    $("error").textContent = "";
+    $("status").textContent = "读取广度数据…";
+    try {
+      const res = await api(day ? {day, days:90} : {days:90});
+      if (ticket !== rev) return;
+      payload = res;
+      $("status").textContent = "";
+      if (res.dates?.length) {
+        $("date").hidden = false;
+        $("date").replaceChildren(...res.dates.slice().reverse().map(d => new Option(d, d)));
+        $("date").value = res.date;
+      } else {
+        $("date").hidden = true;
+      }
+      const prevPt = res.history?.length >= 2 ? res.history[res.history.length - 2] : null;
+      $("note").hidden = !res.note;
+      $("note").textContent = res.note || "";
+      renderKpis(res, prevPt);
+      drawCharts(res.history);
+      renderIndustries(res);
+      renderPlan(res);
+      renderSamples(res);
+    } catch (e) {
+      if (ticket === rev) {
+        $("status").textContent = "";
+        $("error").textContent = e.message;
+      }
+    }
+  }
+
+  $("date").onchange = () => load($("date").value);
+  $("div-only").onchange = () => payload && drawCharts(payload.history);
+  $("div-days").onclick = e => {
+    const b = e.target.closest("[data-jump]");
+    if (b) load(b.dataset.jump);
+  };
+  $("range").onclick = e => {
+    const b = e.target.closest("[data-range]");
+    if (b && payload) { range = +b.dataset.range; drawCharts(payload.history); }
+  };
+  $("sfilter").onclick = e => {
+    const b = e.target.closest("[data-sf]");
+    if (b && payload) { sampleFilter = b.dataset.sf; renderSamples(payload); }
+  };
+  load(root.dataset.day || "");
+})();

@@ -380,4 +380,290 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
         return dict(demo=demo, dates=available, note=note, history=history, **current_result)
 
+    def _breadth_demo_panel():
+        from datetime import date as _date
+        from datetime import timedelta as _td
+        from functools import lru_cache
+        from math import sin as _sin
+
+        @lru_cache(maxsize=1)
+        def _build():
+            days = []
+            cur = _date(2025, 11, 1)
+            while len(days) < 270:
+                if cur.weekday() < 5:
+                    days.append(cur.isoformat())
+                cur += _td(days=1)
+            industries = ["电子", "机械", "医药", "银行"]
+            codes = [f"{600000 + i:06d}" for i in range(1, 25)]
+            closes = {c: [] for c in codes}
+            bench = []
+            for t in range(len(days)):
+                b = round(0.8 * _sin(t / 7) + (0.6 if t % 9 == 0 else 0.0), 2)
+                bench.append(b)
+                for idx, c in enumerate(codes):
+                    if idx == 23 and t < 255:
+                        closes[c].append(None)  # simulate recent IPO with insufficient history
+                        continue
+                    drift = (idx % 5 - 2) * 0.06
+                    val = (
+                        20.0
+                        + idx * 0.8
+                        + 3.5 * _sin(t / 13 + idx * 0.7)
+                        + 1.4 * _sin(t / 4 + idx * 0.3)
+                        + drift * t * 0.25
+                    )
+                    # Create a clean index-up / median-down divergence on every 9th day.
+                    if t % 9 == 0 and idx >= 4:
+                        val -= 0.75
+                    closes[c].append(round(max(1.0, val), 2))
+            return days, codes, industries, closes, bench
+
+        return _build()
+
+    @router.get("/market/heat/breadth", include_in_schema=False)
+    def breadth_page(request: Request, demo: bool = False, day: str = ""):
+        return templates.TemplateResponse(
+            request=request,
+            name="heat-breadth.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "day": day},
+        )
+
+    @router.get("/api/v1/market-heat/breadth")
+    def breadth_api(
+        request: Request,
+        day: str | None = None,
+        days: int = Query(90, ge=7, le=180),
+        demo: bool = False,
+    ):
+        from ai_quant_assistant.research.heat_breadth import compute_breadth
+
+        if demo:
+            all_days, codes, industries, closes, bench = _breadth_demo_panel()
+            selected = day if day else all_days[-1]
+            if selected not in all_days:
+                raise HTTPException(404, "该日没有模拟数据")
+            end_idx = all_days.index(selected)
+            start_idx = max(0, end_idx - days + 1)
+            history = []
+            current = None
+            for i in range(start_idx, end_idx + 1):
+                uni = []
+                for idx, c in enumerate(codes):
+                    c_now = closes[c][i]
+                    c_prev = closes[c][i - 1] if i > 0 else None
+                    chg = round((c_now / c_prev - 1) * 100, 2) if (c_now and c_prev) else None
+                    uni.append(
+                        dict(
+                            code=c,
+                            name=f"{'ST' if idx == 1 else ''}{industries[idx % 4]}{idx + 1}",
+                            industry=industries[idx % 4],
+                            change=chg,
+                            trade_status="trading" if c_now is not None else "suspended",
+                            is_st=(idx == 1),
+                        )
+                    )
+                sub_closes = {c: closes[c][: i + 1] for c in codes}
+                res = compute_breadth(
+                    all_days[i],
+                    uni,
+                    sub_closes,
+                    benchmark_change=bench[i],
+                    price_basis="qfq（模拟）",
+                    scope_note="模拟 24 只跨 4 行业样本（含 1 只次新股与 1 只 ST 股）",
+                )
+                history.append(
+                    dict(
+                        date=all_days[i],
+                        ma20_rate=res["ma20"]["rate"],
+                        ma60_rate=res["ma60"]["rate"],
+                        benchmark_change=res["benchmark_change"],
+                        median_change=res["median_change"],
+                        index_up_median_down=res["index_up_median_down"],
+                    )
+                )
+                if i == end_idx:
+                    current = res
+            return dict(
+                demo=True,
+                dates=all_days[-180:],
+                note="模拟演示数据（含 270 个交易日以展示 252 日新高与指数/中位数背离）。",
+                backfill_plan=dict(
+                    price_basis="qfq（模拟）",
+                    source="确定性模拟面板",
+                    available_days=len(all_days),
+                    note="模拟数据不连接上游。",
+                ),
+                history=history,
+                **current,
+            )
+
+        # Real mode: read-only from local DuckDB published_daily_bar (adjustment='qfq') if populated.
+        db = getattr(request.app.state, "database", None)
+        avail_days: list[str] = []
+        if db and getattr(db, "path", None) and db.path.exists():
+            try:
+                with db.connect(read_only=True) as conn:
+                    d_rows = conn.execute(
+                        """SELECT DISTINCT trade_date FROM published_daily_bar
+                           WHERE adjustment='qfq' ORDER BY trade_date"""
+                    ).fetchall()
+                avail_days = [r[0].isoformat() for r in d_rows]
+            except Exception:
+                avail_days = []
+
+        if not avail_days:
+            # Honest fallback using archived heat dates with zero fabricated MA60/252 highs.
+            heat_days = store.dates()
+            if not heat_days:
+                return dict(
+                    demo=False,
+                    dates=[],
+                    date=None,
+                    note="本地尚无可用 qfq 日线与收盘快照；请先在数据中心确认补齐历史日线。",
+                    price_basis="qfq",
+                    scope_note="无本地日线覆盖",
+                    target_count=0,
+                    benchmark_change=None,
+                    median_change=None,
+                    index_up_median_down=False,
+                    ma20=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    ma60=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    high252=dict(count=0, denominator=0, rate=None, coverage=None),
+                    low60=dict(count=0, denominator=0, rate=None, coverage=None),
+                    advance=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    industry_breadth=dict(up_count=0, total_count=0, rate=None, rows=[]),
+                    excluded_reasons={},
+                    samples=[],
+                    history=[],
+                    backfill_plan=dict(
+                        price_basis="qfq",
+                        source="本地 published_daily_bar（空）",
+                        available_days=0,
+                        note="暂未发现本地前复权日线。请在数据中心查看覆盖并按批次确认增量下载。",
+                    ),
+                )
+            selected = day if day else heat_days[-1]
+            if selected not in heat_days:
+                raise HTTPException(404, "该日没有本地快照")
+            meta, rows = store.rows(selected)
+            uni = [
+                dict(
+                    code=r["key"],
+                    name=r["name"],
+                    industry=None,
+                    change=r["change"],
+                    trade_status="trading",
+                    is_st=("ST" in str(r["name"]).upper()),
+                )
+                for r in rows
+                if r["kind"] == "stock"
+            ]
+            res = compute_breadth(
+                selected,
+                uni,
+                {},
+                benchmark_change=meta.get("benchmark"),
+                price_basis="qfq（暂无长窗口）",
+                scope_note="仅从当日 market-heat-v1 读取涨跌幅，缺少连续日线历史",
+            )
+            return dict(
+                demo=False,
+                dates=heat_days,
+                note="当前本地尚无前复权历史日线（published_daily_bar 为空），MA20/MA60/新高/新低暂显示为空。",
+                backfill_plan=dict(
+                    price_basis="qfq",
+                    source="market-heat-v1（仅当日涨跌幅）",
+                    available_days=len(heat_days),
+                    note="252 日新高需要连续 252 个交易日的前复权收盘价，建议先在数据中心按批次确认补齐。",
+                ),
+                history=[
+                    dict(
+                        date=selected,
+                        ma20_rate=None,
+                        ma60_rate=None,
+                        benchmark_change=res["benchmark_change"],
+                        median_change=res["median_change"],
+                        index_up_median_down=res["index_up_median_down"],
+                    )
+                ],
+                **res,
+            )
+
+        selected = day if day else avail_days[-1]
+        if selected not in avail_days:
+            raise HTTPException(404, "该日没有本地 qfq 日线")
+        end_idx = avail_days.index(selected)
+        need_start_idx = max(0, end_idx - (days + 255))
+        window_days = avail_days[need_start_idx : end_idx + 1]
+        day_pos = {d: i for i, d in enumerate(window_days)}
+        with db.connect(read_only=True) as conn:
+            bar_rows = conn.execute(
+                """SELECT symbol, trade_date, close, pct_chg
+                   FROM published_daily_bar
+                   WHERE adjustment='qfq' AND trade_date BETWEEN ? AND ?
+                   ORDER BY symbol, trade_date""",
+                [window_days[0], selected],
+            ).fetchall()
+        series_map: dict[str, list[float | None]] = {}
+        pct_map: dict[str, dict[str, float | None]] = {}
+        for sym, tdate, close, pct_chg in bar_rows:
+            dstr = tdate.isoformat()
+            pos = day_pos[dstr]
+            arr = series_map.setdefault(sym, [None] * len(window_days))
+            arr[pos] = float(close) if close is not None else None
+            pct_map.setdefault(sym, {})[dstr] = float(pct_chg) if pct_chg is not None else None
+
+        eval_start = max(0, len(window_days) - days)
+        history = []
+        current = None
+        for i in range(eval_start, len(window_days)):
+            d = window_days[i]
+            uni = [
+                dict(
+                    code=sym,
+                    name=sym,
+                    industry=None,
+                    change=pct_map.get(sym, {}).get(d),
+                    trade_status="trading" if series_map[sym][i] is not None else "unknown",
+                    is_st=False,
+                )
+                for sym in sorted(series_map)
+            ]
+            res = compute_breadth(
+                d,
+                uni,
+                {sym: series_map[sym][: i + 1] for sym in series_map},
+                benchmark_change=None,
+                price_basis="qfq",
+                scope_note=f"本地已发布前复权日线样本（共 {len(series_map)} 只，不含未收录股票）",
+            )
+            history.append(
+                dict(
+                    date=d,
+                    ma20_rate=res["ma20"]["rate"],
+                    ma60_rate=res["ma60"]["rate"],
+                    benchmark_change=res["benchmark_change"],
+                    median_change=res["median_change"],
+                    index_up_median_down=res["index_up_median_down"],
+                )
+            )
+            if i == len(window_days) - 1:
+                current = res
+
+        return dict(
+            demo=False,
+            dates=avail_days[-180:],
+            note=f"基于本地已发布前复权日线计算（覆盖 {len(series_map)} 只证券，{len(avail_days)} 个交易日）。"
+            + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else ""),
+            backfill_plan=dict(
+                price_basis="qfq",
+                source="本地 published_daily_bar",
+                available_days=len(avail_days),
+                note="只读统计当前已入库范围；如需扩展股票池或历史长度，请在数据中心确认后分批同步。",
+            ),
+            history=history,
+            **current,
+        )
+
     return router

@@ -1,0 +1,116 @@
+import pytest
+from fastapi.testclient import TestClient
+from test_web_workbench import _settings
+
+from ai_quant_assistant.api.app import create_app
+from ai_quant_assistant.providers.market_heat import HeatFeed
+from ai_quant_assistant.research.heat_relay import compute_relay
+
+
+def test_promotion_fixed_sample_and_missing_prev_day():
+    # Yesterday first-boards A,B,C,D,E; today A,C promote to 2-board; new first-board F must NOT enter num/den.
+    prev = dict(
+        stocks={c: dict(name=c, change=10.0) for c in "ABCDE"},
+        up={c: 1 for c in "ABCDE"},
+        zb={},
+        down={},
+    )
+    today = dict(
+        stocks={
+            "A": dict(name="A", change=10.0),
+            "B": dict(name="B", change=4.0),
+            "C": dict(name="C", change=10.0),
+            "D": dict(name="D", change=-5.0),
+            "E": dict(name="E", change=-9.0),
+            "F": dict(name="F", change=10.0),
+        },
+        up={"A": 2, "C": 2, "F": 1},
+        up_meta={
+            "A": dict(lbc=2, fbt="09:30:00", open_count=0, seal_amount=1e7),
+            "C": dict(lbc=2, fbt="09:45:00", open_count=1, seal_amount=5e6),
+            "F": dict(lbc=1, fbt="10:15:00", open_count=None, seal_amount=2e6),
+        },
+        zb={},
+        down={},
+    )
+    res = compute_relay("2026-12-11", "2026-12-10", today, prev)
+    p12 = res["promotions"]["one_to_two"]
+    assert p12["numerator"] == 2 and p12["denominator"] == 5 and p12["rate"] == 40.0
+    # Reseal ratio: known_open=2 (A=0, C=1; F=None excluded), resealed=1 -> 50.0%
+    sq = res["seal_quality"]
+    assert sq["known_open_count"] == 2 and sq["resealed_count"] == 1 and sq["reseal_rate"] == 50.0
+    assert sq["seal_unit"] == "元"
+
+    # Missing previous trading day -> promotion rate is None (不可计算).
+    no_prev = compute_relay("2026-12-11", None, today, None)
+    assert no_prev["can_compare"] is False
+    assert no_prev["promotions"]["one_to_two"]["rate"] is None
+
+
+def test_yesterday_returns_fixed_sample_and_limit_down_continuation():
+    # +10%, +4%, 0%, -5%, -9% -> mean 0%, median 0%, up 2/5, down<=-5% 2/5.
+    prev = dict(
+        stocks={c: dict(name=c, change=10.0) for c in "ABCDE"},
+        up={c: 1 for c in "ABCDE"},
+        zb={},
+        down={"X", "Y"},
+    )
+    today = dict(
+        stocks={
+            "A": dict(name="A", change=10.0),
+            "B": dict(name="B", change=4.0),
+            "C": dict(name="C", change=0.0),
+            "D": dict(name="D", change=-5.0),
+            "E": dict(name="E", change=-9.0),
+        },
+        up={"A": 2},
+        zb={},
+        down={"X", "Z"},
+    )
+    res = compute_relay("2026-12-11", "2026-12-10", today, prev)
+    y = res["yesterday_zt_summary"]
+    assert y["valid_count"] == 5 and y["target_count"] == 5
+    assert y["mean"] == 0.0 and y["median"] == 0.0
+    assert y["up_count"] == 2 and y["up_rate"] == 40.0
+    assert y["down5_count"] == 2 and y["down5_rate"] == 40.0
+    assert res["limit_down_continuation"] == {"numerator": 1, "denominator": 2, "rate": 50.0}
+
+
+def test_ladder_gap_and_unmatched_not_zero():
+    today = dict(
+        stocks={"A": dict(name="A", change=10.0), "B": dict(name="B", change=10.0)},
+        up={"A": 4, "B": 1},
+        up_meta={"A": dict(lbc=4, fbt="09:25:00"), "B": dict(lbc=1, fbt="09:40:00")},
+        zb={},
+        down={},
+    )
+    prev = dict(stocks={}, up={"A": 3, "MISS": 1}, zb={}, down={})
+    res = compute_relay("2026-12-11", "2026-12-10", today, prev)
+    heights = [(r["height"], r["count"], r["gap"]) for r in res["ladder"]]
+    assert heights == [(4, 1, False), (3, 0, True), (2, 0, True), (1, 1, False)]
+    # MISS has no today quote -> fate is 未知, NOT counted as 0% return.
+    assert res["fate_counts"]["unknown"] == 1
+    assert res["yesterday_zt_summary"]["valid_count"] == 1
+    assert res["yesterday_zt_summary"]["target_count"] == 2
+
+
+def test_relay_api_demo_readonly_and_auth(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(HeatFeed, "request", lambda *a, **kw: pytest.fail("read triggered network"))
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/market/heat/relay?demo=true")
+        assert page.status_code == 200 and "短线接力" in page.text
+        data = client.get("/api/v1/market-heat/relay?demo=true&days=30").json()
+        assert data["demo"] is True and data["dates"]
+        assert "one_to_two" in data["promotions"]
+        assert len(data["history"]) <= 30
+
+        empty = client.get("/api/v1/market-heat/relay").json()
+        assert empty["dates"] == [] and empty["date"] is None
+
+    from test_platform_operations import _settings as auth_settings
+
+    sec = auth_settings(tmp_path / "auth", web_password="pw", web_session_secret="sec")
+    with TestClient(create_app(sec)) as c:
+        assert c.get("/market/heat/relay", follow_redirects=False).status_code == 303
+        assert c.get("/api/v1/market-heat/relay").status_code == 401

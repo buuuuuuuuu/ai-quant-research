@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>短线接力 · 市场热度 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/market-heat.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/heat-relay.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<main class="heat hr" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
+  <div class="heat-heading">
+    <h1>短线接力与亏钱效应</h1>
+    <a id="hr-back" href="/market/heat{% if demo %}?demo=true{% endif %}">← 返回市场热度</a>
+    <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/relay">返回本地数据</a>{% endif %}
+    <div>
+      <select id="hr-date" aria-label="交易日" hidden></select>
+      <div id="hr-range" class="heat-tabs">
+        <button type="button" data-range="7">近7日</button>
+        <button type="button" data-range="30" aria-pressed="true">近30日</button>
+        <button type="button" data-range="90">近90日</button>
+      </div>
+    </div>
+  </div>
+  <p id="hr-status" role="status"></p>
+  <p id="hr-error" role="alert"></p>
+
+  <section class="zt-box hr-kpis" id="hr-kpis" aria-label="接力核心指标"></section>
+  <p id="hr-note" class="heat-summary-line" hidden></p>
+
+  <section class="zt-box hr-chart-card">
+    <header><h2>晋级率走势（交易日窗口，缺日留空）</h2><span class="heat-muted">点击或方向键锁定日期，Esc 退出</span></header>
+    <div id="hr-chart" class="workbench-time-chart"></div>
+  </section>
+
+  <div class="hr-grid">
+    <section class="zt-box">
+      <header><h2>连板梯队</h2><span id="hr-height-badge" class="heat-badge"></span></header>
+      <p class="heat-note">点档位筛选右侧/下方名单；空缺高度标注「断层」。</p>
+      <div id="hr-ladder"></div>
+    </section>
+    <section class="zt-box">
+      <header><h2>昨日涨停今日去向</h2><span id="hr-fate-badge" class="heat-muted"></span></header>
+      <div id="hr-fate-pills" class="hr-fate-pills"></div>
+      <div id="hr-fates" class="heat-scroll"></div>
+    </section>
+  </div>
+
+  <div class="hr-grid">
+    <section class="zt-box">
+      <header><h2>昨日分组收益与亏钱效应</h2><span id="hr-dt-cont" class="heat-muted"></span></header>
+      <p class="heat-note">仅统计当日有有效行情的股票，未匹配样本不按零收益处理。上涨指严格 &gt; 0%，大跌指 ≤ −5%。</p>
+      <div id="hr-groups" class="heat-scroll"></div>
+    </section>
+    <section class="zt-box">
+      <header><h2>封板质量分项（无综合分）</h2><span id="hr-reseal" class="heat-muted"></span></header>
+      <div id="hr-seal" class="hr-seal-body"></div>
+    </section>
+  </div>
+</main>
+{% include "workbench-chart-assets.html" %}
+<script src="/assets/heat-relay.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

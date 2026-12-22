@@ -666,4 +666,124 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             **current,
         )
 
+    def _cycle_demo_series() -> list[dict]:
+        from datetime import date as _date
+        from datetime import timedelta as _td
+
+        # Deterministic sequence hitting ALL 6 stages (冰点, 修复, 发酵, 高潮, 分歧, 退潮),
+        # sideways flat segment, sharp drop, jump, and a missing-data gap (None).
+        scores = (
+            [18, 16, 15, 17, 16, 18, 15]  # 冰点
+            + [28, 32, 36, 40, 44, 46]  # 修复
+            + [52, 58, 64, 70, 74, 76]  # 发酵
+            + [82, 85, 88, 86, 84, 82]  # 高潮
+            + [72, 68, 64, 62, 61, 60]  # 分歧 + 横盘
+            + [48, 38, 28, 22, 18]  # 急跌 -> 退潮 -> 冰点
+            + [None]  # 缺失日 -> 清空并重新预热
+            + [
+                25,
+                30,
+                35,
+                42,
+                48,
+                55,
+                62,
+                68,
+                72,
+                74,
+                66,
+                60,
+                58,
+                64,
+                72,
+                82,
+                85,
+                78,
+                70,
+                62,
+                55,
+                50,
+                54,
+                62,
+                70,
+            ]
+        )
+        days = []
+        cur = _date(2026, 9, 1)
+        while len(days) < len(scores):
+            if cur.weekday() < 5:
+                days.append(cur.isoformat())
+            cur += _td(days=1)
+        return [dict(date=d, score=s) for d, s in zip(days, scores, strict=True)]
+
+    @router.get("/market/heat/cycle", include_in_schema=False)
+    def cycle_page(request: Request, demo: bool = False, day: str = ""):
+        return templates.TemplateResponse(
+            request=request,
+            name="heat-cycle.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "day": day},
+        )
+
+    @router.get("/api/v1/market-heat/cycle")
+    def cycle_api(
+        request: Request,
+        day: str | None = None,
+        demo: bool = False,
+    ):
+        from ai_quant_assistant.research.heat_cycle import compute_cycle
+
+        if demo:
+            obs = _cycle_demo_series()
+            res = compute_cycle(obs, cutoff=day)
+            return dict(
+                demo=True,
+                note="模拟演示序列：涵盖冰点、修复、发酵、高潮、分歧、退潮、横盘、急跌与缺失日重新预热。",
+                evidence=dict(
+                    relay_note="独立展示，点击上方「短线接力」核对连板梯队与晋级率。",
+                    breadth_note="独立展示，点击上方「市场广度」核对 MA20/MA60 与新高新低。",
+                    opinion_note="独立舆情不参与温度 H 或赚钱效应 S 加权。",
+                ),
+                **res,
+            )
+
+        # Real mode: strictly ordered by SSE trading calendar; missing calendar dates stay None.
+        sent_dates = store.sentiment.dates()
+        if not sent_dates:
+            empty = compute_cycle([], cutoff=day)
+            return dict(
+                demo=False,
+                note="暂无赚钱效应历史快照（至少需 6 个连续有效交易日才能判定周期）。",
+                evidence=dict(
+                    relay_note="暂无收盘快照",
+                    breadth_note="请前往市场广度页查看本地日线覆盖",
+                    opinion_note="独立舆情不参与温度 H 加权",
+                ),
+                **empty,
+            )
+        end = day if day else sent_dates[-1]
+        open_days = load_open_days(
+            getattr(request.app.state, "database", None),
+            sent_dates[0],
+            end,
+        )
+        timeline = open_days if open_days else [d for d in sent_dates if d <= end]
+        hist = store.sentiment.history([d for d in timeline if d in set(sent_dates)])
+        obs = [dict(date=d, score=hist.get(d, {}).get("score")) for d in timeline]
+        res = compute_cycle(obs, cutoff=end)
+        note = (
+            "本地交易日历未覆盖，暂按已有快照日期展示；请同步核心交易日历以确保连续性校验准确。"
+            if open_days is None
+            else f"规则 {res['rule_version']}（首版待验证参数）。温度 H 为近 3 个连续交易日 S 均值，动量 D = H(T) − H(T−3)。"
+        )
+        return dict(
+            demo=False,
+            note=note,
+            evidence=dict(
+                relay_note="独立展示，点击上方「短线接力」核对当日晋级率与梯队。",
+                breadth_note="独立展示，点击上方「市场广度」核对当日 MA20/MA60 与新低新高。",
+                opinion_note="独立舆情不参与温度 H 加权。",
+            ),
+            **res,
+        )
+
     return router

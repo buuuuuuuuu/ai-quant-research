@@ -1,0 +1,35 @@
+.hc-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:14px 0; margin-bottom:14px }
+.hc-kpis > div { display:grid; justify-items:center; align-content:center; gap:4px; padding:4px 10px; border-left:1px solid var(--line-soft); min-width:0; text-align:center }
+.hc-kpis > div:first-child { border-left:0 }
+.hc-kpis span { font-size:12px; color:var(--muted) }
+.hc-kpis strong { font-size:clamp(18px,1.9vw,26px); font-variant-numeric:tabular-nums }
+.hc-kpis small { font-size:11px; color:var(--muted); overflow-wrap:anywhere }
+.hc-chart-card { margin-bottom:15px }
+#hc-chart { margin:10px 12px 8px; min-height:220px }
+#hc-chart .workbench-time-plot { height:180px }
+.hc-band { display:flex; gap:2px; padding:0 12px 12px; overflow-x:auto }
+.hc-band-seg { flex:1; min-width:8px; height:14px; border-radius:3px; border:0; padding:0 !important; cursor:pointer }
+.hc-stage-冰点 { background:#3b82f6; color:#fff }
+.hc-stage-修复 { background:#06b6d4; color:#fff }
+.hc-stage-发酵 { background:#f59e0b; color:#111 }
+.hc-stage-高潮 { background:#ef4444; color:#fff }
+.hc-stage-分歧 { background:#a855f7; color:#fff }
+.hc-stage-退潮 { background:#10b981; color:#fff }
+.hc-stage-观察中 { background:var(--line); color:var(--muted) }
+.hc-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:15px; align-items:start }
+.hc-detail { padding:12px 15px; display:grid; gap:8px; font-size:13px }
+.hc-detail dt { color:var(--muted); font-size:12px }
+.hc-detail dd { margin:2px 0 0; overflow-wrap:anywhere }
+.hc-section { margin-top:15px }
+.hc-tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:650 }
+#hc-status:not(:empty),#hc-error:not(:empty) { margin:8px 0; font-size:13px }
+#hc-error:not(:empty) { color:var(--rise) }
+@media(max-width:960px) {
+  .hc-grid { grid-template-columns:minmax(0,1fr) }
+  .hc-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:12px }
+  .hc-kpis > div:nth-child(3) { border-left:0 }
+}
+@media(max-width:560px) {
+  .hc table { font-size:12px }
+  .hc :is(th,td) { padding:7px 8px }
+}

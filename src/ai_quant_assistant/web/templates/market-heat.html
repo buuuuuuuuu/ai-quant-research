@@ -18,6 +18,7 @@
     <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}">数据质量 →</a>
     <a href="/market/heat/relay{% if demo %}?demo=true{% endif %}">短线接力 →</a>
     <a href="/market/heat/breadth{% if demo %}?demo=true{% endif %}">市场广度 →</a>
+    <a href="/market/heat/cycle{% if demo %}?demo=true{% endif %}">情绪周期 →</a>
     {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat">返回本地行情</a>{% endif %}
     <div>
       <select id="heat-date" aria-label="收盘快照日期" hidden></select>
@@ -69,6 +70,13 @@
     <a href="/market/heat?demo=true">用模拟数据体验评分明细 →</a>
   </section>
   <div id="heat-data" hidden>
+    <div class="heat-summary-line" style="display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center">
+      <strong>情绪研究中心：</strong>
+      <a href="/market/heat/relay{% if demo %}?demo=true{% endif %}">短线接力（连板梯队 / 晋级率）→</a>
+      <a href="/market/heat/breadth{% if demo %}?demo=true{% endif %}">市场广度（MA20 / MA60 / 新高新低）→</a>
+      <a href="/market/heat/cycle{% if demo %}?demo=true{% endif %}">情绪周期（六阶段 cycle-v1）→</a>
+      <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}" style="margin-left:auto">数据质量与归档 →</a>
+    </div>
     <nav id="heat-view-tabs" class="heat-view-tabs" aria-label="市场热度视图">
       <button type="button" data-view="overview" aria-pressed="true">概览</button>
       <button type="button" data-view="boards" aria-pressed="false">板块冷热</button>

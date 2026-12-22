@@ -13,9 +13,9 @@
 <main class="heat hq" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
   <div class="heat-heading">
     <h1>数据质量与归档</h1>
-    <a id="hq-back" href="/market/heat{% if demo %}?demo=true{% endif %}">← 返回市场热度</a>
-    <a href="/market/heat/sources{% if demo %}?demo=true{% endif %}">数据源检查 →</a>
-    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/quality">返回本地数据</a>{% endif %}
+    <a id="hq-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hq-sources-link" href="/market/heat/sources{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据源检查 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/quality{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
     <div>
       <label class="hq-range-label">统计窗口
         <select id="hq-days" aria-label="统计天数">
@@ -24,7 +24,11 @@
           <option value="90">近 90 日</option>
         </select>
       </label>
-      {% if not demo %}<button type="button" id="hq-drill" class="primary-button">隔离恢复校验</button>{% endif %}
+      {% if not demo %}
+      <button type="button" id="hq-retry">缺项重试</button>
+      <button type="button" id="hq-backup">创建备份</button>
+      <button type="button" id="hq-drill" class="primary-button">隔离恢复校验</button>
+      {% endif %}
     </div>
   </div>
   <p id="hq-status" role="status"></p>
@@ -33,6 +37,11 @@
   <section class="zt-box hq-kpis" id="hq-kpis" aria-label="归档完整率概览"></section>
   <p id="hq-note" class="heat-summary-line" hidden></p>
 
+  <section class="zt-box hq-section" id="hq-by-source-card">
+    <header><h2>按来源完整率（仅计已启用且到期交易日）</h2><span class="heat-muted">未启用或日历未知不计假比例</span></header>
+    <div id="hq-by-source" class="heat-scroll"></div>
+  </section>
+
   <div class="hq-grid">
     <section class="zt-box">
       <header><h2>按日期归档明细</h2><span id="hq-row-count" class="heat-muted"></span></header>
@@ -40,12 +49,17 @@
     </section>
     <section class="zt-box" id="hq-detail-card">
       <header><h2>当日证据与缺项</h2><span id="hq-detail-date" class="heat-muted">点击左侧日期查看</span></header>
-      <div id="hq-detail-body"><p class="heat-note">选择日期可查看缺失字段、失败原因、可否补采及相关任务。</p></div>
+      <div id="hq-detail-body"><p class="heat-note">选择日期可查看时间口径、缺失字段、冲突证据、失败原因与可否补采。</p></div>
     </section>
   </div>
 
+  <section class="zt-box hq-section" id="hq-failures-card" hidden>
+    <header><h2>归档写入失败记录</h2><span class="heat-muted">失败不静默吞没，可点击「缺项重试」修复</span></header>
+    <div id="hq-failures" class="heat-scroll"></div>
+  </section>
+
   <section class="zt-box hq-section">
-    <header><h2>数据源状态与候选备用</h2><a href="/market/heat/sources{% if demo %}?demo=true{% endif %}">前往来源检查 →</a></header>
+    <header><h2>数据源状态与候选备用</h2><a id="hq-sources-link2" href="/market/heat/sources{% if demo %}?demo=true{% endif %}">前往来源检查 →</a></header>
     <div id="hq-sources" class="heat-scroll"></div>
   </section>
 
@@ -55,12 +69,12 @@
   </section>
 
   <section class="zt-box hq-section">
-    <header><h2>可配置调度模板（北京时间 · 默认关闭）</h2><span class="heat-muted">不改动用户现有定时计划</span></header>
+    <header><h2>可配置归档调度（北京时间 · 默认关闭）</h2><span class="heat-muted">独立保存，不改动用户既有每日同步计划</span></header>
     <div id="hq-templates" class="heat-scroll"></div>
   </section>
 
   <section class="zt-box hq-section" id="hq-drill-card" hidden>
-    <header><h2>隔离恢复校验结果</h2><span id="hq-drill-badge" class="heat-badge"></span></header>
+    <header><h2>备份 / 隔离恢复校验结果</h2><span id="hq-drill-badge" class="heat-badge"></span></header>
     <div id="hq-drill-body"></div>
   </section>
 </main>

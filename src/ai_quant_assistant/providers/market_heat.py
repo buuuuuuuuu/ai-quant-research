@@ -444,6 +444,7 @@ class HeatFeed:
                 trade_status="trading",
                 is_st=("ST" in name.upper()),
                 industry=sector if isinstance(sector, str) and sector not in ("-", "--") else "",
+                quote_time=stamp.isoformat(timespec="seconds"),
             )
         if len(stocks) < 1000 or len(stocks) < 0.9 * len(rows):
             raise FeedError("当日有效股票不足全表的 90% 或少于 1,000 家，保留旧快照。")
@@ -537,6 +538,9 @@ class HeatFeed:
                 if members:
                     extra_members[code] = members
 
+        fetched_at = datetime.now(SHANGHAI).isoformat(timespec="seconds")
+        quote_times = [s["quote_time"] for s in stocks.values() if s.get("quote_time")]
+        market_time = max(quote_times) if quote_times else None
         return dict(
             date=self.day,
             source="，".join(f"{label}取自{src}" for label, src in sources.items()),
@@ -550,6 +554,9 @@ class HeatFeed:
             yesterday_zt=yesterday_zt,
             ranks=ranks,
             rank_time=rank_time,
+            market_time=market_time,
+            fetched_at=fetched_at,
+            available_at=fetched_at,
             concepts=concepts,
             board_quotes=board_quotes,
             extra_members=extra_members,

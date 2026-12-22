@@ -27,6 +27,7 @@ from ai_quant_assistant.research.market_sentiment import (
     pick_extra_concepts,
 )
 from ai_quant_assistant.storage.heat_archive import HeatArchiveStore
+from ai_quant_assistant.storage.heat_schedule import HeatScheduleStore
 from ai_quant_assistant.storage.locks import InterProcessFileLock
 
 SUMMARY = ("key", "kind", "name", "score", "weight", "amount", "change", "excess", "up", "count")
@@ -379,6 +380,8 @@ class HeatStore:
         self.sentiment = SentimentStore(cache)
         self.attention = AttentionStore(cache)
         self.archive = HeatArchiveStore(cache)
+        self.schedules = HeatScheduleStore(cache)
+        self.last_archive_result: dict | None = None
         self.forum_lock = InterProcessFileLock(
             cache / "market-opinion-v1" / ".forum", description="股吧抽样正在进行"
         )
@@ -461,6 +464,119 @@ class HeatStore:
             _atomic_write(path.parent, path, [dict(day=day, status=status)], b"opinion", result)
             return result
 
+    def _snapshot_from_local(self, day: str) -> dict:
+        """Build a repair snapshot from existing local heat + sentiment snapshots (no network)."""
+        meta, rows = self.rows(day)
+        stocks = {}
+        for r in rows:
+            if r["kind"] == "stock":
+                stocks[r["key"]] = dict(
+                    name=r["name"],
+                    change=r["change"],
+                    amount=r["amount"],
+                    trade_status="trading",
+                    is_st=("ST" in str(r["name"] or "").upper()),
+                )
+        up = up_meta = down = dt_meta = zb = yzt = None
+        warnings = list(meta.get("warnings") or [])
+        if self.sentiment.path(day).exists():
+            _, srow = self.sentiment.read(day)
+            raw_um = srow.get("up_meta")
+            if raw_um is not None:
+                up_meta = raw_um
+                up = {c: v["lbc"] for c, v in raw_um.items() if v.get("lbc")}
+            raw_zb = srow.get("zb")
+            if raw_zb is not None:
+                zb = raw_zb
+            raw_dn = srow.get("down_codes")
+            if raw_dn is not None:
+                down = {c: 1 for c in raw_dn}
+                dt_meta = {c: {} for c in raw_dn}
+        return dict(
+            date=day,
+            source=meta.get("source", "本地快照修复"),
+            benchmark=meta.get("benchmark"),
+            stocks=stocks,
+            up=up,
+            up_meta=up_meta,
+            down=down,
+            dt_meta=dt_meta,
+            zb=zb,
+            yesterday_zt=yzt,
+            fetched_at=meta.get("observed") or datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            warnings=warnings,
+        )
+
+    def repair_archive(
+        self,
+        day: str,
+        report=None,
+        *,
+        snapshot_override: dict | None = None,
+        allow_network_missing: bool = False,
+    ) -> dict:
+        """Repair missing or partial archive for `day` without overwriting complete versions."""
+        existing = self.archive.read_meta(day, "close")
+        if existing and existing.get("status") == "complete":
+            return {"status": "complete", "version": existing.get("version"), "repaired": False}
+        if snapshot_override is not None:
+            snapshot = snapshot_override
+        elif self.path(day).exists():
+            snapshot = self._snapshot_from_local(day)
+        else:
+            raise ValueError(f"{day} 既无主快照也无补采数据，无法修复归档")
+
+        if (
+            allow_network_missing
+            and snapshot.get("date") == datetime.now(SHANGHAI).date().isoformat()
+        ):
+            feed = HeatFeed()
+            for key, label, fn in (
+                ("up", "涨停池", lambda: feed.zt_detail()),
+                ("down", "跌停池", lambda: feed.dt_detail()),
+                ("zb", "炸板池", lambda: feed.zb_pool()),
+                ("yesterday_zt", "昨日涨停池", lambda: feed.yesterday_zt_pool()),
+            ):
+                if snapshot.get(key) is not None:
+                    continue
+                if report:
+                    report(f"补采缺失{label}")
+                try:
+                    val = fn()
+                    if key == "up":
+                        snapshot["up"], snapshot["up_meta"] = val
+                    elif key == "down":
+                        snapshot["down"], snapshot["dt_meta"] = val
+                    else:
+                        snapshot[key] = val
+                except FEED_ERRORS as exc:
+                    snapshot.setdefault("warnings", []).append(f"补采{label}失败（{_reason(exc)}）")
+            snapshot["fetched_at"] = datetime.now(SHANGHAI).isoformat(timespec="seconds")
+            snapshot["available_at"] = snapshot["fetched_at"]
+
+        try:
+            meta = self.archive.save_close(snapshot)
+            self.last_archive_result = {
+                "date": day,
+                "status": meta["status"],
+                "version": meta["version"],
+                "error": None,
+                "missing_fields": meta.get("missing_fields") or [],
+                "conflict_count": meta.get("conflict_count", 0),
+                "repaired": True,
+            }
+            return self.last_archive_result
+        except Exception as exc:
+            self.archive.record_failure(day, str(exc), channel="close", stage="repair")
+            self.last_archive_result = {
+                "date": day,
+                "status": "failed",
+                "version": None,
+                "error": str(exc),
+                "repaired": False,
+            }
+            return self.last_archive_result
+
     def refresh(self, report):
         with self.lock.hold(timeout_seconds=0):
             feed = HeatFeed()
@@ -470,6 +586,20 @@ class HeatStore:
                 if datetime.now(SHANGHAI).date().isoformat() != feed.day:
                     raise ValueError("采集跨日，请在收盘后重试。")
                 self.save(snapshot)
+            else:
+                # Even when main snapshot already exists, repair missing or partial archive!
+                arch_meta = self.archive.read_meta(feed.day, "close")
+                if not arch_meta or arch_meta.get("status") != "complete":
+                    report("检测到归档缺失或不完整，尝试修复当日归档")
+                    self.repair_archive(feed.day, report, allow_network_missing=True)
+                else:
+                    self.last_archive_result = {
+                        "date": feed.day,
+                        "status": arch_meta["status"],
+                        "version": arch_meta["version"],
+                        "error": None,
+                        "repaired": False,
+                    }
             try:
                 self.attention.refresh(self, feed.day, report)
             except Exception:
@@ -492,10 +622,13 @@ class HeatStore:
             )
             past.append({r["key"]: r for r in prior.to_pylist()})
         result = compute(snapshot, past)
+        observed = snapshot.get("fetched_at") or datetime.now(SHANGHAI).isoformat(
+            timespec="seconds"
+        )
         metadata = dict(
             date=day,
             source=snapshot.get("source", "东方财富"),
-            observed=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            observed=observed,
             count=snapshot["count"],
             warnings=snapshot["warnings"],
             benchmark=snapshot["benchmark"],
@@ -515,9 +648,27 @@ class HeatStore:
         self.boards.save(snapshot, detail_keys=detail_keys)
         self.sentiment.save(snapshot)
         try:
-            self.archive.save_close(snapshot)
-        except Exception:
+            meta = self.archive.save_close(snapshot, fetched_at=observed)
+            self.last_archive_result = {
+                "date": day,
+                "status": meta["status"],
+                "version": meta["version"],
+                "error": None,
+                "missing_fields": meta.get("missing_fields") or [],
+                "conflict_count": meta.get("conflict_count", 0),
+                "repaired": False,
+            }
+        except Exception as exc:
             logging.getLogger(__name__).exception("Heat archive write failed for %s", day)
+            self.archive.record_failure(day, str(exc), channel="close", stage="save")
+            self.last_archive_result = {
+                "date": day,
+                "status": "failed",
+                "version": None,
+                "error": str(exc),
+                "repaired": False,
+            }
+        return self.last_archive_result
 
     def rows(self, day):
         path = self.path(day)

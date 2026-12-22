@@ -72,6 +72,22 @@ def test_cycle_transitions_under_20_counts_only():
     assert all(c["rate"] is None for c in ice["cells"])
 
 
+def test_cycle_halts_when_calendar_unverified():
+    obs = [{"date": f"2026-12-{d:02d}", "score": 15.0} for d in range(1, 15)]
+    res = compute_cycle(obs, calendar_verified=False)
+    assert res["calendar_verified"] is False
+    assert all(
+        r["stage"] == "观察中" and not r["confirmed"] and r["temp_h"] is None for r in res["rows"]
+    )
+    assert all("暂停" in r["display_label"] for r in res["rows"])
+    assert res["transitions"]["total_pairs"] == 0
+
+    # Explicit calendar_gap resets warm-up buffer even when calendar_verified is True.
+    gap_obs = obs[:8] + [{"date": "2026-12-10", "score": 15.0, "calendar_gap": True}] + obs[9:]
+    gres = compute_cycle(gap_obs, calendar_verified=True)
+    assert gres["rows"][8]["stage"] == "观察中" and gres["rows"][8]["confirmed"] is False
+
+
 def test_cycle_api_demo_covers_all_six_stages_and_auth(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     monkeypatch.setattr(HeatFeed, "request", lambda *a, **kw: pytest.fail("read triggered network"))
@@ -83,8 +99,25 @@ def test_cycle_api_demo_covers_all_six_stages_and_auth(tmp_path, monkeypatch):
         assert {"冰点", "修复", "发酵", "高潮", "分歧", "退潮"} <= stages_seen
         assert any(r["missing_reason"] for r in data["rows"])
 
+        # P1-5: Switching to an earlier historical date truncates rows, transitions, and evidence!
+        cut_day = data["dates"][20]
+        cut = client.get(f"/api/v1/market-heat/cycle?demo=true&day={cut_day}").json()
+        assert cut["cutoff"] == cut_day
+        assert all(r["date"] <= cut_day for r in cut["rows"])
+        assert cut["transitions"]["end_date"] is None or cut["transitions"]["end_date"] <= cut_day
+        assert cut["evidence"]["date"] == cut_day
+
+        # Hub real-metric summary strip endpoint.
+        summ = client.get("/api/v1/market-heat/summary?demo=true").json()
+        assert summ["demo"] is True
+        assert "relay" in summ and "breadth" in summ and "cycle" in summ and "quality" in summ
+        assert summ["breadth"]["ma20_rate"] is not None
+        assert summ["quality"]["completeness_rate"] is not None
+
         empty = client.get("/api/v1/market-heat/cycle").json()
-        assert empty["rows"] == [] and empty["current"] is None
+        assert (
+            empty["rows"] == [] and empty["current"] is None and empty["calendar_verified"] is False
+        )
 
     from test_platform_operations import _settings as auth_settings
 
@@ -92,3 +125,4 @@ def test_cycle_api_demo_covers_all_six_stages_and_auth(tmp_path, monkeypatch):
     with TestClient(create_app(sec)) as c:
         assert c.get("/market/heat/cycle", follow_redirects=False).status_code == 303
         assert c.get("/api/v1/market-heat/cycle").status_code == 401
+        assert c.get("/api/v1/market-heat/summary").status_code == 401

@@ -12,13 +12,9 @@
 <main class="heat" data-demo="{{ '1' if demo else '0' }}">
   <div class="heat-heading">
     <h1>市场热度中心</h1>
-    <a href="/market/heat/behavior{% if demo %}?demo=true{% endif %}">投资者行为 →</a>
-    <a href="/research/market-sentiment{% if demo %}?demo=true{% endif %}">情绪研究 →</a>
-    <a href="/market/heat/sources{% if demo %}?demo=true{% endif %}">数据源检查 →</a>
-    <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}">数据质量 →</a>
-    <a href="/market/heat/relay{% if demo %}?demo=true{% endif %}">短线接力 →</a>
-    <a href="/market/heat/breadth{% if demo %}?demo=true{% endif %}">市场广度 →</a>
-    <a href="/market/heat/cycle{% if demo %}?demo=true{% endif %}">情绪周期 →</a>
+    <a id="heat-behavior-link" href="/market/heat/behavior{% if demo %}?demo=true{% endif %}">投资者行为 →</a>
+    <a id="heat-study-link" href="/research/market-sentiment{% if demo %}?demo=true{% endif %}">情绪研究 →</a>
+    <a id="heat-sources-link" href="/market/heat/sources{% if demo %}?demo=true{% endif %}">数据源检查 →</a>
     {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat">返回本地行情</a>{% endif %}
     <div>
       <select id="heat-date" aria-label="收盘快照日期" hidden></select>
@@ -70,13 +66,20 @@
     <a href="/market/heat?demo=true">用模拟数据体验评分明细 →</a>
   </section>
   <div id="heat-data" hidden>
-    <div class="heat-summary-line" style="display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center">
-      <strong>情绪研究中心：</strong>
-      <a href="/market/heat/relay{% if demo %}?demo=true{% endif %}">短线接力（连板梯队 / 晋级率）→</a>
-      <a href="/market/heat/breadth{% if demo %}?demo=true{% endif %}">市场广度（MA20 / MA60 / 新高新低）→</a>
-      <a href="/market/heat/cycle{% if demo %}?demo=true{% endif %}">情绪周期（六阶段 cycle-v1）→</a>
-      <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}" style="margin-left:auto">数据质量与归档 →</a>
-    </div>
+    <section id="heat-research-strip" class="zt-box" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;padding:10px 14px;margin-bottom:12px" aria-label="短线接力、市场广度、情绪周期与数据质量摘要">
+      <a id="heat-card-relay" href="/market/heat/relay{% if demo %}?demo=true{% endif %}" style="display:flex;flex-direction:column;gap:2px;text-decoration:none;color:inherit">
+        <span class="heat-muted">短线接力 →</span><strong id="heat-sum-relay">—</strong><small id="heat-sum-relay-sub" class="heat-muted">加载中…</small>
+      </a>
+      <a id="heat-card-breadth" href="/market/heat/breadth{% if demo %}?demo=true{% endif %}" style="display:flex;flex-direction:column;gap:2px;text-decoration:none;color:inherit">
+        <span class="heat-muted">市场广度 →</span><strong id="heat-sum-breadth">—</strong><small id="heat-sum-breadth-sub" class="heat-muted">加载中…</small>
+      </a>
+      <a id="heat-card-cycle" href="/market/heat/cycle{% if demo %}?demo=true{% endif %}" style="display:flex;flex-direction:column;gap:2px;text-decoration:none;color:inherit">
+        <span class="heat-muted">情绪周期 →</span><strong id="heat-sum-cycle">—</strong><small id="heat-sum-cycle-sub" class="heat-muted">加载中…</small>
+      </a>
+      <a id="heat-card-quality" href="/market/heat/quality{% if demo %}?demo=true{% endif %}" style="display:flex;flex-direction:column;gap:2px;text-decoration:none;color:inherit">
+        <span class="heat-muted">数据质量 →</span><strong id="heat-sum-quality">—</strong><small id="heat-sum-quality-sub" class="heat-muted">加载中…</small>
+      </a>
+    </section>
     <nav id="heat-view-tabs" class="heat-view-tabs" aria-label="市场热度视图">
       <button type="button" data-view="overview" aria-pressed="true">概览</button>
       <button type="button" data-view="boards" aria-pressed="false">板块冷热</button>

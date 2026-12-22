@@ -13,8 +13,24 @@
     return `较昨日${diff > 0 ? "上升" : "下降"} ${Math.abs(diff).toFixed(1)} 个百分点`;
   };
   const tone = n => n > 0 ? "up" : n < 0 ? "down" : "";
+  const PAGE_SIZE = 30;
 
-  let payload = null, range = 30, fateFilter = "", rungFilter = null, rev = 0, chart = null;
+  let payload = null, range = 30, fateFilter = "", rungFilter = null, rev = 0;
+  let fateShown = PAGE_SIZE;
+  const expandedRungs = new Set();
+
+  function linkUrl(path, day) {
+    const q = new URLSearchParams();
+    if (demo) q.set("demo", "true");
+    if (day) q.set("day", day);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  }
+
+  function syncLinks(day) {
+    if ($("back")) $("back").href = linkUrl("/market/heat", day);
+    if ($("quality-link")) $("quality-link").href = linkUrl("/market/heat/quality", day);
+  }
 
   async function api(params={}) {
     const q = new URLSearchParams(params);
@@ -48,6 +64,16 @@
     ).join("");
   }
 
+  function renderConflicts(d) {
+    const items = d.conflict_evidence || [];
+    $("conflicts-card").hidden = !items.length;
+    if (!items.length) return;
+    $("conflicts-count").textContent = `${items.length} 条冲突`;
+    $("conflicts").innerHTML = `<table><thead><tr><th>日期</th><th>股票</th><th>冲突标记</th></tr></thead><tbody>` +
+      items.map(c => `<tr><td>${esc(c.day)}</td><td>${esc(c.name)} <small class="heat-muted">${esc(c.code)}</small></td><td>${esc((c.flags||[]).join("、"))}</td></tr>`).join("") +
+      `</tbody></table>`;
+  }
+
   function renderLadder(d) {
     $("height-badge").textContent = d.max_height != null ? `最高 ${d.max_height} 板` : "缺失";
     if (!d.ladder?.length) {
@@ -58,9 +84,11 @@
       if (rung.gap) {
         return `<div class="hr-rung gap"><div class="hr-rung-head"><strong>${esc(rung.label)}</strong><span>断层（0 只）</span></div></div>`;
       }
-      const chips = rung.stocks.slice(0, 12).map(s =>
-        `<span class="hr-chip${s.tag==="晋级"?" up":""}" title="${esc(s.code)} ${esc(s.tag)}">${esc(s.name)} ${esc(s.fbt ? s.fbt.slice(0,5) : "")}</span>`
-      ).join("") + (rung.stocks.length > 12 ? `<span class="hr-chip">+${rung.stocks.length - 12}</span>` : "");
+      const open = expandedRungs.has(rung.height);
+      const shown = open ? rung.stocks : rung.stocks.slice(0, 12);
+      const chips = shown.map(s =>
+        `<span class="hr-chip${s.tag==="晋级"?" up":""}" title="${esc(s.code)} ${esc(s.tag)}">${esc(s.name)} ${esc(s.fbt ? s.fbt.slice(0,5) : "")}${s.tag==="口径冲突"?" ⚠":""}</span>`
+      ).join("") + (!open && rung.stocks.length > 12 ? `<button type="button" class="hr-chip hr-more-btn" data-expand-rung="${rung.height}">展开剩余 ${rung.stocks.length - 12} 只</button>` : "");
       return `<div class="hr-rung"><div class="hr-rung-head"><button type="button" class="hr-rung-btn" data-rung="${rung.height}" aria-pressed="${rungFilter===rung.height}">${esc(rung.label)} · ${rung.count} 只</button><span class="heat-muted">${rung.height===1?"首板/新进":"连板"}</span></div><div class="hr-chips">${chips}</div></div>`;
     }).join("");
   }
@@ -77,11 +105,16 @@
     if (rungFilter != null) rows = rows.filter(r => r.prev_lbc === rungFilter);
     if (!rows.length) {
       $("fates").innerHTML = '<p class="heat-note">当前筛选条件下无记录。</p>';
+      $("fates-pager").innerHTML = "";
       return;
     }
+    const visible = rows.slice(0, fateShown);
     $("fates").innerHTML = `<table><thead><tr><th>股票</th><th>昨板</th><th>今日去向</th><th>今日涨跌</th></tr></thead><tbody>` +
-      rows.slice(0, 80).map(r => `<tr><td>${esc(r.name)} <small class="heat-muted">${esc(r.code)}</small></td><td>${r.prev_lbc}板</td><td>${esc(r.fate)}${r.conflict?" ⚠":""}</td><td class="${tone(r.change)}">${pct(r.change)}</td></tr>`).join("") +
+      visible.map(r => `<tr><td>${esc(r.name)} <small class="heat-muted">${esc(r.code)}</small></td><td>${r.prev_lbc}板</td><td>${esc(r.fate)}${r.conflict?" ⚠":""}</td><td class="${tone(r.change)}">${pct(r.change)}</td></tr>`).join("") +
       `</tbody></table>`;
+    $("fates-pager").innerHTML = rows.length > visible.length
+      ? `<span class="heat-muted">已显示 ${visible.length}/${rows.length} 条</span> <button type="button" data-more="page">加载更多</button> <button type="button" data-more="all">展开全部</button>`
+      : `<span class="heat-muted">已全部显示（共 ${rows.length} 条）</span>`;
   }
 
   function renderGroups(d) {
@@ -120,7 +153,7 @@
       $("chart").innerHTML = '<p class="heat-note">暂无足够的接力历史序列。</p>';
       return;
     }
-    chart = window.WorkbenchCharts.draw(
+    window.WorkbenchCharts.draw(
       $("chart"), rows, "date",
       [
         {key:"one_to_two", label:"一进二 %", color:"#dc394a", format:fmt},
@@ -138,6 +171,7 @@
       const res = await api(day ? {day, days:90} : {days:90});
       if (ticket !== rev) return;
       payload = res;
+      fateShown = PAGE_SIZE;
       $("status").textContent = "";
       if (res.dates?.length) {
         $("date").hidden = false;
@@ -146,10 +180,12 @@
       } else {
         $("date").hidden = true;
       }
+      syncLinks(res.date || day || "");
       const prevPt = res.history?.length >= 2 ? res.history[res.history.length - 2] : null;
       $("note").hidden = !res.note;
       $("note").textContent = res.note || "";
       renderKpis(res, prevPt);
+      renderConflicts(res);
       renderLadder(res);
       renderFates(res);
       renderGroups(res);
@@ -163,16 +199,23 @@
     }
   }
 
-  $("date").onchange = () => { rungFilter = null; fateFilter = ""; load($("date").value); };
+  $("date").onchange = () => { rungFilter = null; fateFilter = ""; expandedRungs.clear(); load($("date").value); };
   $("range").onclick = e => {
     const b = e.target.closest("[data-range]");
     if (b && payload) { range = +b.dataset.range; drawChart(payload.history); }
   };
   $("ladder").onclick = e => {
+    const exp = e.target.closest("[data-expand-rung]");
+    if (exp && payload) {
+      expandedRungs.add(+exp.dataset.expandRung);
+      renderLadder(payload);
+      return;
+    }
     const b = e.target.closest("[data-rung]");
     if (b && payload) {
       const h = +b.dataset.rung;
       rungFilter = rungFilter === h ? null : h;
+      fateShown = PAGE_SIZE;
       renderLadder(payload);
       renderFates(payload);
     }
@@ -181,8 +224,16 @@
     const b = e.target.closest("[data-fate]");
     if (b && payload) {
       fateFilter = b.dataset.fate;
+      fateShown = PAGE_SIZE;
       renderFates(payload);
     }
+  };
+  $("fates-pager").onclick = e => {
+    const b = e.target.closest("[data-more]");
+    if (!b || !payload) return;
+    if (b.dataset.more === "all") fateShown = (payload.fates || []).length;
+    else fateShown += PAGE_SIZE;
+    renderFates(payload);
   };
   load(root.dataset.day || "");
 })();

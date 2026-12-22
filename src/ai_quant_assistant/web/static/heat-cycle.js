@@ -8,6 +8,21 @@
 
   let payload = null, range = 30, selectedDay = root.dataset.day || "", rev = 0;
 
+  function linkUrl(path, day) {
+    const q = new URLSearchParams();
+    if (demo) q.set("demo", "true");
+    if (day) q.set("day", day);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  }
+
+  function syncLinks(day) {
+    if ($("back")) $("back").href = linkUrl("/market/heat", day);
+    if ($("relay-link")) $("relay-link").href = linkUrl("/market/heat/relay", day);
+    if ($("breadth-link")) $("breadth-link").href = linkUrl("/market/heat/breadth", day);
+    if ($("quality-link")) $("quality-link").href = linkUrl("/market/heat/quality", day);
+  }
+
   async function api(params={}) {
     const q = new URLSearchParams(params);
     if (demo) q.set("demo", "true");
@@ -18,15 +33,14 @@
     return json;
   }
 
-  function renderDay(day) {
-    const rows = payload?.rows || [];
-    const cur = rows.find(r => r.date === day) || payload?.current;
+  function renderDay(cur) {
     if (!cur) {
       $("kpis").innerHTML = '<div><span>当前阶段</span><strong>—</strong><small>暂无数据</small></div>';
       $("detail").innerHTML = '<p class="heat-note">暂无可用交易日记录。</p>';
       return;
     }
     selectedDay = cur.date;
+    syncLinks(selectedDay);
     if ($("date").options.length) $("date").value = cur.date;
     const cards = [
       ["当前阶段", cur.display_label || cur.stage, cur.confirmed ? "已确认" : (cur.candidate_progress ? `候选 ${cur.candidate_progress}` : "预热/缺口")],
@@ -42,7 +56,7 @@
     $("detail").innerHTML = `<dl>
       <div><dt>阶段状态</dt><dd><span class="hc-tag hc-stage-${esc(cur.stage)}">${esc(cur.display_label || cur.stage)}</span></dd></div>
       <div><dt>触发原因</dt><dd>${esc(cur.reason)}</dd></div>
-      <div><dt>近 6 个连续交易日输入 S</dt><dd>${(cur.inputs || []).map(v => v == null ? "缺" : fmt(v)).join(" → ")}</dd></div>
+      <div><dt>近 6 个连续交易日输入 S</dt><dd>${(cur.inputs || []).length ? (cur.inputs || []).map(v => v == null ? "缺" : fmt(v)).join(" → ") : "—"}</dd></div>
       <div><dt>缺失说明</dt><dd>${esc(cur.missing_reason || "无")}</dd></div>
     </dl>`;
   }
@@ -61,7 +75,7 @@
         {key:"temp_h", label:"温度 H（3日均）", color:"#dc394a", format:fmt},
         {key:"score", label:"赚钱效应 S", color:"#377aff", format:fmt},
       ],
-      {title:"温度 H 与赚钱效应 S", axisFormatter:fmt, resetOnEscape:true, onSelect:d=>renderDay(d)}
+      {title:"温度 H 与赚钱效应 S", axisFormatter:fmt, resetOnEscape:true, onSelect:d=>load(d)}
     );
     $("band").innerHTML = rows.map(r =>
       `<button type="button" class="hc-band-seg hc-stage-${esc(r.stage)}" data-pick="${esc(r.date)}" title="${esc(r.date)} · ${esc(r.display_label||r.stage)} (H=${fmt(r.temp_h)}, D=${sfmt(r.momentum_d)})" aria-label="${esc(r.date)} ${esc(r.stage)}"></button>`
@@ -71,7 +85,9 @@
   function renderMatrixAndRules(d) {
     const tr = d.transitions || {};
     $("ver").textContent = d.rule_version || "cycle-v1";
-    $("trans-meta").textContent = tr.total_pairs ? `${tr.start_date} ~ ${tr.end_date} · 共 ${tr.total_pairs} 对` : "暂无有效相邻已确认对";
+    $("trans-meta").textContent = tr.total_pairs
+      ? `统计截止 ${d.cutoff || tr.end_date} · ${tr.start_date} ~ ${tr.end_date} · 共 ${tr.total_pairs} 对`
+      : `统计截止 ${d.cutoff || "—"} · 暂无有效相邻已确认对`;
     $("trans-note").textContent = tr.note || "";
     const stages = d.stages || [];
     const header = `<tr><th>来源 \\ 次日</th>${stages.map(s => `<th>${esc(s)}</th>`).join("")}<th>样本对数</th></tr>`;
@@ -87,6 +103,7 @@
       `</tbody></table>`;
 
     const ev = d.evidence || {};
+    if ($("ev-date")) $("ev-date").textContent = ev.date ? `截至 ${ev.date} · 仅供参考` : "仅供参考";
     $("evidence").innerHTML = `<dl>
       <div><dt>短线接力（一进二）</dt><dd>${esc(ev.relay_note || "请前往短线接力页核对")}</dd></div>
       <div><dt>市场广度（MA20 占比）</dt><dd>${esc(ev.breadth_note || "请前往市场广度页核对")}</dd></div>
@@ -94,25 +111,28 @@
     </dl>`;
   }
 
-  async function load() {
+  async function load(targetDay="") {
     const ticket = ++rev;
     $("error").textContent = "";
     $("status").textContent = "读取情绪周期…";
     try {
-      const res = await api(selectedDay ? {day: selectedDay} : {});
+      const res = await api(targetDay ? {day: targetDay} : {});
       if (ticket !== rev) return;
       payload = res;
       $("status").textContent = "";
       $("note").hidden = !res.note;
       $("note").textContent = res.note || "";
-      const dates = (res.rows || []).map(r => r.date);
+      const dates = res.dates?.length ? res.dates : (res.rows || []).map(r => r.date);
       if (dates.length) {
         $("date").hidden = false;
         $("date").replaceChildren(...dates.slice().reverse().map(d => new Option(d, d)));
+        $("date").value = res.cutoff || res.current?.date || dates[dates.length - 1];
+      } else {
+        $("date").hidden = true;
       }
       renderChartAndBand();
       renderMatrixAndRules(res);
-      renderDay(selectedDay || res.current?.date || "");
+      renderDay(res.current);
     } catch (e) {
       if (ticket === rev) {
         $("status").textContent = "";
@@ -121,14 +141,14 @@
     }
   }
 
-  $("date").onchange = () => renderDay($("date").value);
+  $("date").onchange = () => load($("date").value);
   $("band").onclick = e => {
     const b = e.target.closest("[data-pick]");
-    if (b) renderDay(b.dataset.pick);
+    if (b) load(b.dataset.pick);
   };
   $("range").onclick = e => {
     const b = e.target.closest("[data-range]");
     if (b && payload) { range = +b.dataset.range; renderChartAndBand(); }
   };
-  load();
+  load(selectedDay);
 })();

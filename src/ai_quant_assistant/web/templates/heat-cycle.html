@@ -13,10 +13,11 @@
 <main class="heat hc" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
   <div class="heat-heading">
     <h1>六阶段情绪周期</h1>
-    <a href="/market/heat{% if demo %}?demo=true{% endif %}">← 返回市场热度</a>
-    <a href="/market/heat/relay{% if demo %}?demo=true{% endif %}">短线接力 →</a>
-    <a href="/market/heat/breadth{% if demo %}?demo=true{% endif %}">市场广度 →</a>
-    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/cycle">返回本地数据</a>{% endif %}
+    <a id="hc-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hc-relay-link" href="/market/heat/relay{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">短线接力 →</a>
+    <a id="hc-breadth-link" href="/market/heat/breadth{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">市场广度 →</a>
+    <a id="hc-quality-link" href="/market/heat/quality{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/cycle{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
     <div>
       <select id="hc-date" aria-label="交易日" hidden></select>
       <div id="hc-range" class="heat-tabs">
@@ -35,7 +36,7 @@
   <section class="zt-box hc-chart-card">
     <header>
       <h2>温度 H 与赚钱效应 S（规则 <span id="hc-ver">cycle-v1</span>）</h2>
-      <span class="heat-muted">切换窗口不改变已确认阶段 · Esc 退出</span>
+      <span class="heat-muted">切换历史日期同步截断走势与转移矩阵 · Esc 退出</span>
     </header>
     <div id="hc-chart" class="workbench-time-chart"></div>
     <div id="hc-band" class="hc-band" aria-label="近期阶段色带"></div>
@@ -47,7 +48,7 @@
       <div id="hc-detail" class="hc-detail"></div>
     </section>
     <section class="zt-box">
-      <header><h2>同期独立证据（不参与温度加权）</h2><span class="heat-muted">仅供参考</span></header>
+      <header><h2>同期独立证据（不参与温度加权）</h2><span id="hc-ev-date" class="heat-muted">仅供参考</span></header>
       <div id="hc-evidence" class="hc-detail"></div>
     </section>
   </div>

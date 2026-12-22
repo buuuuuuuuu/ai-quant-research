@@ -13,9 +13,9 @@
 <main class="heat hb" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
   <div class="heat-heading">
     <h1>市场广度</h1>
-    <a href="/market/heat{% if demo %}?demo=true{% endif %}">← 返回市场热度</a>
-    <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}">数据质量 →</a>
-    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/breadth">返回本地数据</a>{% endif %}
+    <a id="hb-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hb-quality-link" href="/market/heat/quality{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/breadth{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
     <div>
       <select id="hb-date" aria-label="交易日" hidden></select>
       <div id="hb-range" class="heat-tabs">
@@ -50,13 +50,21 @@
     <section class="zt-box">
       <header><h2>行业等权上涨占比</h2><span id="hb-ind-badge" class="heat-muted"></span></header>
       <div id="hb-industries" class="heat-scroll"></div>
+      <div id="hb-ind-pager" class="heat-pager"></div>
     </section>
     <section class="zt-box">
       <header>
-        <h2>历史覆盖与补齐计划（只读预览）</h2>
+        <h2>历史覆盖与补齐计划</h2>
         <span class="heat-badge">不自动下载</span>
       </header>
       <div id="hb-plan" class="hb-plan-body"></div>
+      {% if not demo %}
+      <div class="hb-plan-actions">
+        <label>每批 <input type="number" id="hb-batch-size" min="10" max="200" step="10" value="50"> 只</label>
+        <button type="button" id="hb-backfill-btn">确认分批补齐计划</button>
+      </div>
+      <p id="hb-backfill-msg" role="status" class="heat-note"></p>
+      {% endif %}
     </section>
   </div>
 
@@ -72,6 +80,7 @@
     </header>
     <p id="hb-scope" class="heat-note"></p>
     <div id="hb-samples" class="heat-scroll"></div>
+    <div id="hb-samples-pager" class="heat-pager"></div>
   </section>
 </main>
 {% include "workbench-chart-assets.html" %}

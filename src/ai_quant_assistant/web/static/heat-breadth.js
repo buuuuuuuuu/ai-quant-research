@@ -12,13 +12,29 @@
     return `较昨日${diff > 0 ? "上升" : "下降"} ${Math.abs(diff).toFixed(1)} 个百分点`;
   };
   const tone = n => n > 0 ? "up" : n < 0 ? "down" : "";
+  const SAMPLE_PAGE = 50;
+  const IND_PAGE = 20;
 
   let payload = null, range = 30, sampleFilter = "all", rev = 0;
+  let sampleShown = SAMPLE_PAGE, indShown = IND_PAGE;
 
-  async function api(params={}) {
+  function linkUrl(path, day) {
+    const q = new URLSearchParams();
+    if (demo) q.set("demo", "true");
+    if (day) q.set("day", day);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  }
+
+  function syncLinks(day) {
+    if ($("back")) $("back").href = linkUrl("/market/heat", day);
+    if ($("quality-link")) $("quality-link").href = linkUrl("/market/heat/quality", day);
+  }
+
+  async function api(path, params={}, init={}) {
     const q = new URLSearchParams(params);
     if (demo) q.set("demo", "true");
-    const res = await fetch("/api/v1/market-heat/breadth?" + q, {cache:"no-store"});
+    const res = await fetch(path + "?" + q, {cache:"no-store", ...init});
     if (res.status === 401) throw Error("登录已过期，请重新登录。");
     const json = await res.json();
     if (!res.ok) throw Error(json.detail || "读取失败");
@@ -35,10 +51,10 @@
         `${m60.numerator ?? "—"}/${m60.denominator ?? "—"}（覆盖 ${fmt(m60.coverage)}%）`,
         pp(m60.rate, prevPt?.ma60_rate)],
       ["60 日新低家数", lo.count != null ? String(lo.count) : "—",
-        `有效 ${lo.denominator ?? "—"} 家（不含平价）`,
+        `有效 ${lo.denominator ?? "—"} 家（不含平价与停牌）`,
         lo.rate != null ? `占比 ${fmt(lo.rate)}%` : "历史不足"],
       ["252 日新高家数", hi.count != null ? String(hi.count) : "—",
-        `有效 ${hi.denominator ?? "—"} 家（不含平价）`,
+        `有效 ${hi.denominator ?? "—"} 家（不含平价与停牌）`,
         hi.rate != null ? `占比 ${fmt(hi.rate)}%` : "历史不足"],
     ];
     $("kpis").innerHTML = cards.map(([k, v, frac, sub]) =>
@@ -80,21 +96,28 @@
   function renderIndustries(d) {
     const ib = d.industry_breadth || {};
     $("ind-badge").textContent = `上涨 ${ib.up_count ?? 0}/${ib.total_count ?? 0} 个行业（${ib.rate != null ? fmt(ib.rate) + "%" : "—"}）`;
-    if (!ib.rows?.length) {
+    const allRows = ib.rows || [];
+    if (!allRows.length) {
       $("industries").innerHTML = '<p class="heat-note">暂无行业分类行情。</p>';
+      $("ind-pager").innerHTML = "";
       return;
     }
+    const vis = allRows.slice(0, indShown);
     $("industries").innerHTML = `<table><thead><tr><th>行业</th><th>有效成员</th><th>等权涨跌</th><th>状态</th></tr></thead><tbody>` +
-      ib.rows.map(r => `<tr><td>${esc(r.industry)}</td><td>${r.member_count}</td><td class="${tone(r.equal_weight_change)}">${pct(r.equal_weight_change)}</td><td>${r.is_up ? "上涨" : "下跌/持平"}</td></tr>`).join("") +
+      vis.map(r => `<tr><td>${esc(r.industry)}</td><td>${r.member_count}</td><td class="${tone(r.equal_weight_change)}">${pct(r.equal_weight_change)}</td><td>${r.is_up ? "上涨" : "下跌/持平"}</td></tr>`).join("") +
       `</tbody></table>`;
+    $("ind-pager").innerHTML = allRows.length > vis.length
+      ? `<span class="heat-muted">已显示 ${vis.length}/${allRows.length} 个行业</span> <button type="button" data-ind-more="page">加载更多</button> <button type="button" data-ind-more="all">展开全部</button>`
+      : `<span class="heat-muted">已全部显示（共 ${allRows.length} 个行业）</span>`;
   }
 
   function renderPlan(d) {
     const plan = d.backfill_plan || {};
     $("plan").innerHTML = `<p><strong>复权口径</strong>：${esc(plan.price_basis || "qfq")}（不混用不同来源与复权版本）</p>
-      <p><strong>当前日线来源</strong>：${esc(plan.source || "本地 published_daily_bar / 归档日线")}</p>
-      <p><strong>本地已覆盖交易日</strong>：${esc(plan.available_days ?? "—")} 天（252 日新高需连续 252 天，MA60 需 60 天）</p>
-      <p><strong>估算说明</strong>：${esc(plan.note || "补齐历史日线需在数据中心明确确认后按批次增量执行，本页绝不自动下载。")}</p>`;
+      <p><strong>当前日线来源</strong>：${esc(plan.source || "本地 published_daily_bar JOIN security_master")}</p>
+      <p><strong>覆盖进度</strong>：${esc(plan.available_days ?? "—")} / ${esc(plan.target_days ?? 252)} 天 · 证券 ${esc(plan.security_count ?? "—")} 只${plan.earliest_date ? `（${esc(plan.earliest_date)} ~ ${esc(plan.latest_date)}）` : ""}</p>
+      <p><strong>预计规模</strong>：${plan.estimated_rows != null ? `约 ${plan.estimated_rows.toLocaleString("zh-CN")} 行 · ${plan.estimated_disk_mb ?? "—"} MB · ${plan.estimated_batches ?? "—"} 批（峰值内存约 ${plan.estimated_peak_ram_mb ?? 256} MB）` : "—"}</p>
+      <p><strong>说明</strong>：${esc(plan.note || "补齐历史日线需明确确认后按批次增量执行，本页绝不自动下载。")}</p>`;
   }
 
   function renderSamples(d) {
@@ -106,18 +129,23 @@
     else if (sampleFilter === "low60") rows = rows.filter(r => r.is_low60 === true);
     if (!rows.length) {
       $("samples").innerHTML = '<p class="heat-note">当前筛选条件下无样本。</p>';
+      $("samples-pager").innerHTML = "";
       return;
     }
+    const vis = rows.slice(0, sampleShown);
     $("samples").innerHTML = `<table><thead><tr><th>股票</th><th>行业</th><th>涨跌</th><th>MA20</th><th>MA60</th><th>252高 / 60低</th><th>纳入 / 排除原因</th></tr></thead><tbody>` +
-      rows.slice(0, 100).map(r => `<tr>
+      vis.map(r => `<tr>
         <td>${esc(r.name)} <small class="heat-muted">${esc(r.code)}</small>${r.is_st?" ST":""}</td>
-        <td>${esc(r.industry || "—")}</td>
+        <td>${esc(r.industry || "—")}${r.industry_source && r.industry_source.includes("快照") ? ' <small class="heat-muted">快照</small>' : ""}</td>
         <td class="${tone(r.change)}">${pct(r.change)}</td>
         <td>${r.above_ma20 == null ? "—" : (r.above_ma20 ? "站上" : "未站上")}</td>
         <td>${r.above_ma60 == null ? "—" : (r.above_ma60 ? "站上" : "未站上")}</td>
         <td>${r.is_high252 ? "新高" : "—"} / ${r.is_low60 ? "新低" : "—"}</td>
         <td>${r.included ? "完整纳入" : esc((r.exclude_reasons || []).join("；"))}</td>
       </tr>`).join("") + `</tbody></table>`;
+    $("samples-pager").innerHTML = rows.length > vis.length
+      ? `<span class="heat-muted">已显示 ${vis.length}/${rows.length} 只</span> <button type="button" data-sample-more="page">加载更多</button> <button type="button" data-sample-more="all">展开全部</button>`
+      : `<span class="heat-muted">已全部显示（共 ${rows.length} 只）</span>`;
   }
 
   async function load(day="") {
@@ -125,9 +153,11 @@
     $("error").textContent = "";
     $("status").textContent = "读取广度数据…";
     try {
-      const res = await api(day ? {day, days:90} : {days:90});
+      const res = await api("/api/v1/market-heat/breadth", day ? {day, days:90} : {days:90});
       if (ticket !== rev) return;
       payload = res;
+      sampleShown = SAMPLE_PAGE;
+      indShown = IND_PAGE;
       $("status").textContent = "";
       if (res.dates?.length) {
         $("date").hidden = false;
@@ -136,6 +166,7 @@
       } else {
         $("date").hidden = true;
       }
+      syncLinks(res.date || day || "");
       const prevPt = res.history?.length >= 2 ? res.history[res.history.length - 2] : null;
       $("note").hidden = !res.note;
       $("note").textContent = res.note || "";
@@ -164,7 +195,37 @@
   };
   $("sfilter").onclick = e => {
     const b = e.target.closest("[data-sf]");
-    if (b && payload) { sampleFilter = b.dataset.sf; renderSamples(payload); }
+    if (b && payload) { sampleFilter = b.dataset.sf; sampleShown = SAMPLE_PAGE; renderSamples(payload); }
   };
+  $("samples-pager").onclick = e => {
+    const b = e.target.closest("[data-sample-more]");
+    if (!b || !payload) return;
+    if (b.dataset.sampleMore === "all") sampleShown = (payload.samples || []).length;
+    else sampleShown += SAMPLE_PAGE;
+    renderSamples(payload);
+  };
+  $("ind-pager").onclick = e => {
+    const b = e.target.closest("[data-ind-more]");
+    if (!b || !payload) return;
+    if (b.dataset.indMore === "all") indShown = (payload.industry_breadth?.rows || []).length;
+    else indShown += IND_PAGE;
+    renderIndustries(payload);
+  };
+  if (!demo && $("backfill-btn")) {
+    $("backfill-btn").onclick = async () => {
+      const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
+      if (!confirm(`确认生成每批 ${size} 只的历史前复权日线补齐计划？不会立即发起联网下载。`)) return;
+      try {
+        const res = await api("/api/v1/market-heat/breadth/backfill", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({confirm: true, batch_size: size}),
+        });
+        $("backfill-msg").textContent = res.message || "已确认计划";
+      } catch (e) {
+        $("error").textContent = e.message;
+      }
+    };
+  }
   load(root.dataset.day || "");
 })();

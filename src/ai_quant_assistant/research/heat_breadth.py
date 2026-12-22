@@ -1,6 +1,7 @@
-"""Pure market breadth calculator (MA20/MA60, 252d high / 60d low, median & industry breadth).
+"""Pure market breadth calculator & vectorized DuckDB query helper.
 
 Strictly uses closes on or before `day` with zero gap filling and independent denominators.
+Suspended stocks are strictly excluded from MA20, MA60, 252d high, 60d low, advance, and median metrics.
 """
 
 from __future__ import annotations
@@ -26,10 +27,8 @@ def compute_breadth(
 ) -> dict:
     """Compute breadth strictly from trailing close arrays ending at `day`.
 
-    Each item in `universe` has:
-      code, name, industry (optional), change (optional), trade_status (optional), is_st (optional).
-    `close_series[code]` holds aligned trailing closes ending at `day` (index -1 == day).
-    Missing sessions/suspensions inside the window MUST be `None`.
+    Suspended stocks (`trade_status == 'suspended'`) are excluded from ALL indicator denominators
+    (MA20, MA60, 252d high, 60d low, advance, median, industry breadth).
     """
     target_count = len(universe)
     ma20_num = ma20_den = 0
@@ -41,7 +40,11 @@ def compute_breadth(
     industry_changes: dict[str, list[float]] = defaultdict(list)
     samples = []
     excluded_reasons = dict(
-        missing_quote=0, suspended=0, insufficient_ma20=0, insufficient_ma60=0, insufficient_hi252=0
+        missing_quote=0,
+        suspended=0,
+        insufficient_ma20=0,
+        insufficient_ma60=0,
+        insufficient_hi252=0,
     )
 
     for stock in sorted(universe, key=lambda s: s["code"]):
@@ -55,8 +58,27 @@ def compute_breadth(
 
         if status == "suspended":
             excluded_reasons["suspended"] += 1
-            reasons.append("停牌")
-        elif chg is None:
+            reasons.append("停牌（已从均线/新高/新低/涨跌统计排除）")
+            samples.append(
+                dict(
+                    code=code,
+                    name=name,
+                    industry=ind or None,
+                    industry_source=stock.get("industry_source"),
+                    is_st=bool(stock.get("is_st")),
+                    trade_status=status,
+                    change=None,
+                    above_ma20=None,
+                    above_ma60=None,
+                    is_high252=None,
+                    is_low60=None,
+                    included=False,
+                    exclude_reasons=reasons,
+                )
+            )
+            continue
+
+        if chg is None:
             excluded_reasons["missing_quote"] += 1
             reasons.append("缺当日行情")
         else:
@@ -120,6 +142,7 @@ def compute_breadth(
                 code=code,
                 name=name,
                 industry=ind or None,
+                industry_source=stock.get("industry_source"),
                 is_st=bool(stock.get("is_st")),
                 trade_status=status,
                 change=round(float(chg), 2) if chg is not None else None,
@@ -206,3 +229,533 @@ def compute_breadth(
         excluded_reasons=excluded_reasons,
         samples=samples,
     )
+
+
+def build_backfill_plan(
+    *,
+    price_basis: str,
+    source: str,
+    available_days: int,
+    security_count: int = 0,
+    earliest_date: str | None = None,
+    latest_date: str | None = None,
+    missing_calendar_days: int | None = None,
+    target_days: int = 252,
+    batch_size: int = 50,
+    note: str = "",
+) -> dict:
+    """Build a transparent, read-only historical backfill plan with scale estimates."""
+    missing_to_target = max(0, target_days - available_days)
+    est_securities = security_count if security_count > 0 else 5000
+    est_rows = missing_to_target * est_securities
+    # ~45 bytes compressed per bar in Parquet/DuckDB (empirical conservative estimate).
+    est_disk_mb = round(est_rows * 64 / (1024 * 1024), 1)
+    est_batches = (est_securities + batch_size - 1) // batch_size if missing_to_target > 0 else 0
+    return dict(
+        price_basis=price_basis,
+        source=source,
+        available_days=available_days,
+        target_days=target_days,
+        security_count=security_count,
+        earliest_date=earliest_date,
+        latest_date=latest_date,
+        missing_calendar_days=missing_calendar_days,
+        missing_to_target=missing_to_target,
+        batch_size=batch_size,
+        estimated_batches=est_batches,
+        estimated_rows=est_rows,
+        estimated_disk_mb=est_disk_mb,
+        estimated_peak_ram_mb=256 if est_securities >= 4000 else 128,
+        can_execute=bool(missing_to_target > 0),
+        status="ready" if missing_to_target > 0 else "complete",
+        note=note
+        or (
+            f"距离 {target_days} 日窗口尚缺 {missing_to_target} 个交易日，按每批 {batch_size} 只估算约 {est_batches} 批、新增 {est_disk_mb} MB。"
+            if missing_to_target > 0
+            else f"已覆盖 {available_days} 个交易日，满足 {target_days} 日新高窗口。"
+        ),
+    )
+
+
+def compute_breadth_from_duckdb(
+    conn,
+    selected: str,
+    window_start: str,
+    eval_start: str,
+    *,
+    calendar_days: list[str] | None = None,
+    include_samples: bool = True,
+) -> tuple[list[dict], dict]:
+    """Vectorized DuckDB breadth computation joining the REAL schema (Schema v23).
+
+    Joins `published_daily_bar` with `security_master` (list_date/delist_date point-in-time),
+    `security_industry_history` (point-in-time with fallback notice), and
+    `published_benchmark_daily_bar` + `benchmark_master` (CSI 300).
+    Excludes suspended stocks (`volume = 0` or `status = 'suspended'`) from all indicator denominators.
+    """
+    # Step 1: CSI 300 daily returns (prior bar close -> pct_chg).
+    bench_rows = conn.execute(
+        """
+        WITH b AS (
+            SELECT
+                bar.trade_date,
+                bar.close,
+                LAG(bar.close) OVER (ORDER BY bar.trade_date) AS prev_close
+            FROM published_benchmark_daily_bar bar
+            JOIN benchmark_master m USING (benchmark_id)
+            WHERE m.symbol IN ('csi000300', '000300')
+              AND bar.trade_date BETWEEN ? AND ?
+        )
+        SELECT trade_date,
+               CASE WHEN prev_close > 0 THEN ROUND((close / prev_close - 1.0) * 100.0, 4) ELSE NULL END AS pct_chg
+        FROM b
+        ORDER BY trade_date
+        """,
+        [window_start, selected],
+    ).fetchall()
+    bench_map = {r[0].isoformat(): (float(r[1]) if r[1] is not None else None) for r in bench_rows}
+
+    # Step 2: Compute trailing rolling stats inside DuckDB (handles 5000 x 252 in minimal RAM!).
+    # Only include rows with volume > 0 and active (non-suspended) status in rolling windows.
+    agg_rows = conn.execute(
+        """
+        WITH raw_bars AS (
+            SELECT
+                b.security_id,
+                s.symbol,
+                s.name,
+                s.list_date,
+                s.delist_date,
+                s.status AS master_status,
+                s.industry AS master_industry,
+                b.trade_date,
+                b.close,
+                b.volume,
+                CASE
+                    WHEN b.volume <= 0 OR s.status = 'suspended' THEN 'suspended'
+                    ELSE 'trading'
+                END AS trade_status
+            FROM published_daily_bar b
+            JOIN security_master s USING (security_id)
+            WHERE b.adjustment = 'qfq'
+              AND b.trade_date BETWEEN ? AND ?
+              AND (s.list_date IS NULL OR s.list_date <= b.trade_date)
+              AND (s.delist_date IS NULL OR s.delist_date >= b.trade_date)
+        ),
+        active_seq AS (
+            SELECT
+                *,
+                LAG(close) OVER (PARTITION BY security_id ORDER BY trade_date) AS prev_close,
+                CASE
+                    WHEN trade_status = 'trading' AND LAG(close) OVER (PARTITION BY security_id ORDER BY trade_date) > 0
+                    THEN (close / LAG(close) OVER (PARTITION BY security_id ORDER BY trade_date) - 1.0) * 100.0
+                    ELSE NULL
+                END AS pct_chg,
+                COUNT(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS cnt20,
+                AVG(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20,
+                COUNT(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS cnt60,
+                AVG(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS ma60,
+                MIN(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND 1 PRECEDING) AS prev_min59,
+                COUNT(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 251 PRECEDING AND CURRENT ROW) AS cnt252,
+                MAX(close) OVER (PARTITION BY security_id ORDER BY trade_date ROWS BETWEEN 251 PRECEDING AND 1 PRECEDING) AS prev_max251
+            FROM raw_bars
+            WHERE trade_status = 'trading'
+        )
+        SELECT
+            trade_date,
+            COUNT(*) AS trading_count,
+            SUM(CASE WHEN pct_chg IS NOT NULL THEN 1 ELSE 0 END) AS adv_den,
+            SUM(CASE WHEN pct_chg > 0 THEN 1 ELSE 0 END) AS adv_num,
+            MEDIAN(pct_chg) AS median_chg,
+            SUM(CASE WHEN cnt20 = 20 THEN 1 ELSE 0 END) AS ma20_den,
+            SUM(CASE WHEN cnt20 = 20 AND close > ma20 THEN 1 ELSE 0 END) AS ma20_num,
+            SUM(CASE WHEN cnt60 = 60 THEN 1 ELSE 0 END) AS ma60_den,
+            SUM(CASE WHEN cnt60 = 60 AND close > ma60 THEN 1 ELSE 0 END) AS ma60_num,
+            SUM(CASE WHEN cnt60 = 60 AND prev_min59 IS NOT NULL AND close < prev_min59 THEN 1 ELSE 0 END) AS lo60_num,
+            SUM(CASE WHEN cnt252 = 252 THEN 1 ELSE 0 END) AS hi252_den,
+            SUM(CASE WHEN cnt252 = 252 AND prev_max251 IS NOT NULL AND close > prev_max251 THEN 1 ELSE 0 END) AS hi252_num
+        FROM active_seq
+        WHERE trade_date BETWEEN ? AND ?
+        GROUP BY trade_date
+        ORDER BY trade_date
+        """,
+        [window_start, selected, eval_start, selected],
+    ).fetchall()
+
+    agg_map = {}
+    for row in agg_rows:
+        dstr = row[0].isoformat()
+        bchg = bench_map.get(dstr)
+        med = round(float(row[4]), 2) if row[4] is not None else None
+        ma20_den = int(row[5] or 0)
+        ma20_num = int(row[6] or 0)
+        ma60_den = int(row[7] or 0)
+        ma60_num = int(row[8] or 0)
+        lo60_num = int(row[9] or 0)
+        hi252_den = int(row[10] or 0)
+        hi252_num = int(row[11] or 0)
+        agg_map[dstr] = dict(
+            date=dstr,
+            trading_count=int(row[1] or 0),
+            adv_den=int(row[2] or 0),
+            adv_num=int(row[3] or 0),
+            median_change=med,
+            benchmark_change=round(bchg, 2) if bchg is not None else None,
+            index_up_median_down=bool(
+                bchg is not None and med is not None and bchg > 0 and med < 0
+            ),
+            ma20_den=ma20_den,
+            ma20_num=ma20_num,
+            ma20_rate=_rate(ma20_num, ma20_den),
+            ma60_den=ma60_den,
+            ma60_num=ma60_num,
+            ma60_rate=_rate(ma60_num, ma60_den),
+            lo60_num=lo60_num,
+            lo60_den=ma60_den,
+            hi252_num=hi252_num,
+            hi252_den=hi252_den,
+            missing=False,
+        )
+
+    # Align history strictly to trading calendar dates (leaving missing days blank!).
+    timeline = (
+        [d for d in calendar_days if eval_start <= d <= selected]
+        if calendar_days
+        else sorted(agg_map)
+    )
+    history = []
+    for d in timeline:
+        item = agg_map.get(d)
+        if item is None:
+            history.append(
+                dict(
+                    date=d,
+                    ma20_rate=None,
+                    ma60_rate=None,
+                    benchmark_change=round(bench_map[d], 2)
+                    if bench_map.get(d) is not None
+                    else None,
+                    median_change=None,
+                    index_up_median_down=False,
+                    missing=True,
+                )
+            )
+        else:
+            history.append(
+                dict(
+                    date=d,
+                    ma20_rate=item["ma20_rate"],
+                    ma60_rate=item["ma60_rate"],
+                    benchmark_change=item["benchmark_change"],
+                    median_change=item["median_change"],
+                    index_up_median_down=item["index_up_median_down"],
+                    missing=False,
+                )
+            )
+
+    # Step 3: Point-in-time universe, industry, ST, and per-stock details for `selected` ONLY.
+    # Universe excludes securities not yet listed on `selected` or already delisted before `selected`.
+    detail_rows = conn.execute(
+        """
+        WITH pit_ind AS (
+            SELECT
+                security_id,
+                industry_name,
+                history_mode,
+                ROW_NUMBER() OVER (
+                    PARTITION BY security_id
+                    ORDER BY
+                        CASE WHEN history_mode = 'verified_history' THEN 0 ELSE 1 END,
+                        effective_from DESC,
+                        knowledge_time DESC
+                ) AS rn
+            FROM security_industry_history
+            WHERE effective_from <= ?
+              AND (effective_until IS NULL OR effective_until >= ?)
+              AND CAST(published_at AS DATE) <= ?
+        ),
+        active_seq AS (
+            SELECT
+                b.security_id,
+                b.trade_date,
+                b.close,
+                b.volume,
+                LAG(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date) AS prev_close,
+                COUNT(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS cnt20,
+                AVG(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20,
+                COUNT(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS cnt60,
+                AVG(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS ma60,
+                MIN(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 59 PRECEDING AND 1 PRECEDING) AS prev_min59,
+                COUNT(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 251 PRECEDING AND CURRENT ROW) AS cnt252,
+                MAX(b.close) OVER (PARTITION BY b.security_id ORDER BY b.trade_date ROWS BETWEEN 251 PRECEDING AND 1 PRECEDING) AS prev_max251
+            FROM published_daily_bar b
+            JOIN security_master s USING (security_id)
+            WHERE b.adjustment = 'qfq'
+              AND b.trade_date BETWEEN ? AND ?
+              AND b.volume > 0
+              AND s.status != 'suspended'
+              AND (s.list_date IS NULL OR s.list_date <= b.trade_date)
+              AND (s.delist_date IS NULL OR s.delist_date >= b.trade_date)
+        ),
+        day_bar AS (
+            SELECT security_id, close, volume
+            FROM published_daily_bar
+            WHERE adjustment = 'qfq' AND trade_date = ?
+        )
+        SELECT
+            s.symbol,
+            s.name,
+            COALESCE(pi.industry_name, s.industry) AS industry,
+            CASE
+                WHEN pi.industry_name IS NOT NULL THEN 'security_industry_history(' || pi.history_mode || ')'
+                WHEN s.industry IS NOT NULL AND s.industry != '' THEN 'security_master(当前快照)'
+                ELSE '缺失'
+            END AS industry_source,
+            s.status AS master_status,
+            db.close AS day_close,
+            db.volume AS day_volume,
+            a.prev_close,
+            a.cnt20,
+            a.ma20,
+            a.cnt60,
+            a.ma60,
+            a.prev_min59,
+            a.cnt252,
+            a.prev_max251
+        FROM security_master s
+        LEFT JOIN pit_ind pi ON pi.security_id = s.security_id AND pi.rn = 1
+        LEFT JOIN day_bar db ON db.security_id = s.security_id
+        LEFT JOIN active_seq a ON a.security_id = s.security_id AND a.trade_date = ?
+        WHERE (s.list_date IS NULL OR s.list_date <= ?)
+          AND (s.delist_date IS NULL OR s.delist_date >= ?)
+        ORDER BY s.symbol
+        """,
+        [
+            selected,
+            selected,
+            selected,
+            window_start,
+            selected,
+            selected,
+            selected,
+            selected,
+            selected,
+        ],
+    ).fetchall()
+
+    target_count = len(detail_rows)
+    excluded_reasons = dict(
+        missing_quote=0,
+        suspended=0,
+        insufficient_ma20=0,
+        insufficient_ma60=0,
+        insufficient_hi252=0,
+    )
+    ind_changes: dict[str, list[float]] = defaultdict(list)
+    samples = []
+    pit_ind_count = 0
+    master_ind_count = 0
+    ma20_num = ma20_den = ma60_num = ma60_den = hi252_num = hi252_den = lo60_num = lo60_den = 0
+    adv_num = adv_den = 0
+    changes: list[float] = []
+
+    for row in detail_rows:
+        (
+            sym,
+            name,
+            ind,
+            ind_src,
+            m_status,
+            day_close,
+            day_vol,
+            prev_close,
+            cnt20,
+            ma20,
+            cnt60,
+            ma60,
+            prev_min59,
+            cnt252,
+            prev_max251,
+        ) = row
+        ind = (ind or "").strip() or None
+        if ind_src.startswith("security_industry_history"):
+            pit_ind_count += 1
+        elif ind_src.startswith("security_master"):
+            master_ind_count += 1
+        is_st = "ST" in str(name or "").upper()
+        reasons = []
+        is_suspended = (m_status == "suspended") or (day_close is not None and (day_vol or 0) <= 0)
+        if is_suspended:
+            excluded_reasons["suspended"] += 1
+            reasons.append("停牌（已从均线/新高/新低/涨跌统计排除）")
+            if include_samples:
+                samples.append(
+                    dict(
+                        code=sym,
+                        name=name or sym,
+                        industry=ind,
+                        industry_source=ind_src,
+                        is_st=is_st,
+                        trade_status="suspended",
+                        change=None,
+                        above_ma20=None,
+                        above_ma60=None,
+                        is_high252=None,
+                        is_low60=None,
+                        included=False,
+                        exclude_reasons=reasons,
+                    )
+                )
+            continue
+
+        chg = None
+        if day_close is None:
+            excluded_reasons["missing_quote"] += 1
+            reasons.append("缺当日行情")
+        elif prev_close and prev_close > 0:
+            chg = (float(day_close) / float(prev_close) - 1.0) * 100.0
+            adv_den += 1
+            if chg > 0:
+                adv_num += 1
+            changes.append(chg)
+            if ind:
+                ind_changes[ind].append(chg)
+        else:
+            reasons.append("缺前收（无法计算涨跌幅）")
+
+        above_ma20 = None
+        if cnt20 is not None and cnt20 >= 20 and ma20 is not None and day_close is not None:
+            ma20_den += 1
+            above_ma20 = float(day_close) > float(ma20)
+            if above_ma20:
+                ma20_num += 1
+        else:
+            excluded_reasons["insufficient_ma20"] += 1
+            reasons.append("MA20 历史不足/缺口")
+
+        above_ma60 = None
+        is_low60 = None
+        if cnt60 is not None and cnt60 >= 60 and ma60 is not None and day_close is not None:
+            ma60_den += 1
+            above_ma60 = float(day_close) > float(ma60)
+            if above_ma60:
+                ma60_num += 1
+            if prev_min59 is not None:
+                lo60_den += 1
+                is_low60 = float(day_close) < float(prev_min59)
+                if is_low60:
+                    lo60_num += 1
+        else:
+            excluded_reasons["insufficient_ma60"] += 1
+            reasons.append("MA60/60日低点 历史不足/缺口")
+
+        is_high252 = None
+        if (
+            cnt252 is not None
+            and cnt252 >= 252
+            and prev_max251 is not None
+            and day_close is not None
+        ):
+            hi252_den += 1
+            is_high252 = float(day_close) > float(prev_max251)
+            if is_high252:
+                hi252_num += 1
+        else:
+            excluded_reasons["insufficient_hi252"] += 1
+            reasons.append("252日新高 历史不足/缺口")
+
+        if include_samples:
+            samples.append(
+                dict(
+                    code=sym,
+                    name=name or sym,
+                    industry=ind,
+                    industry_source=ind_src,
+                    is_st=is_st,
+                    trade_status="trading" if day_close is not None else "unknown",
+                    change=round(chg, 2) if chg is not None else None,
+                    above_ma20=above_ma20,
+                    above_ma60=above_ma60,
+                    is_high252=is_high252,
+                    is_low60=is_low60,
+                    included=(not reasons),
+                    exclude_reasons=reasons,
+                )
+            )
+
+    ind_rows = []
+    ind_up = 0
+    for ind_name in sorted(ind_changes):
+        vals = ind_changes[ind_name]
+        avg = fmean(vals)
+        is_up = avg > 0
+        if is_up:
+            ind_up += 1
+        ind_rows.append(
+            dict(
+                industry=ind_name,
+                member_count=len(vals),
+                equal_weight_change=round(avg, 2),
+                is_up=is_up,
+            )
+        )
+    ind_rows.sort(key=lambda r: (-r["equal_weight_change"], r["industry"]))
+    bchg = bench_map.get(selected)
+    median_chg = round(float(median(changes)), 2) if changes else None
+    ind_note = (
+        f"历史行业 {pit_ind_count} 只，主表快照行业 {master_ind_count} 只"
+        if (pit_ind_count or master_ind_count)
+        else "无行业分类"
+    )
+    current = dict(
+        date=selected,
+        price_basis="qfq",
+        scope_note=f"当日已上市未退市 A 股 {target_count} 只（按 list_date/delist_date 截断，停牌已排除；{ind_note}；ST 标识按 security_master 当前名称标注）",
+        industry_source_summary=ind_note,
+        st_source_note="Schema v23 无独立历史名称表，ST 按 security_master.name 标注",
+        target_count=target_count,
+        benchmark_change=round(bchg, 2) if bchg is not None else None,
+        median_change=median_chg,
+        index_up_median_down=bool(
+            bchg is not None and median_chg is not None and bchg > 0 and median_chg < 0
+        ),
+        ma20=dict(
+            numerator=ma20_num,
+            denominator=ma20_den,
+            rate=_rate(ma20_num, ma20_den),
+            coverage=_rate(ma20_den, target_count),
+        ),
+        ma60=dict(
+            numerator=ma60_num,
+            denominator=ma60_den,
+            rate=_rate(ma60_num, ma60_den),
+            coverage=_rate(ma60_den, target_count),
+        ),
+        high252=dict(
+            count=hi252_num,
+            denominator=hi252_den,
+            rate=_rate(hi252_num, hi252_den),
+            coverage=_rate(hi252_den, target_count),
+        ),
+        low60=dict(
+            count=lo60_num,
+            denominator=lo60_den,
+            rate=_rate(lo60_num, lo60_den),
+            coverage=_rate(lo60_den, target_count),
+        ),
+        advance=dict(
+            numerator=adv_num,
+            denominator=adv_den,
+            rate=_rate(adv_num, adv_den),
+            coverage=_rate(adv_den, target_count),
+        ),
+        industry_breadth=dict(
+            up_count=ind_up,
+            total_count=len(ind_rows),
+            rate=_rate(ind_up, len(ind_rows)),
+            rows=ind_rows,
+        ),
+        excluded_reasons=excluded_reasons,
+        samples=samples,
+    )
+    return history, current

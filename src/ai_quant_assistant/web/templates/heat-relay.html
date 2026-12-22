@@ -13,9 +13,9 @@
 <main class="heat hr" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
   <div class="heat-heading">
     <h1>短线接力与亏钱效应</h1>
-    <a id="hr-back" href="/market/heat{% if demo %}?demo=true{% endif %}">← 返回市场热度</a>
-    <a href="/market/heat/quality{% if demo %}?demo=true{% endif %}">数据质量 →</a>
-    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/relay">返回本地数据</a>{% endif %}
+    <a id="hr-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hr-quality-link" href="/market/heat/quality{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/relay{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
     <div>
       <select id="hr-date" aria-label="交易日" hidden></select>
       <div id="hr-range" class="heat-tabs">
@@ -30,6 +30,10 @@
 
   <section class="zt-box hr-kpis" id="hr-kpis" aria-label="接力核心指标"></section>
   <p id="hr-note" class="heat-summary-line" hidden></p>
+  <section class="zt-box" id="hr-conflicts-card" hidden>
+    <header><h2>跨池冲突证据（受影响档位暂停输出比例）</h2><span id="hr-conflicts-count" class="heat-badge"></span></header>
+    <div id="hr-conflicts" class="heat-scroll"></div>
+  </section>
 
   <section class="zt-box hr-chart-card">
     <header><h2>晋级率走势（交易日窗口，缺日留空）</h2><span class="heat-muted">点击或方向键锁定日期，Esc 退出</span></header>
@@ -46,6 +50,7 @@
       <header><h2>昨日涨停今日去向</h2><span id="hr-fate-badge" class="heat-muted"></span></header>
       <div id="hr-fate-pills" class="hr-fate-pills"></div>
       <div id="hr-fates" class="heat-scroll"></div>
+      <div id="hr-fates-pager" class="heat-pager"></div>
     </section>
   </div>
 

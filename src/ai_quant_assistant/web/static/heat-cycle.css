@@ -8,14 +8,14 @@
 #hc-chart { margin:10px 12px 8px; min-height:220px }
 #hc-chart .workbench-time-plot { height:180px }
 .hc-band { display:flex; gap:2px; padding:0 12px 12px; overflow-x:auto }
-.hc-band-seg { flex:1; min-width:8px; height:14px; border-radius:3px; border:0; padding:0 !important; cursor:pointer }
-.hc-stage-冰点 { background:#3b82f6; color:#fff }
-.hc-stage-修复 { background:#06b6d4; color:#fff }
-.hc-stage-发酵 { background:#f59e0b; color:#111 }
-.hc-stage-高潮 { background:#ef4444; color:#fff }
-.hc-stage-分歧 { background:#a855f7; color:#fff }
-.hc-stage-退潮 { background:#10b981; color:#fff }
-.hc-stage-观察中 { background:var(--line); color:var(--muted) }
+.heat .hc-band-seg { flex:1; min-width:8px; height:14px; min-height:0 !important; border-radius:3px; border:0; padding:0 !important; cursor:pointer }
+.heat .hc-stage-冰点 { background:#3b82f6 !important; color:#fff !important }
+.heat .hc-stage-修复 { background:#06b6d4 !important; color:#fff !important }
+.heat .hc-stage-发酵 { background:#f59e0b !important; color:#111 !important }
+.heat .hc-stage-高潮 { background:#ef4444 !important; color:#fff !important }
+.heat .hc-stage-分歧 { background:#a855f7 !important; color:#fff !important }
+.heat .hc-stage-退潮 { background:#10b981 !important; color:#fff !important }
+.heat .hc-stage-观察中 { background:var(--line) !important; color:var(--muted) !important }
 .hc-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:15px; align-items:start }
 .hc-detail { padding:12px 15px; display:grid; gap:8px; font-size:13px }
 .hc-detail dt { color:var(--muted); font-size:12px }

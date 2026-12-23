@@ -126,14 +126,24 @@
       <p><strong>预计规模</strong>：${plan.estimated_rows != null ? `约 ${plan.estimated_rows.toLocaleString("zh-CN")} 行 · ${plan.estimated_disk_mb ?? "—"} MB · ${plan.estimated_batches ?? "—"} 批（峰值内存约 ${plan.estimated_peak_ram_mb ?? 256} MB）` : "—"}</p>
       <p><strong>说明</strong>：${esc(plan.note || "补齐历史日线需明确确认后按批次增量执行，本页绝不自动下载。")}</p>`;
     const st = d.backfill_state;
+    const winMismatch = Boolean(
+      st && st.confirmed && plan.window_start && plan.window_end && (
+        (st.start_date && st.start_date !== plan.window_start) ||
+        (st.end_date && st.end_date !== plan.window_end) ||
+        (st.target_days != null && plan.target_days != null && Number(st.target_days) !== Number(plan.target_days))
+      )
+    );
     if ($("backfill-progress") && st) {
       const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", partial:"部分完成/待重试", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
       const stMode = {incremental:"增量补齐", resync:"重新同步"}[st.mode] || "增量补齐";
       const partInfo = st.failed_partition_count ? `（失败分区 ${st.failed_partition_count} 个）` : "";
       const retryInfo = st.retry_batches ? ` · 重试队列 ${st.retry_batches} 批` : "";
+      const mismatchInfo = winMismatch
+        ? ` · 当前窗口与已确认计划（${st.start_date || "—"} ~ ${st.end_date || "—"}）不一致，请先重新点击「确认补齐计划」`
+        : "";
       $("backfill-progress").textContent = st.status === "idle"
         ? "断点状态：未确认补齐计划。"
-        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}`;
+        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${mismatchInfo}`;
       if (syncControls && $("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
         $("batch-size").value = String(st.batch_size);
       }
@@ -143,6 +153,7 @@
     }
     if ($("backfill-retry") && st) {
       $("backfill-retry").hidden = !(st.failed_count > 0);
+      $("backfill-retry").disabled = winMismatch;
     }
     if ($("backfill-run") && plan) {
       const selMode = $("sync-mode")?.value || "incremental";
@@ -150,7 +161,7 @@
       const noWork = selMode === "incremental" && (
         plan.status === "complete" || (st && st.status === "complete" && !hasWork)
       );
-      $("backfill-run").disabled = noWork;
+      $("backfill-run").disabled = winMismatch || noWork;
     }
   }
 

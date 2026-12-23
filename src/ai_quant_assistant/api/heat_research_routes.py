@@ -1,0 +1,395 @@
+"""Read-only quality, archive recovery drill, backup, retry, and schedule routes (Phase 06)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from ai_quant_assistant.providers.market_heat import SHANGHAI
+from ai_quant_assistant.research.heat_quality import (
+    CANDIDATE_SOURCES,
+    FIELD_DICTIONARY,
+    compute_quality,
+    filter_due_days,
+)
+
+
+class ConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+
+
+class RestoreDrillBody(ConfirmBody):
+    backup_id: str | None = None
+
+
+class RetryBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    day: str | None = None
+    allow_network: StrictBool = False
+
+
+class ScheduleUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    enabled: StrictBool | None = None
+    time: str | None = None
+    max_retries: int | None = Field(default=None, ge=0, le=5)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=1800)
+    channels: dict[str, StrictBool] | None = None
+
+
+def load_open_days_verified(
+    database, start_day: str, end_day: str
+) -> tuple[list[str] | None, bool]:
+    """Return (open_days, is_contiguous) verifying `previous_open_date` and `session_no` chains."""
+    if not database or not getattr(database, "path", None) or not database.path.exists():
+        return None, False
+    try:
+        with database.connect(read_only=True) as conn:
+            rows = conn.execute(
+                """SELECT trade_date, previous_open_date, session_no FROM trading_calendar
+                   WHERE exchange='SSE' AND is_open
+                   AND source NOT LIKE 'fixture%'
+                   AND trade_date BETWEEN ? AND ?
+                   ORDER BY trade_date""",
+                [start_day, end_day],
+            ).fetchall()
+    except Exception:
+        return None, False
+    if not rows:
+        return None, False
+    days: list[str] = []
+    contiguous = True
+    for idx, (tdate, prev_open, sess_no) in enumerate(rows):
+        dstr = tdate.isoformat()
+        if idx > 0:
+            prev_tdate, _, prev_sess = rows[idx - 1]
+            prev_ok = prev_open is not None and prev_open == prev_tdate
+            sess_ok = sess_no is not None and prev_sess is not None and sess_no == prev_sess + 1
+            if not (prev_ok or sess_ok):
+                contiguous = False
+            elif prev_open is not None and prev_open != prev_tdate:
+                contiguous = False
+            elif sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
+                contiguous = False
+        days.append(dstr)
+    return days, contiguous
+
+
+def load_open_days(database, start_day: str, end_day: str) -> list[str] | None:
+    """Return SSE open trading dates from local DuckDB, or None when calendar is unavailable."""
+    days, _ = load_open_days_verified(database, start_day, end_day)
+    return days
+
+
+def heat_research_router(store, templates, version, actor, demo_bundle):
+    router = APIRouter(tags=["market-heat-research"])
+
+    @router.get("/market/heat/quality", include_in_schema=False)
+    def quality_page(request: Request, demo: bool = False, day: str = ""):
+        return templates.TemplateResponse(
+            request=request,
+            name="heat-quality.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "day": day},
+        )
+
+    @router.get("/api/v1/market-heat/quality")
+    def quality_report(
+        request: Request,
+        days: int = Query(30, ge=7, le=180),
+        demo: bool = False,
+    ):
+        if demo:
+            heat, _, _ = demo_bundle()
+            all_days = sorted(heat)[-days:]
+            records = {}
+            for idx, d in enumerate(all_days):
+                if idx == len(all_days) - 2:
+                    records[d] = dict(
+                        status="partial",
+                        version="v1",
+                        source="模拟数据",
+                        observed=d + "T15:35:00+08:00",
+                        market_time=d + "T15:00:00+08:00",
+                        fetched_at=d + "T15:35:00+08:00",
+                        available_at=d + "T15:35:00+08:00",
+                        published_at=d + "T15:35:02+08:00",
+                        missing_fields=["炸板池", "涨停原因文本（暂无可靠源）"],
+                        required_missing=["炸板池"],
+                        conflict_count=0,
+                        conflicts=[],
+                        errors=["模拟炸板池超时"],
+                        backfillable="近 30 个交易日可重试",
+                    )
+                elif idx == len(all_days) - 4:
+                    records[d] = dict(
+                        status="missing",
+                        version=None,
+                        source=None,
+                        observed=None,
+                        missing_fields=["全部必需数据"],
+                        required_missing=["全部必需数据"],
+                        errors=["模拟当日未执行采集"],
+                        backfillable="实时榜不可回补",
+                    )
+                else:
+                    records[d] = dict(
+                        status="complete",
+                        version="v1",
+                        source="模拟数据",
+                        observed=d + "T15:32:00+08:00",
+                        market_time=d + "T15:00:00+08:00",
+                        fetched_at=d + "T15:32:00+08:00",
+                        available_at=d + "T15:32:00+08:00",
+                        published_at=d + "T15:32:02+08:00",
+                        missing_fields=["涨停原因文本（暂无可靠源）"],
+                        required_missing=[],
+                        conflict_count=0,
+                        conflicts=[],
+                        errors=[],
+                        backfillable="已完成",
+                    )
+            summary = compute_quality(all_days, records)
+            last_success = max(
+                (
+                    r["observed"]
+                    for r in summary["rows"]
+                    if r["status"] in ("complete", "partial") and r["observed"]
+                ),
+                default=None,
+            )
+            return dict(
+                demo=True,
+                last_success_at=last_success,
+                archive_failures=[],
+                field_dictionary=FIELD_DICTIONARY,
+                schedule_templates=store.schedules.list_tasks(),
+                candidate_sources=CANDIDATE_SOURCES,
+                **summary,
+            )
+
+        now = datetime.now(SHANGHAI)
+        end_date = now.date()
+        start_date = end_date - timedelta(days=max(days * 2, 30))
+        open_days, cal_ok = load_open_days_verified(
+            getattr(request.app.state, "database", None),
+            start_date.isoformat(),
+            end_date.isoformat(),
+        )
+        tasks = store.schedules.list_tasks()
+        task_map = {t["code"]: t for t in tasks}
+        close_task = task_map.get("archive_close") or {}
+        opinion_task = task_map.get("live_opinion") or {}
+        close_due = close_task.get("time") or "15:30"
+        opinion_due = opinion_task.get("time") or "22:00"
+        opinion_channels = [
+            ch for ch, on in (opinion_task.get("channels") or {}).items() if on is True
+        ]
+
+        due_days = (
+            filter_due_days(
+                open_days,
+                now=now,
+                due_hhmm=close_due,
+                enabled_at=close_task.get("enabled_at"),
+            )
+            if (open_days is not None and cal_ok)
+            else None
+        )
+        expected = due_days[-days:] if due_days is not None else None
+        natural_days = [
+            (end_date - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)
+        ]
+
+        source_meta = {
+            code: {
+                "enabled": True,
+                "enabled_at": close_task.get("enabled_at"),
+                "due_time": close_due,
+                "calendar": "trading_days",
+            }
+            for code in ("stocks", "zt_pool", "dt_pool", "zb_pool", "yesterday_zt")
+        }
+        source_meta["live_opinion"] = {
+            "enabled": bool(opinion_task.get("enabled")),
+            "enabled_at": opinion_task.get("enabled_at"),
+            "due_time": opinion_due,
+            "calendar": "natural_days",
+        }
+
+        records = {}
+        last_success = None
+        known_days = set(store.dates()) | set(store.archive.dates("close"))
+        # Read REAL persisted live opinion records (P1-1).
+        from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+
+        live_store = LiveOpinionStore(store)
+        live_days = set(live_store.dates())
+        known_days |= live_days
+
+        failures_by_day: dict[str, list[str]] = {}
+        all_failures = store.archive.read_failures()
+        for item in all_failures:
+            failures_by_day.setdefault(item.get("date", ""), []).append(
+                f"{item.get('stage', 'archive')}: {item.get('reason', '')}"
+            )
+
+        for d in sorted(known_days):
+            arch_meta = store.archive.read_meta(d, "close")
+            day_errs = failures_by_day.get(d, [])
+            # Real live opinion status for day `d`.
+            live_status = None
+            if d in live_days:
+                try:
+                    srcs = live_store.sources(d)
+                    check_chs = opinion_channels or ["vote", "forum", "snowball"]
+                    statuses = [(srcs.get(ch) or {}).get("status") for ch in check_chs]
+                    if all(st == "ready" for st in statuses):
+                        live_status = "ready"
+                    elif any(st in ("ready", "partial") for st in statuses):
+                        live_status = "partial"
+                except Exception:
+                    live_status = "partial"
+
+            if arch_meta:
+                records[d] = dict(
+                    status=arch_meta.get("status", "partial"),
+                    version=arch_meta.get("version"),
+                    source=arch_meta.get("source"),
+                    observed=arch_meta.get("fetched_at") or arch_meta.get("observed"),
+                    market_time=arch_meta.get("market_time"),
+                    fetched_at=arch_meta.get("fetched_at") or arch_meta.get("observed"),
+                    available_at=arch_meta.get("available_at"),
+                    published_at=arch_meta.get("published_at"),
+                    missing_fields=arch_meta.get("missing_fields") or [],
+                    required_missing=arch_meta.get("required_missing") or [],
+                    conflict_count=int(arch_meta.get("conflict_count") or 0),
+                    conflicts=arch_meta.get("conflicts") or [],
+                    errors=list(arch_meta.get("warnings") or []) + day_errs,
+                    backfillable="实时榜不可回补，其余可按来源保留期补采",
+                    live_opinion_status=live_status,
+                )
+            elif store.path(d).exists():
+                v1_meta, _ = store.rows(d)
+                has_sent = store.sentiment.path(d).exists()
+                missing = ["涨停/跌停明细归档（旧版 v1）"]
+                if not has_sent:
+                    missing.append("炸板池与昨日涨停池（旧版 v1）")
+                records[d] = dict(
+                    status="partial",
+                    version="legacy-v1",
+                    source=v1_meta.get("source"),
+                    observed=v1_meta.get("observed"),
+                    fetched_at=v1_meta.get("observed"),
+                    available_at=v1_meta.get("observed"),
+                    missing_fields=missing,
+                    required_missing=missing,
+                    errors=list(v1_meta.get("warnings") or []) + day_errs,
+                    backfillable="旧版快照保持不变，可使用缺项修复生成独立归档版本",
+                    live_opinion_status=live_status,
+                )
+            elif d in live_days:
+                records[d] = dict(
+                    status="missing",
+                    missing_fields=["全部必需收盘数据"],
+                    required_missing=["全部必需收盘数据"],
+                    live_opinion_status=live_status,
+                )
+            obs = records.get(d, {}).get("observed")
+            if obs and (last_success is None or obs > last_success):
+                last_success = obs
+
+        summary = compute_quality(
+            expected,
+            records,
+            source_meta=source_meta,
+            natural_days=natural_days,
+            now=now,
+        )
+        return dict(
+            demo=False,
+            last_success_at=last_success,
+            archive_failures=all_failures[-20:],
+            backups=store.archive.list_backups()[:10],
+            field_dictionary=FIELD_DICTIONARY,
+            schedule_templates=tasks,
+            candidate_sources=CANDIDATE_SOURCES,
+            **summary,
+        )
+
+    @router.post("/api/v1/market-heat/quality/restore-drill")
+    def restore_drill(body: RestoreDrillBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认隔离恢复校验")
+        return store.archive.restore_drill(backup_id=body.backup_id)
+
+    @router.post("/api/v1/market-heat/quality/backup")
+    def backup_archive(body: ConfirmBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行归档增量备份")
+        return store.archive.backup_archive()
+
+    @router.post("/api/v1/market-heat/quality/retry-missing")
+    def retry_missing(body: RetryBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行缺项重试")
+        target = body.day or datetime.now(SHANGHAI).date().isoformat()
+        try:
+            return store.repair_archive(target, allow_network_missing=bool(body.allow_network))
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @router.get("/api/v1/market-heat/quality/schedules")
+    def list_schedules():
+        return {"tasks": store.schedules.list_tasks()}
+
+    @router.post("/api/v1/market-heat/quality/schedules/run-due")
+    def run_due_schedules(request: Request, body: ConfirmBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行当前到期的归档调度任务")
+        from ai_quant_assistant.storage.heat_schedule import build_schedule_handlers
+        from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+
+        now = datetime.now(SHANGHAI)
+        today = now.date().isoformat()
+        open_days, cal_ok = load_open_days_verified(
+            getattr(request.app.state, "database", None), today, today
+        )
+        is_trading = (today in open_days) if (open_days is not None and cal_ok) else None
+        live = LiveOpinionStore(store)
+        results = store.schedules.tick(
+            now=now,
+            is_trading_day=is_trading,
+            handlers=build_schedule_handlers(store, live_opinion=live),
+        )
+        return {
+            "date": today,
+            "is_trading_day": is_trading,
+            "executed_count": len(results),
+            "results": results,
+        }
+
+    @router.post("/api/v1/market-heat/quality/schedules/{code}")
+    def update_schedule(code: str, body: ScheduleUpdateBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认修改归档调度配置")
+        try:
+            task = store.schedules.update_task(
+                code,
+                enabled=body.enabled,
+                run_time=body.time,
+                max_retries=body.max_retries,
+                timeout_seconds=body.timeout_seconds,
+                channels=body.channels,
+            )
+            return {"task": task}
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    return router

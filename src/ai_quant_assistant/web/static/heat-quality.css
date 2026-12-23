@@ -1,0 +1,35 @@
+.hq-kpis { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); padding:14px 0; margin-bottom:14px }
+.hq-kpis > div { display:grid; justify-items:center; align-content:center; gap:4px; padding:4px 8px; border-left:1px solid var(--line-soft); min-width:0; text-align:center }
+.hq-kpis > div:first-child { border-left:0 }
+.hq-kpis span { font-size:12px; color:var(--muted) }
+.hq-kpis strong { font-size:clamp(18px,1.8vw,24px); letter-spacing:-.02em; font-variant-numeric:tabular-nums }
+.hq-kpis small { font-size:11px; color:var(--muted) }
+.hq-range-label { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--muted) }
+.hq-grid { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(300px,1fr); gap:15px; align-items:start }
+.hq-section { margin-top:15px }
+.hq-tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; white-space:nowrap }
+.hq-tag.complete,.hq-tag.verified { background:color-mix(in srgb,var(--fall) 14%,transparent); color:var(--fall) }
+.hq-tag.partial,.hq-tag.verified_subset { background:color-mix(in srgb,#d97706 16%,transparent); color:#b45309 }
+.hq-tag.missing,.hq-tag.unverified { background:color-mix(in srgb,var(--rise) 14%,transparent); color:var(--rise) }
+.hq-tag.candidate { background:var(--tint); color:var(--accent) }
+[data-theme=dark] .hq-tag.partial,[data-theme=dark] .hq-tag.verified_subset { color:#fbbf24 }
+.hq-detail-list { display:grid; gap:10px; padding:14px 15px; font-size:13px }
+.hq-detail-list dt { color:var(--muted); font-size:12px }
+.hq-detail-list dd { margin:2px 0 0; overflow-wrap:anywhere }
+.hq-row-btn { color:var(--ink) !important; font-weight:600; min-height:0; padding:3px 6px !important }
+.hq-row.active { background:var(--tint) }
+#hq-status:not(:empty),#hq-error:not(:empty) { margin:8px 0; font-size:13px }
+#hq-error:not(:empty) { color:var(--rise) }
+#hq-drill-body { padding:12px 15px; font-size:13px }
+@media(max-width:980px) {
+  .hq-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); row-gap:12px }
+  .hq-kpis > div:nth-child(4) { border-left:0 }
+  .hq-grid { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:560px) {
+  .hq-kpis { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .hq-kpis > div { border-left:0; border-top:1px solid var(--line-soft); padding-top:10px }
+  .hq-kpis > div:nth-child(-n+2) { border-top:0; padding-top:4px }
+  .hq table { font-size:12px }
+  .hq :is(th,td) { padding:7px 8px }
+}

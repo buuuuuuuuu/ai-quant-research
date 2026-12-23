@@ -915,7 +915,15 @@ def heat_router(cache, templates, version, actor, store=None):
         try:
             day = store.refresh(lambda message: job.update(message=message))
             info = store.attention.summary(day)
-            warnings = info.get("warnings", []) if info else ["热情度未记录"]
+            warnings = list(info.get("warnings", [])) if info else ["热情度未记录"]
+            arch = store.last_archive_result or {}
+            if arch.get("status") == "failed":
+                warnings.append(f"归档写入失败（{arch.get('error') or '未知原因'}），可使用缺项重试修复")
+            elif arch.get("status") == "partial":
+                miss = "、".join(arch.get("missing_fields") or [])
+                warnings.append(f"归档部分完成{('：缺少 ' + miss) if miss else ''}")
+                if arch.get("conflict_count"):
+                    warnings.append(f"检测到 {arch['conflict_count']} 只跨池冲突股票")
             stages = {}
             for kind, label in (("vote", "上证指数投票"), ("forum", "股吧抽样")):
                 if not getattr(body, kind):
@@ -935,9 +943,11 @@ def heat_router(cache, templates, version, actor, store=None):
             if warnings:
                 message += " · " + " · ".join(warnings)
             job.update(
-                state="done",
+                state="partial" if arch.get("status") == "failed" else "done",
                 message=message,
                 day=day,
+                archive_status=arch.get("status"),
+                archive_error=arch.get("error"),
                 sources=info.get("sources", []),
                 opinions=stages,
                 warnings=warnings,
@@ -1020,4 +1030,7 @@ def heat_router(cache, templates, version, actor, store=None):
         background.add_task(collect, body)
         return job.copy()
 
+    from ai_quant_assistant.api.heat_research_routes import heat_research_router
+
+    router.include_router(heat_research_router(store, templates, version, actor, _demo_bundle))
     return router

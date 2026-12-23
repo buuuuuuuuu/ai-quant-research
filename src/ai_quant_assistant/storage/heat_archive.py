@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 from datetime import date, datetime
 from pathlib import Path
@@ -472,6 +473,34 @@ class HeatArchiveStore:
                 missing_fields.append("昨日涨停池")
             if snapshot.get("stocks") is None or not snapshot.get("stocks"):
                 missing_fields.append("全市场行情")
+
+            # Row-level required field integrity checks (P0-4).
+            bad_price = 0
+            bad_change = 0
+            unknown_status = 0
+            for r in records:
+                tstat = r.get("trade_status")
+                if tstat == "unknown":
+                    unknown_status += 1
+                    continue
+                if tstat == "trading":
+                    p = r.get("price")
+                    c = r.get("change")
+                    if (
+                        p is None
+                        or not isinstance(p, (int, float))
+                        or not math.isfinite(p)
+                        or p <= 0
+                    ):
+                        bad_price += 1
+                    if c is None or not isinstance(c, (int, float)) or not math.isfinite(c):
+                        bad_change += 1
+            if bad_price > 0:
+                missing_fields.append(f"个股收盘价缺失或无效（{bad_price} 只）")
+            if bad_change > 0:
+                missing_fields.append(f"个股涨跌幅缺失或无效（{bad_change} 只）")
+            if unknown_status > 0:
+                missing_fields.append(f"交易状态未知（{unknown_status} 只）")
             if not any(r.get("reason") for r in records):
                 missing_fields.append("涨停原因文本（暂无可靠源）")
 
@@ -675,8 +704,251 @@ class HeatArchiveStore:
                 note=f"归档备份失败：{exc}",
             )
 
-    def restore_drill(self, target_dir: Path | None = None) -> dict:
-        """Copy archive directories into an isolated folder and compare row counts & SHA-256."""
+    def snapshot_from_archive(self, day: str, channel: str = "close") -> dict | None:
+        """Reconstruct a lossless snapshot dict from the latest persisted archive version."""
+        path = self.latest_path(day, channel)
+        if not path or not path.exists():
+            return None
+        meta = self.read_meta(day, channel, path) or {}
+        rows = self.read_rows(day, channel=channel, path=path)
+        req_missing = set(meta.get("required_missing") or ())
+        stocks: dict[str, dict] = {}
+        up: dict[str, int] = {}
+        up_meta: dict[str, dict] = {}
+        zb: dict[str, dict] = {}
+        down: dict[str, int] = {}
+        dt_meta: dict[str, dict] = {}
+        yzt: dict[str, dict] = {}
+        for r in rows:
+            code = r["code"]
+            if r.get("in_universe"):
+                stocks[code] = dict(
+                    name=r.get("name"),
+                    industry=r.get("industry"),
+                    price=r.get("price"),
+                    change=r.get("change"),
+                    amount=r.get("amount"),
+                    float_cap=r.get("float_cap"),
+                    turnover=r.get("turnover"),
+                    trade_status=r.get("trade_status") or "unknown",
+                    is_st=r.get("is_st"),
+                )
+            pools = set((r.get("pool_memberships") or "").split(",")) - {""}
+            ls = r.get("limit_status")
+            if ls == "limit_up" or "up" in pools:
+                if r.get("lbc") is not None:
+                    up[code] = int(r["lbc"])
+                up_meta[code] = dict(
+                    lbc=r.get("lbc"),
+                    fbt=r.get("fbt"),
+                    lbt=r.get("lbt"),
+                    zbc=r.get("open_count"),
+                    open_count=r.get("open_count"),
+                    seal_amount=r.get("seal_amount"),
+                    seal_unit=r.get("seal_unit"),
+                    amount=r.get("amount"),
+                    price=r.get("price"),
+                    change=r.get("change"),
+                    industry=r.get("industry"),
+                    reason=r.get("reason"),
+                    reason_source=r.get("reason_source"),
+                )
+            if ls == "broken" or "zb" in pools:
+                zb[code] = dict(
+                    fbt=r.get("fbt"),
+                    zbc=r.get("open_count"),
+                    open_count=r.get("open_count"),
+                    amount=r.get("amount"),
+                    price=r.get("price"),
+                    change=r.get("change"),
+                    industry=r.get("industry"),
+                )
+            if ls == "limit_down" or "down" in pools:
+                down[code] = 1
+                dt_meta[code] = dict(
+                    fbt=r.get("fbt"),
+                    lbt=r.get("lbt"),
+                    open_count=r.get("open_count"),
+                    seal_amount=r.get("seal_amount"),
+                    seal_unit=r.get("seal_unit"),
+                    amount=r.get("amount"),
+                    price=r.get("price"),
+                    change=r.get("change"),
+                    industry=r.get("industry"),
+                    days_down=r.get("days_down"),
+                )
+            if r.get("yzt_flag"):
+                yzt[code] = dict(
+                    lbc=r.get("yzt_lbc"),
+                    fbt=r.get("yzt_fbt"),
+                    change=r.get("yzt_change"),
+                )
+        return dict(
+            date=day,
+            source=meta.get("source") or "东方财富",
+            benchmark=meta.get("benchmark"),
+            stocks=None if "全市场行情" in req_missing else stocks,
+            up=None if "涨停池" in req_missing else up,
+            up_meta=None if "涨停池" in req_missing else up_meta,
+            down=None if "跌停池" in req_missing else down,
+            dt_meta=None if "跌停池" in req_missing else dt_meta,
+            zb=None if "炸板池" in req_missing else zb,
+            yesterday_zt=None if "昨日涨停池" in req_missing else yzt,
+            market_time=meta.get("market_time"),
+            fetched_at=meta.get("fetched_at") or meta.get("observed"),
+            available_at=meta.get("available_at"),
+            warnings=list(meta.get("warnings") or []),
+        )
+
+    def default_backup_root(self) -> Path:
+        return self.cache.parent / "heat-archive-backups"
+
+    def list_backups(self, backup_root: Path | None = None) -> list[dict]:
+        """List persisted archive backups sorted newest-first."""
+        root = Path(backup_root) if backup_root else self.default_backup_root()
+        if not root.exists():
+            return []
+        found = []
+        for d in sorted(root.iterdir(), reverse=True):
+            if not d.is_dir() or d.name.startswith("."):
+                continue
+            manifest_path = d / "manifest.json"
+            if not manifest_path.is_file():
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                found.append(
+                    dict(
+                        backup_id=d.name,
+                        path=str(d),
+                        generated_at=manifest.get("generated_at"),
+                        file_count=manifest.get("file_count", 0),
+                        total_bytes=manifest.get("total_bytes", 0),
+                    )
+                )
+            except Exception as exc:
+                found.append(
+                    dict(
+                        backup_id=d.name,
+                        path=str(d),
+                        generated_at=None,
+                        file_count=0,
+                        total_bytes=0,
+                        error=str(exc),
+                    )
+                )
+        return found
+
+    def restore_from_backup(
+        self,
+        backup_id: str | None = None,
+        *,
+        backup_root: Path | None = None,
+        target_dir: Path | None = None,
+    ) -> dict:
+        """Restore and checksum-verify strictly from a persisted backup directory (P1-3)."""
+        root = Path(backup_root) if backup_root else self.default_backup_root()
+        if backup_id:
+            if "/" in backup_id or "\\" in backup_id or backup_id.startswith("."):
+                return dict(
+                    status="failed",
+                    backup_id=backup_id,
+                    checked_files=0,
+                    verified_files=0,
+                    total_bytes=0,
+                    mismatches=[],
+                    errors=[{"path": backup_id, "reason": "非法备份编号"}],
+                    checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                    note="非法备份编号。",
+                )
+            backup_dir = root / backup_id
+        else:
+            backups = self.list_backups(root)
+            if not backups:
+                return dict(
+                    status="empty",
+                    backup_id=None,
+                    checked_files=0,
+                    verified_files=0,
+                    total_bytes=0,
+                    mismatches=[],
+                    errors=[],
+                    checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                    note="未找到任何持久化备份，请先创建备份再执行恢复演练。",
+                )
+            backup_id = backups[0]["backup_id"]
+            backup_dir = root / backup_id
+
+        manifest_path = backup_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return dict(
+                status="failed",
+                backup_id=backup_id,
+                checked_files=0,
+                verified_files=0,
+                total_bytes=0,
+                mismatches=["manifest.json"],
+                errors=[{"path": "manifest.json", "reason": "备份清单缺失"}],
+                checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                note="持久化备份缺少 manifest.json，恢复校验失败。",
+            )
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return dict(
+                status="failed",
+                backup_id=backup_id,
+                checked_files=0,
+                verified_files=0,
+                total_bytes=0,
+                mismatches=["manifest.json"],
+                errors=[{"path": "manifest.json", "reason": f"清单解析失败：{exc}"}],
+                checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                note="备份清单损坏，恢复校验失败。",
+            )
+
+        files = manifest.get("files") or []
+        if not files:
+            return dict(
+                status="empty",
+                backup_id=backup_id,
+                checked_files=0,
+                verified_files=0,
+                total_bytes=0,
+                mismatches=[],
+                errors=[],
+                checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                note="备份清单为空，未返回 verified。",
+            )
+
+        def _run(dest: Path) -> dict:
+            res = self._verify_copy_from(backup_dir, manifest, dest)
+            res["backup_id"] = backup_id
+            res["source_kind"] = "persisted_backup"
+            if res["status"] == "verified":
+                res["note"] = f"已从持久化备份 {backup_id} 隔离恢复并完成行数与 SHA-256 校验。"
+            else:
+                res["status"] = "failed"
+                res["note"] = f"持久化备份 {backup_id} 存在损坏、缺失或校验不一致，恢复演练失败。"
+            return res
+
+        if target_dir is None:
+            with TemporaryDirectory(prefix="heat-backup-restore-") as temp_root:
+                return _run(Path(temp_root))
+        return _run(Path(target_dir))
+
+    def restore_drill(
+        self,
+        target_dir: Path | None = None,
+        *,
+        backup_id: str | None = None,
+        backup_root: Path | None = None,
+    ) -> dict:
+        """Restore drill: verify strictly from persisted backup when available; never fake empty."""
+        root = Path(backup_root) if backup_root else self.default_backup_root()
+        if backup_id or self.list_backups(root):
+            return self.restore_from_backup(backup_id, backup_root=root, target_dir=target_dir)
+        # Fallback when no persisted backup exists yet: report empty or verify live archive explicitly.
         source_manifest = self.archive_manifest()
         if source_manifest["errors"]:
             return dict(
@@ -698,22 +970,34 @@ class HeatArchiveStore:
                 mismatches=[],
                 errors=[],
                 checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-                note="归档为空，暂无可校验文件；未返回 verified。",
+                note="归档与备份均为空，暂无可校验文件；未返回 verified。",
             )
-        if target_dir is None:
-            with TemporaryDirectory(prefix="heat-archive-drill-") as temp_root:
-                return self._verify_copy(source_manifest, Path(temp_root))
-        return self._verify_copy(source_manifest, Path(target_dir))
+        return dict(
+            status="empty",
+            source_kind="no_backup",
+            checked_files=0,
+            verified_files=0,
+            total_bytes=source_manifest["total_bytes"],
+            mismatches=[],
+            errors=[],
+            checked_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            note="尚未创建持久化备份，无法执行备份恢复演练；请先点击「创建备份」。",
+        )
 
     def _verify_copy(self, source_manifest: dict, dest: Path) -> dict:
+        return self._verify_copy_from(self.cache, source_manifest, dest)
+
+    def _verify_copy_from(self, src_root: Path, source_manifest: dict, dest: Path) -> dict:
         dest.mkdir(parents=True, exist_ok=True)
         mismatches = []
         errors = []
         verified = 0
         for item in source_manifest["files"]:
-            src = self.cache / item["path"]
+            src = src_root / item["path"]
             dst = dest / item["path"]
             try:
+                if not src.is_file():
+                    raise FileNotFoundError("文件缺失")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 dst_rows = pq.read_metadata(dst).num_rows

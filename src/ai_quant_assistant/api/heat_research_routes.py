@@ -957,12 +957,6 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
     def breadth_backfill(request: Request, body: dict, demo: bool = False):
         if demo or not isinstance(body, dict) or body.get("confirm") is not True:
             raise HTTPException(422, "请在正式页面确认历史日线补齐计划")
-        batch_size = int(body.get("batch_size") or 50)
-        if not (10 <= batch_size <= 200):
-            raise HTTPException(422, "每批数量必须在 10 到 200 之间")
-        mode = str(body.get("mode") or "incremental").strip()
-        if mode not in ("incremental", "resync"):
-            raise HTTPException(422, "同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
         execute = bool(body.get("execute") is True)
         allow_network = bool(body.get("allow_network") is True)
         retry_only = bool(body.get("retry_only") is True)
@@ -981,6 +975,28 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
 
         bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
         cur_state = bf_store.read()
+        confirmed = bool(execute and cur_state.get("confirmed"))
+
+        # Inherit omitted params from confirmed checkpoint; validate any explicitly supplied value.
+        if body.get("batch_size") is not None:
+            batch_size = int(body["batch_size"])
+        elif confirmed:
+            batch_size = int(cur_state.get("batch_size") or 50)
+        else:
+            batch_size = 50
+        if not (10 <= batch_size <= 200):
+            raise HTTPException(422, "每批数量必须在 10 到 200 之间")
+
+        raw_mode = body.get("mode")
+        if raw_mode is not None and str(raw_mode).strip():
+            mode = str(raw_mode).strip()
+        elif confirmed:
+            mode = str(cur_state.get("mode") or "incremental").strip()
+        else:
+            mode = "incremental"
+        if mode not in ("incremental", "resync"):
+            raise HTTPException(422, "同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
+
         db = getattr(request.app.state, "database", None)
         if db is None or not getattr(db, "path", None) or not db.path.exists():
             raise HTTPException(
@@ -988,30 +1004,66 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 "本地数据库不可用，无法确定证券范围；未覆盖已有补齐计划，未发起联网下载。",
             )
 
-        # Keep execute aligned with the confirmed checkpoint window when body omits dates.
-        if execute and cur_state.get("confirmed"):
-            if "batch_size" in body and int(cur_state["batch_size"]) != batch_size:
+        raw_start = body.get("start_date")
+        req_start_provided = raw_start is not None and bool(str(raw_start).strip())
+        raw_end = body.get("end_date")
+        req_end_provided = raw_end is not None and bool(str(raw_end).strip())
+        raw_target = body.get("target_days")
+        req_target_provided = raw_target is not None
+
+        if req_target_provided:
+            target_days = int(raw_target)
+        elif confirmed:
+            target_days = int(cur_state.get("target_days") or 252)
+        else:
+            target_days = 252
+        if not (1 <= target_days <= 2000):
+            raise HTTPException(422, "目标覆盖交易日数必须在 1 到 2000 之间")
+
+        # Strict consistency check for BOTH normal execution and failure retry against confirmed checkpoint.
+        if confirmed:
+            if body.get("batch_size") is not None and int(cur_state["batch_size"]) != batch_size:
                 raise HTTPException(
                     409,
                     f"已确认计划的每批数量为 {cur_state['batch_size']} 只，当前参数为 {batch_size} 只；"
                     "请先重新点击「确认补齐计划」或保持原参数。",
                 )
-            if "mode" in body and str(cur_state.get("mode") or "incremental") != mode:
+            if (
+                raw_mode is not None
+                and str(raw_mode).strip()
+                and str(cur_state.get("mode") or "incremental") != mode
+            ):
                 raise HTTPException(
                     409,
                     f"已确认计划的同步模式为 {cur_state.get('mode') or 'incremental'}，当前参数为 {mode}；"
                     "请先重新点击「确认补齐计划」或保持原模式。",
                 )
-            req_start = body.get("start_date") or cur_state.get("start_date")
-            req_end = body.get("end_date") or cur_state.get("end_date")
-            target_days = int(body.get("target_days") or cur_state.get("target_days") or 252)
+            saved_start = str(cur_state.get("start_date") or "")
+            saved_end = str(cur_state.get("end_date") or "")
+            saved_target = int(cur_state.get("target_days") or 252)
+            if req_start_provided and str(raw_start).strip() != saved_start:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的起始日期为 {saved_start or '未设定'}，当前参数为 {str(raw_start).strip()}；"
+                    "请先重新点击「确认补齐计划」或保持原窗口。",
+                )
+            if req_end_provided and str(raw_end).strip() != saved_end:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的结束日期为 {saved_end or '未设定'}，当前参数为 {str(raw_end).strip()}；"
+                    "请先重新点击「确认补齐计划」或保持原窗口。",
+                )
+            if req_target_provided and target_days != saved_target:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的目标覆盖天数为 {saved_target} 日，当前参数为 {target_days} 日；"
+                    "请先重新点击「确认补齐计划」或保持原参数。",
+                )
+            req_start = saved_start or None
+            req_end = saved_end or None
         else:
-            req_start = body.get("start_date")
-            req_end = body.get("end_date")
-            target_days = int(body.get("target_days") or 252)
-
-        if not (1 <= target_days <= 2000):
-            raise HTTPException(422, "目标覆盖交易日数必须在 1 到 2000 之间")
+            req_start = str(raw_start).strip() if req_start_provided else None
+            req_end = str(raw_end).strip() if req_end_provided else None
 
         today_str = datetime.now(SHANGHAI).date().isoformat()
         # Never swallow DB or security_master query errors — surface HTTP 503 and preserve checkpoint.

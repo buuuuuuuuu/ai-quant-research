@@ -1361,3 +1361,147 @@ def test_backfill_resync_refetches_and_counts_new_rows(tmp_path, monkeypatch):
     assert out4["batch_id"] != out3["batch_id"]
     assert out4["rows_written"] == out1["rows_written"]
     assert len(bar_calls) == 8
+
+
+def test_backfill_cross_date_param_mismatch_returns_409_and_inherits_omitted(tmp_path):
+    """Round-7 P1: Cross-date/param mismatch on execute or retry_only MUST return 409 without mutating checkpoint or calling network."""
+    from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+    settings = _settings(tmp_path / "r7_xdate")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    days = _weekdays(date(2025, 1, 2), 252)
+    win_start = days[0].isoformat()
+    win_end = days[-1].isoformat()
+    syms = [f"{600000 + i:06d}" for i in range(12)]
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{s}", s, f"S{s}") for s in syms],
+        )
+
+    calls: list[tuple[list[str], str, str]] = []
+    fail_first = True
+
+    def spy_exec(chunk, sd, ed):
+        calls.append((list(chunk), sd, ed))
+        if fail_first:
+            return {
+                "rows_written": 0,
+                "failed": {chunk[0]: "boom"},
+                "failed_partitions": {
+                    f"{chunk[0]}:qfq:2025": {
+                        "symbol": chunk[0],
+                        "status": "failed",
+                        "error": "boom",
+                    }
+                },
+            }
+        return {"rows_written": len(chunk) * 5, "failed": {}, "failed_partitions": {}}
+
+    bf = HeatBackfillStore(settings.cache_dir / "market-archive-v1")
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = spy_exec
+
+    with TestClient(app) as client:
+        # Confirm incremental plan (batch_size=10, target_days=252, win_start..win_end).
+        r_plan = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "mode": "incremental",
+                "batch_size": 10,
+                "target_days": 252,
+                "start_date": win_start,
+                "end_date": win_end,
+            },
+        )
+        assert r_plan.status_code == 200
+        snap_before = bf.read()
+
+        # Any mismatch on execute=True MUST return 409, leave checkpoint intact, zero calls!
+        bad_payloads = [
+            {"confirm": True, "execute": True, "start_date": "2024-06-01"},
+            {"confirm": True, "execute": True, "end_date": "2025-11-01"},
+            {"confirm": True, "execute": True, "target_days": 120},
+            {"confirm": True, "execute": True, "mode": "resync"},
+            {"confirm": True, "execute": True, "batch_size": 20},
+        ]
+        for p in bad_payloads:
+            resp = client.post("/api/v1/market-heat/breadth/backfill", json=p)
+            assert resp.status_code == 409, p
+            assert calls == []
+            assert bf.read() == snap_before
+
+        # Omitting all optional params inherits confirmed plan cleanly (batch 1: 10 syms, 1 fails).
+        r_run = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True},
+        )
+        assert r_run.status_code == 200 and r_run.json()["executed"] is True
+        assert calls[0] == (syms[:10], win_start, win_end)
+        snap_after_fail = bf.read()
+        assert snap_after_fail["failed_count"] == 1
+        assert snap_after_fail["pending_count"] == 2
+
+        # Cross-date / param mismatch on retry_only=True MUST also return 409 without mutating checkpoint or calling executor!
+        calls.clear()
+        for p in bad_payloads:
+            retry_p = {**p, "retry_only": True}
+            resp = client.post("/api/v1/market-heat/breadth/backfill", json=retry_p)
+            assert resp.status_code == 409, retry_p
+            assert calls == []
+            assert bf.read() == snap_after_fail
+
+        # Retrying with omitted params inherits confirmed plan and retries ONLY the failed symbol on win_start..win_end.
+        fail_first = False
+        r_retry = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True, "retry_only": True},
+        )
+        assert r_retry.status_code == 200
+        assert calls == [([syms[0]], win_start, win_end)]
+        assert bf.read()["failed_count"] == 0
+
+        # Confirm resync plan and verify cross-date mismatch returns 409 while omitted params inherit resync!
+        calls.clear()
+        r_rs = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "mode": "resync",
+                "batch_size": 12,
+                "target_days": 252,
+                "start_date": win_start,
+                "end_date": win_end,
+            },
+        )
+        assert r_rs.status_code == 200
+        snap_rs = bf.read()
+        assert snap_rs["mode"] == "resync"
+
+        resp_rs_bad = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True, "end_date": "2025-10-10"},
+        )
+        assert resp_rs_bad.status_code == 409
+        assert calls == []
+        assert bf.read() == snap_rs
+
+        r_rs_run = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True},
+        )
+        assert r_rs_run.status_code == 200 and r_rs_run.json()["state"]["mode"] == "resync"
+        assert calls == [(syms, win_start, win_end)]

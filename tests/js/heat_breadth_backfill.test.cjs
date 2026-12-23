@@ -131,3 +131,85 @@ test("backfill button disables on incremental complete, enables on resync, and f
   get("sync-mode").onchange();
   assert.equal(get("backfill-run").disabled, true);
 });
+
+test("switching historical date to mismatched window disables run and retry buttons with re-confirm hint", async () => {
+  const confirmedState = {
+    status: "partial",
+    confirmed: true,
+    mode: "incremental",
+    batch_size: 10,
+    target_days: 252,
+    start_date: "2025-01-02",
+    end_date: "2025-12-19",
+    total_symbols: 12,
+    completed_count: 9,
+    pending_count: 2,
+    failed_count: 1,
+    failed_partition_count: 1,
+    remaining_batches: 1,
+    retry_batches: 1,
+  };
+  const makePlan = (ws, we) => ({
+    mode: "incremental",
+    price_basis: "qfq",
+    source: "本地 published_daily_bar JOIN security_master",
+    available_days: 200,
+    target_days: 252,
+    security_count: 12,
+    covered_security_count: 0,
+    uncovered_security_count: 12,
+    window_start: ws,
+    window_end: we,
+    estimated_rows: 624,
+    estimated_disk_mb: 0.1,
+    estimated_batches: 2,
+    estimated_peak_ram_mb: 128,
+    status: "ready",
+    can_execute: true,
+    note: "待补 12 只",
+  });
+
+  const {get} = harness(async url => {
+    const u = String(url);
+    const isOld = u.includes("day=2025-10-15");
+    return {
+      ok: true,
+      json: async () => ({
+        date: isOld ? "2025-10-15" : "2025-12-19",
+        dates: ["2025-10-15", "2025-12-19"],
+        history: [],
+        samples: [],
+        industry_breadth: {rows: [], up_count: 0, total_count: 0},
+        backfill_plan: isOld
+          ? makePlan("2024-10-20", "2025-10-15")
+          : makePlan("2025-01-02", "2025-12-19"),
+        backfill_state: confirmedState,
+      }),
+    };
+  });
+
+  await new Promise(r => setImmediate(r));
+  // Matching window -> both run and retry enabled!
+  assert.equal(get("backfill-run").disabled, false);
+  assert.equal(get("backfill-retry").hidden, false);
+  assert.equal(get("backfill-retry").disabled, false);
+  assert.doesNotMatch(get("backfill-progress").textContent, /不一致/);
+
+  // Switch date to historical day whose window differs from confirmed checkpoint!
+  get("date").value = "2025-10-15";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").hidden, false);
+  assert.equal(get("backfill-retry").disabled, true);
+  assert.match(get("backfill-progress").textContent, /不一致.*重新点击「确认补齐计划」/);
+
+  // Switch back to confirmed date -> both buttons re-enabled!
+  get("date").value = "2025-12-19";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-run").disabled, false);
+  assert.equal(get("backfill-retry").disabled, false);
+  assert.doesNotMatch(get("backfill-progress").textContent, /不一致/);
+});
+

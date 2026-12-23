@@ -464,3 +464,108 @@ def test_breadth_backfill_batched_checkpoint_and_resume(tmp_path):
             json={"confirm": True, "batch_size": 10, "execute": True},
         ).json()
         assert r3["status"] == "complete" and r3["state"]["completed_count"] == 15
+
+
+def test_historical_industry_immutability(tmp_path):
+    """P0-1: Changing security_master.industry MUST NOT alter historical industry_breadth."""
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    days = _weekdays(date(2025, 3, 3), 22)
+    target = days[-1]
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', ?, 'akshare', 'b1')""",
+            [
+                ("SSE.600101", "600101", "有历史行业", "电子"),
+                ("SSE.600102", "600102", "无历史行业", "银行"),
+            ],
+        )
+        conn.execute(
+            """INSERT INTO security_industry_history
+               (record_id, security_id, classification_system, industry_code, industry_name,
+                effective_from, effective_until, published_at, knowledge_time, history_mode, source, source_batch_id)
+               VALUES ('r_pit', 'SSE.600101', 'sw', '270000', '半导体', '2024-01-01', NULL, ?, ?, 'verified_history', 'akshare', 'b1')""",
+            [datetime(2024, 1, 1, 9, 0), datetime(2024, 1, 1, 9, 0)],
+        )
+        rows = []
+        for idx, d in enumerate(days):
+            c1 = 10.0 if idx < len(days) - 1 else 10.5
+            c2 = 10.0 if idx < len(days) - 1 else 9.5
+            rows.append(
+                ("SSE.600101", d, "qfq", c1, c1, c1, c1, 1000.0, 10000.0, "b1", "published")
+            )
+            rows.append(
+                ("SSE.600102", d, "qfq", c2, c2, c2, c2, 1000.0, 10000.0, "b1", "published")
+            )
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+    with TestClient(create_app(settings)) as client:
+        before = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=7").json()
+        ib1 = before["industry_breadth"]
+        # Only 600101 has PIT history; 600102 MUST be excluded from historical industry_breadth!
+        assert ib1["pit_member_count"] == 1
+        assert ib1["excluded_no_pit_count"] == 1
+        assert ib1["coverage"] == 50.0
+        assert [r["industry"] for r in ib1["rows"]] == ["半导体"]
+        assert ib1["up_count"] == 1 and ib1["total_count"] == 1 and ib1["rate"] == 100.0
+
+        # Mutate security_master.industry while keeping historical prices unchanged!
+        with db.connect() as conn:
+            conn.execute("UPDATE security_master SET industry = '全新变更行业'")
+
+        after = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=7").json()
+        ib2 = after["industry_breadth"]
+        assert ib2 == ib1
+        s2 = next(s for s in after["samples"] if s["code"] == "600102")
+        assert s2["reference_industry"] == "全新变更行业"
+        assert s2["industry_in_history"] is False
+
+
+def test_backfill_partial_failure_retries_only_failed_symbols(tmp_path):
+    """P0-2: 10 symbols, 9 ok + 1 fail -> NOT complete, retry ONLY the 1 failed symbol, clear on success."""
+    from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+    bf = HeatBackfillStore(tmp_path / "bf")
+    syms = [f"{600000 + i:06d}" for i in range(10)]
+    bf.confirm_plan(symbols=syms, start_date="2025-01-01", end_date="2025-12-31", batch_size=10)
+
+    seen_chunks = []
+
+    def exec_partial(chunk, sd, ed):
+        seen_chunks.append(list(chunk))
+        if len(seen_chunks) == 1:
+            return {"rows_written": 90, "failed": {"600009": "timeout"}}
+        return {"rows_written": 10, "failed": {}}
+
+    st1 = bf.run_next_batch(executor=exec_partial, max_batches=1)
+    assert st1["status"] == "partial"  # NEVER complete while 600009 failed!
+    assert st1["completed_count"] == 9
+    assert st1["failed_count"] == 1
+    assert st1["failed_symbols"] == ["600009"]
+    assert st1["pending_count"] == 1
+
+    # Next run retries ONLY the 1 failed symbol!
+    st2 = bf.run_next_batch(executor=exec_partial, max_batches=1, retry_only=True)
+    assert seen_chunks[1] == ["600009"]
+    assert st2["status"] == "complete"
+    assert st2["completed_count"] == 10
+    assert st2["failed_count"] == 0
+    assert st2["failed_symbols"] == []
+    assert st2["pending_count"] == 0

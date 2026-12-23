@@ -603,10 +603,11 @@ def compute_breadth_from_duckdb(
             SELECT
                 s.symbol,
                 s.name,
-                COALESCE(pi.industry_name, s.industry) AS industry,
+                pi.industry_name AS pit_industry,
+                s.industry AS ref_industry,
                 CASE
                     WHEN pi.industry_name IS NOT NULL THEN 'security_industry_history(' || pi.history_mode || ')'
-                    WHEN s.industry IS NOT NULL AND s.industry != '' THEN 'security_master(当前快照，非历史时点)'
+                    WHEN s.industry IS NOT NULL AND s.industry != '' THEN 'security_master(当前快照，仅参考不计入历史指标)'
                     ELSE '缺失'
                 END AS industry_source,
                 db.close AS day_close,
@@ -672,10 +673,11 @@ def compute_breadth_from_duckdb(
             SELECT
                 s.symbol,
                 s.name,
-                COALESCE(pi.industry_name, s.industry) AS industry,
+                pi.industry_name AS pit_industry,
+                s.industry AS ref_industry,
                 CASE
                     WHEN pi.industry_name IS NOT NULL THEN 'security_industry_history(' || pi.history_mode || ')'
-                    WHEN s.industry IS NOT NULL AND s.industry != '' THEN 'security_master(当前快照，非历史时点)'
+                    WHEN s.industry IS NOT NULL AND s.industry != '' THEN 'security_master(当前快照，仅参考不计入历史指标)'
                     ELSE '缺失'
                 END AS industry_source,
                 db.close AS day_close,
@@ -710,6 +712,8 @@ def compute_breadth_from_duckdb(
     samples = []
     pit_ind_count = 0
     master_ind_count = 0
+    pit_member_count = 0
+    excluded_no_pit_count = 0
     ma20_num = ma20_den = ma60_num = ma60_den = hi252_num = hi252_den = lo60_num = lo60_den = 0
     adv_num = adv_den = 0
     changes: list[float] = []
@@ -718,7 +722,8 @@ def compute_breadth_from_duckdb(
         (
             sym,
             name,
-            ind,
+            pit_ind,
+            ref_ind,
             ind_src,
             day_close,
             day_vol,
@@ -731,10 +736,12 @@ def compute_breadth_from_duckdb(
             cnt252,
             prev_max251,
         ) = row
-        ind = (ind or "").strip() or None
-        if ind_src.startswith("security_industry_history"):
+        pit_ind = (pit_ind or "").strip() or None
+        ref_ind = (ref_ind or "").strip() or None
+        display_ind = pit_ind or ref_ind
+        if pit_ind:
             pit_ind_count += 1
-        elif ind_src.startswith("security_master"):
+        elif ref_ind:
             master_ind_count += 1
         is_st = "ST" in str(name or "").upper()
         reasons = []
@@ -748,7 +755,9 @@ def compute_breadth_from_duckdb(
                     dict(
                         code=sym,
                         name=name or sym,
-                        industry=ind,
+                        industry=display_ind,
+                        reference_industry=ref_ind,
+                        industry_in_history=bool(pit_ind),
                         industry_source=ind_src,
                         is_st=is_st,
                         trade_status="suspended",
@@ -775,8 +784,13 @@ def compute_breadth_from_duckdb(
             if chg > 0:
                 adv_num += 1
             changes.append(chg)
-            if ind:
-                ind_changes[ind].append(chg)
+            # P0-1: Historical industry breadth MUST use ONLY point-in-time `pit_ind`,
+            # NEVER current `security_master.industry` (`ref_ind`)!
+            if pit_ind:
+                ind_changes[pit_ind].append(chg)
+                pit_member_count += 1
+            else:
+                excluded_no_pit_count += 1
         else:
             reasons.append("缺上一连续交易日前收（无法计算涨跌幅）")
 
@@ -839,7 +853,9 @@ def compute_breadth_from_duckdb(
                 dict(
                     code=sym,
                     name=name or sym,
-                    industry=ind,
+                    industry=display_ind,
+                    reference_industry=ref_ind,
+                    industry_in_history=bool(pit_ind),
                     industry_source=ind_src,
                     is_st=is_st,
                     trade_status="trading" if day_close is not None else "unknown",
@@ -872,8 +888,9 @@ def compute_breadth_from_duckdb(
     ind_rows.sort(key=lambda r: (-r["equal_weight_change"], r["industry"]))
     bchg = bench_map.get(selected)
     median_chg = round(float(median(changes)), 2) if changes else None
+    ind_cov = _rate(pit_member_count, adv_den)
     ind_note = (
-        f"历史行业（knowledge_time≤{selected}）{pit_ind_count} 只，主表当前快照 {master_ind_count} 只"
+        f"历史行业（knowledge_time≤{selected}）{pit_ind_count} 只（纳入统计），主表当前快照 {master_ind_count} 只（仅参考，已排除出历史行业指标）"
         if (pit_ind_count or master_ind_count)
         else "无行业分类"
     )
@@ -926,6 +943,9 @@ def compute_breadth_from_duckdb(
             up_count=ind_up,
             total_count=len(ind_rows),
             rate=_rate(ind_up, len(ind_rows)),
+            pit_member_count=pit_member_count,
+            excluded_no_pit_count=excluded_no_pit_count,
+            coverage=ind_cov,
             rows=ind_rows,
         ),
         excluded_reasons=excluded_reasons,

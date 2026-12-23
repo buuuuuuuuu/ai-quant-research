@@ -651,4 +651,594 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             **current_result,
         )
 
+    def _breadth_demo_panel():
+        from datetime import date as _date
+        from datetime import timedelta as _td
+        from functools import lru_cache
+        from math import sin as _sin
+
+        @lru_cache(maxsize=1)
+        def _build():
+            days = []
+            cur = _date(2025, 11, 1)
+            while len(days) < 270:
+                if cur.weekday() < 5:
+                    days.append(cur.isoformat())
+                cur += _td(days=1)
+            industries = ["电子", "机械", "医药", "银行"]
+            codes = [f"{600000 + i:06d}" for i in range(1, 25)]
+            closes = {c: [] for c in codes}
+            bench = []
+            for t in range(len(days)):
+                b = round(0.8 * _sin(t / 7) + (0.6 if t % 9 == 0 else 0.0), 2)
+                bench.append(b)
+                for idx, c in enumerate(codes):
+                    if idx == 23 and t < 255:
+                        closes[c].append(None)  # simulate recent IPO with insufficient history
+                        continue
+                    drift = (idx % 5 - 2) * 0.06
+                    val = (
+                        20.0
+                        + idx * 0.8
+                        + 3.5 * _sin(t / 13 + idx * 0.7)
+                        + 1.4 * _sin(t / 4 + idx * 0.3)
+                        + drift * t * 0.25
+                    )
+                    # Create a clean index-up / median-down divergence on every 9th day.
+                    if t % 9 == 0 and idx >= 4:
+                        val -= 0.75
+                    closes[c].append(round(max(1.0, val), 2))
+            return days, codes, industries, closes, bench
+
+        return _build()
+
+    @router.get("/market/heat/breadth", include_in_schema=False)
+    def breadth_page(request: Request, demo: bool = False, day: str = ""):
+        return templates.TemplateResponse(
+            request=request,
+            name="heat-breadth.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "day": day},
+        )
+
+    @router.get("/api/v1/market-heat/breadth")
+    def breadth_api(
+        request: Request,
+        day: str | None = None,
+        days: int = Query(90, ge=7, le=180),
+        demo: bool = False,
+    ):
+        from ai_quant_assistant.research.heat_breadth import compute_breadth
+
+        if demo:
+            all_days, codes, industries, closes, bench = _breadth_demo_panel()
+            selected = day if day else all_days[-1]
+            if selected not in all_days:
+                raise HTTPException(404, "该日没有模拟数据")
+            end_idx = all_days.index(selected)
+            start_idx = max(0, end_idx - days + 1)
+            history = []
+            current = None
+            for i in range(start_idx, end_idx + 1):
+                uni = []
+                for idx, c in enumerate(codes):
+                    c_now = closes[c][i]
+                    c_prev = closes[c][i - 1] if i > 0 else None
+                    chg = round((c_now / c_prev - 1) * 100, 2) if (c_now and c_prev) else None
+                    uni.append(
+                        dict(
+                            code=c,
+                            name=f"{'ST' if idx == 1 else ''}{industries[idx % 4]}{idx + 1}",
+                            industry=industries[idx % 4],
+                            change=chg,
+                            trade_status="trading" if c_now is not None else "suspended",
+                            is_st=(idx == 1),
+                        )
+                    )
+                sub_closes = {c: closes[c][: i + 1] for c in codes}
+                res = compute_breadth(
+                    all_days[i],
+                    uni,
+                    sub_closes,
+                    benchmark_change=bench[i],
+                    price_basis="qfq（模拟）",
+                    scope_note="模拟 24 只跨 4 行业样本（含 1 只次新股与 1 只 ST 股）",
+                )
+                history.append(
+                    dict(
+                        date=all_days[i],
+                        ma20_rate=res["ma20"]["rate"],
+                        ma60_rate=res["ma60"]["rate"],
+                        benchmark_change=res["benchmark_change"],
+                        median_change=res["median_change"],
+                        index_up_median_down=res["index_up_median_down"],
+                    )
+                )
+                if i == end_idx:
+                    current = res
+            return dict(
+                demo=True,
+                dates=all_days[-180:],
+                note="模拟演示数据（含 270 个交易日以展示 252 日新高与指数/中位数背离）。",
+                backfill_plan=dict(
+                    price_basis="qfq（模拟）",
+                    source="确定性模拟面板",
+                    available_days=len(all_days),
+                    note="模拟数据不连接上游。",
+                ),
+                history=history,
+                **current,
+            )
+
+        # Real mode: read-only from local DuckDB Schema v23 (published_daily_bar JOIN security_master).
+        from ai_quant_assistant.research.heat_breadth import (
+            build_backfill_plan,
+            compute_breadth_from_duckdb,
+        )
+
+        db = getattr(request.app.state, "database", None)
+        avail_days: list[str] = []
+        sec_count = 0
+        if db and getattr(db, "path", None) and db.path.exists():
+            try:
+                with db.connect(read_only=True) as conn:
+                    d_rows = conn.execute(
+                        """SELECT DISTINCT trade_date FROM published_daily_bar
+                           WHERE adjustment='qfq' ORDER BY trade_date"""
+                    ).fetchall()
+                    avail_days = [r[0].isoformat() for r in d_rows]
+                    sec_count = int(
+                        conn.execute("SELECT COUNT(*) FROM security_master").fetchone()[0]
+                    )
+            except Exception:
+                avail_days = []
+
+        if not avail_days:
+            heat_days = store.dates()
+            plan = build_backfill_plan(
+                price_basis="qfq",
+                source="本地 published_daily_bar（空）",
+                available_days=0,
+                security_count=sec_count,
+                note="暂未发现本地前复权日线。请在数据中心或确认下方回补计划后按批次增量同步。",
+            )
+            if not heat_days:
+                return dict(
+                    demo=False,
+                    dates=[],
+                    date=None,
+                    note="本地尚无可用 qfq 日线与收盘快照；请先在数据中心确认补齐历史日线。",
+                    price_basis="qfq",
+                    scope_note="无本地日线覆盖",
+                    target_count=0,
+                    benchmark_change=None,
+                    median_change=None,
+                    index_up_median_down=False,
+                    ma20=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    ma60=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    high252=dict(count=0, denominator=0, rate=None, coverage=None),
+                    low60=dict(count=0, denominator=0, rate=None, coverage=None),
+                    advance=dict(numerator=0, denominator=0, rate=None, coverage=None),
+                    industry_breadth=dict(up_count=0, total_count=0, rate=None, rows=[]),
+                    excluded_reasons={},
+                    samples=[],
+                    history=[],
+                    backfill_plan=plan,
+                )
+            selected = day if day else heat_days[-1]
+            if selected not in heat_days:
+                raise HTTPException(404, "该日没有本地快照")
+            meta, rows = store.rows(selected)
+            uni = [
+                dict(
+                    code=r["key"],
+                    name=r["name"],
+                    industry=None,
+                    change=r["change"],
+                    trade_status="trading",
+                    is_st=("ST" in str(r["name"]).upper()),
+                )
+                for r in rows
+                if r["kind"] == "stock"
+            ]
+            res = compute_breadth(
+                selected,
+                uni,
+                {},
+                benchmark_change=meta.get("benchmark"),
+                price_basis="qfq（暂无长窗口）",
+                scope_note="仅从当日 market-heat-v1 读取涨跌幅，缺少连续日线历史",
+            )
+            return dict(
+                demo=False,
+                dates=heat_days,
+                note="当前本地尚无前复权历史日线（published_daily_bar 为空），MA20/MA60/新高/新低暂显示为空。",
+                backfill_plan=build_backfill_plan(
+                    price_basis="qfq",
+                    source="market-heat-v1（仅当日涨跌幅）",
+                    available_days=len(heat_days),
+                    security_count=len(uni),
+                    earliest_date=heat_days[0],
+                    latest_date=heat_days[-1],
+                ),
+                history=[
+                    dict(
+                        date=selected,
+                        ma20_rate=None,
+                        ma60_rate=None,
+                        benchmark_change=res["benchmark_change"],
+                        median_change=res["median_change"],
+                        index_up_median_down=res["index_up_median_down"],
+                        missing=False,
+                    )
+                ],
+                **res,
+            )
+
+        selected = day if day else avail_days[-1]
+        if selected not in avail_days:
+            raise HTTPException(404, "该日没有本地 qfq 日线")
+        full_cal, cal_ok = load_open_days_verified(db, avail_days[0], selected)
+        cal_verified = bool(full_cal and cal_ok and selected in full_cal)
+        if cal_verified and full_cal:
+            cal_days = [d for d in full_cal if d <= selected][-days:]
+            eval_start = cal_days[0]
+            # Look back 255 calendar open sessions before eval_start for MA60/252d high warm-up.
+            prior_cal = [d for d in full_cal if d < eval_start]
+            window_start = prior_cal[-255:][0] if prior_cal else eval_start
+        else:
+            eval_start = selected
+            window_start = selected
+            cal_days = [d for d in (full_cal or []) if d <= selected][-days:] or [selected]
+        with db.connect(read_only=True) as conn:
+            history, current = compute_breadth_from_duckdb(
+                conn,
+                selected,
+                window_start,
+                eval_start,
+                calendar_days=cal_days,
+                calendar_verified=cal_verified,
+                include_samples=True,
+            )
+            from ai_quant_assistant.research.heat_breadth import inspect_backfill_coverage
+
+            cov = inspect_backfill_coverage(
+                conn,
+                target_days=252,
+                end_date=selected if day else None,
+                today=datetime.now(SHANGHAI).date().isoformat(),
+            )
+        missing_cal = (
+            len([d for d in cal_days if d not in set(avail_days)])
+            if (cal_verified and cal_days)
+            else None
+        )
+        plan = build_backfill_plan(
+            price_basis="qfq",
+            source="本地 published_daily_bar JOIN security_master",
+            available_days=cov["available_days"],
+            security_count=cov["security_count"],
+            covered_security_count=cov["covered_security_count"],
+            uncovered_security_count=cov["uncovered_security_count"],
+            total_missing_bars=cov["total_missing_bars"],
+            window_start=cov["window_start"],
+            window_end=cov["window_end"],
+            earliest_date=cov["earliest_date"],
+            latest_date=cov["latest_date"],
+            missing_calendar_days=missing_cal,
+            mode="incremental",
+        )
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        backfill_state = HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+        if not cal_verified:
+            note = "本地交易日历缺失、存在断链或缺少所选交易日，MA20/MA60/新高/新低及涨跌对比已暂停输出。"
+        else:
+            note = (
+                f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
+                + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else "")
+            )
+        return dict(
+            demo=False,
+            dates=avail_days[-180:],
+            note=note,
+            backfill_plan=plan,
+            backfill_state=backfill_state,
+            history=history,
+            **current,
+        )
+
+    @router.get("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill_status():
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        return HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+
+    @router.post("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill(request: Request, body: dict, demo: bool = False):
+        if demo or not isinstance(body, dict) or body.get("confirm") is not True:
+            raise HTTPException(422, "请在正式页面确认历史日线补齐计划")
+        execute = bool(body.get("execute") is True)
+        allow_network = bool(body.get("allow_network") is True)
+        retry_only = bool(body.get("retry_only") is True)
+        max_batches = int(body.get("max_batches") or 1)
+        if not (1 <= max_batches <= 10):
+            raise HTTPException(422, "单次执行批次数必须在 1 到 10 之间")
+
+        from ai_quant_assistant.research.heat_breadth import (
+            build_backfill_plan,
+            inspect_backfill_coverage,
+        )
+        from ai_quant_assistant.storage.heat_backfill import (
+            HeatBackfillStore,
+            build_market_sync_executor,
+        )
+
+        bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
+        cur_state = bf_store.read()
+        confirmed = bool(execute and cur_state.get("confirmed"))
+
+        # Inherit omitted params from confirmed checkpoint; validate any explicitly supplied value.
+        if body.get("batch_size") is not None:
+            batch_size = int(body["batch_size"])
+        elif confirmed:
+            batch_size = int(cur_state.get("batch_size") or 50)
+        else:
+            batch_size = 50
+        if not (10 <= batch_size <= 200):
+            raise HTTPException(422, "每批数量必须在 10 到 200 之间")
+
+        raw_mode = body.get("mode")
+        if raw_mode is not None and str(raw_mode).strip():
+            mode = str(raw_mode).strip()
+        elif confirmed:
+            mode = str(cur_state.get("mode") or "incremental").strip()
+        else:
+            mode = "incremental"
+        if mode not in ("incremental", "resync"):
+            raise HTTPException(422, "同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
+
+        db = getattr(request.app.state, "database", None)
+        if db is None or not getattr(db, "path", None) or not db.path.exists():
+            raise HTTPException(
+                503,
+                "本地数据库不可用，无法确定证券范围；未覆盖已有补齐计划，未发起联网下载。",
+            )
+
+        raw_start = body.get("start_date")
+        req_start_provided = raw_start is not None and bool(str(raw_start).strip())
+        raw_end = body.get("end_date")
+        req_end_provided = raw_end is not None and bool(str(raw_end).strip())
+        raw_target = body.get("target_days")
+        req_target_provided = raw_target is not None
+
+        if req_target_provided:
+            target_days = int(raw_target)
+        elif confirmed:
+            target_days = int(cur_state.get("target_days") or 252)
+        else:
+            target_days = 252
+        if not (1 <= target_days <= 2000):
+            raise HTTPException(422, "目标覆盖交易日数必须在 1 到 2000 之间")
+
+        # Strict consistency check for BOTH normal execution and failure retry against confirmed checkpoint.
+        if confirmed:
+            if body.get("batch_size") is not None and int(cur_state["batch_size"]) != batch_size:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的每批数量为 {cur_state['batch_size']} 只，当前参数为 {batch_size} 只；"
+                    "请先重新点击「确认补齐计划」或保持原参数。",
+                )
+            if (
+                raw_mode is not None
+                and str(raw_mode).strip()
+                and str(cur_state.get("mode") or "incremental") != mode
+            ):
+                raise HTTPException(
+                    409,
+                    f"已确认计划的同步模式为 {cur_state.get('mode') or 'incremental'}，当前参数为 {mode}；"
+                    "请先重新点击「确认补齐计划」或保持原模式。",
+                )
+            saved_start = str(cur_state.get("start_date") or "")
+            saved_end = str(cur_state.get("end_date") or "")
+            saved_target = int(cur_state.get("target_days") or 252)
+            if req_start_provided and str(raw_start).strip() != saved_start:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的起始日期为 {saved_start or '未设定'}，当前参数为 {str(raw_start).strip()}；"
+                    "请先重新点击「确认补齐计划」或保持原窗口。",
+                )
+            if req_end_provided and str(raw_end).strip() != saved_end:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的结束日期为 {saved_end or '未设定'}，当前参数为 {str(raw_end).strip()}；"
+                    "请先重新点击「确认补齐计划」或保持原窗口。",
+                )
+            if req_target_provided and target_days != saved_target:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的目标覆盖天数为 {saved_target} 日，当前参数为 {target_days} 日；"
+                    "请先重新点击「确认补齐计划」或保持原参数。",
+                )
+            req_start = saved_start or None
+            req_end = saved_end or None
+        else:
+            req_start = str(raw_start).strip() if req_start_provided else None
+            req_end = str(raw_end).strip() if req_end_provided else None
+
+        today_str = datetime.now(SHANGHAI).date().isoformat()
+        # Never swallow DB or security_master query errors — surface HTTP 503 and preserve checkpoint.
+        try:
+            with db.connect(read_only=True) as conn:
+                cov = inspect_backfill_coverage(
+                    conn,
+                    target_days=target_days,
+                    start_date=req_start,
+                    end_date=req_end,
+                    today=today_str,
+                )
+        except Exception as exc:
+            raise HTTPException(
+                503,
+                f"读取本地证券主表或行情覆盖失败：{exc}；未覆盖已有补齐计划，未发起联网下载。",
+            ) from exc
+
+        if cov["security_count"] == 0:
+            raise HTTPException(
+                409,
+                "本地 security_master 为空，证券范围无法确定；请先同步证券主表。未覆盖已有补齐计划，未发起联网下载。",
+            )
+
+        start_date = cov["window_start"]
+        end_date = cov["window_end"]
+        plan = build_backfill_plan(
+            price_basis="qfq",
+            source="本地 published_daily_bar JOIN security_master",
+            available_days=cov["available_days"],
+            security_count=cov["security_count"],
+            covered_security_count=cov["covered_security_count"],
+            uncovered_security_count=cov["uncovered_security_count"],
+            total_missing_bars=cov["total_missing_bars"],
+            window_start=start_date,
+            window_end=end_date,
+            earliest_date=cov["earliest_date"],
+            latest_date=cov["latest_date"],
+            target_days=target_days,
+            batch_size=batch_size,
+            mode=mode,
+        )
+        target_symbols = cov["all_symbols"] if mode == "resync" else cov["uncovered_symbols"]
+
+        # If caller explicitly requests executing the next bounded batch(es):
+        if execute:
+            skipped_covered = 0
+            if not cur_state.get("confirmed"):
+                if mode == "incremental" and not target_symbols:
+                    return dict(
+                        status="complete",
+                        executed=False,
+                        skipped_covered_count=0,
+                        message=(
+                            f"所有 {cov['security_count']} 只在库证券均已覆盖目标窗口（{start_date} ~ {end_date}）内 "
+                            f"{target_days} 个有效交易日，无需执行增量补齐；如需强制全量重新同步，请选择「重新同步」。"
+                        ),
+                        plan=plan,
+                        state=cur_state,
+                    )
+                cur_state = bf_store.confirm_plan(
+                    symbols=target_symbols,
+                    start_date=start_date,
+                    end_date=end_date,
+                    batch_size=batch_size,
+                    target_days=target_days,
+                    mode=mode,
+                )
+            elif mode == "incremental":
+                # Re-verify current DB coverage against saved checkpoint so externally completed
+                # symbols are NEVER re-downloaded.
+                cur_state, skipped_covered = bf_store.reconcile_covered(set(cov["covered_symbols"]))
+                if (
+                    not retry_only
+                    and cur_state["pending_count"] == 0
+                    and cur_state["failed_count"] == 0
+                ):
+                    return dict(
+                        status="complete",
+                        executed=False,
+                        skipped_covered_count=skipped_covered,
+                        message=(
+                            f"核对当前窗口（{start_date} ~ {end_date}）后，剩余证券已全部满足覆盖要求"
+                            + (f"（跳过已补齐 {skipped_covered} 只）" if skipped_covered else "")
+                            + "，无需执行下载；如需强制全量重新同步，请选择「重新同步」。"
+                        ),
+                        plan=plan,
+                        state=cur_state,
+                    )
+                if retry_only and cur_state["failed_count"] == 0:
+                    return dict(
+                        status=cur_state["status"],
+                        executed=False,
+                        skipped_covered_count=skipped_covered,
+                        message="失败队列中的证券已满足目标窗口覆盖要求，无需重试。",
+                        plan=plan,
+                        state=cur_state,
+                    )
+
+            executor = getattr(request.app.state, "breadth_backfill_executor", None)
+            if executor is None and allow_network and db is not None:
+                executor = build_market_sync_executor(
+                    db,
+                    settings=getattr(request.app.state, "settings", None),
+                    cache_dir=store.root.parent / "heat-backfill",
+                    mode=mode,
+                )
+            if executor is None:
+                return dict(
+                    status="needs_confirmation",
+                    executed=False,
+                    skipped_covered_count=skipped_covered,
+                    message=(
+                        "已保存确认后的分批补齐断点，未发起联网下载。"
+                        "如需执行真实日线同步，请在页面明确勾选并确认允许联网。"
+                    ),
+                    plan=plan,
+                    state=bf_store.read(),
+                )
+            try:
+                state = bf_store.run_next_batch(
+                    executor=executor,
+                    max_batches=max_batches,
+                    retry_only=retry_only,
+                )
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return dict(
+                status=state["status"],
+                executed=True,
+                skipped_covered_count=skipped_covered,
+                message=(
+                    f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
+                    f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只"
+                    + (
+                        f"（失败分区 {state['failed_partition_count']} 个）"
+                        if state.get("failed_partition_count")
+                        else ""
+                    )
+                    + (f"，跳过已补齐 {skipped_covered} 只。" if skipped_covered else "。")
+                ),
+                plan=plan,
+                state=state,
+            )
+
+        # Plan confirmation only: save checkpoint without hitting network.
+        if mode == "incremental" and not target_symbols:
+            return dict(
+                status="complete",
+                executed=False,
+                message=(
+                    f"所有 {cov['security_count']} 只在库证券均已覆盖目标窗口（{start_date} ~ {end_date}）内 "
+                    f"{target_days} 个有效交易日，增量补齐计划无需执行（未覆盖已有断点）；如需强制全量重新同步，请选择「重新同步」。"
+                ),
+                plan=plan,
+                state=cur_state,
+            )
+        state = bf_store.confirm_plan(
+            symbols=target_symbols,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size,
+            target_days=target_days,
+            mode=mode,
+        )
+        mode_text = "重新同步（全量）" if mode == "resync" else "增量补齐（仅缺口）"
+        return dict(
+            status="planned",
+            executed=False,
+            message=(
+                f"已确认并保存{mode_text}断点（窗口 {start_date} ~ {end_date}，每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
+                "未立即发起联网下载；确认网络窗口后可按批次执行。"
+            ),
+            plan=plan,
+            state=state,
+        )
+
     return router

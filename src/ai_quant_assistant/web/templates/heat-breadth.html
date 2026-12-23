@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>市场广度 · 市场热度 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/market-heat.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/heat-breadth.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<main class="heat hb" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
+  <div class="heat-heading">
+    <h1>市场广度</h1>
+    <a id="hb-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hb-quality-link" href="/market/heat/quality{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/breadth{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
+    <div>
+      <select id="hb-date" aria-label="交易日" hidden></select>
+      <div id="hb-range" class="heat-tabs">
+        <button type="button" data-range="7">近7日</button>
+        <button type="button" data-range="30" aria-pressed="true">近30日</button>
+        <button type="button" data-range="90">近90日</button>
+      </div>
+    </div>
+  </div>
+  <p id="hb-status" role="status"></p>
+  <p id="hb-error" role="alert"></p>
+
+  <section class="zt-box hb-kpis" id="hb-kpis" aria-label="市场广度核心指标"></section>
+  <p id="hb-note" class="heat-summary-line" hidden></p>
+
+  <div class="hb-grid">
+    <section class="zt-box">
+      <header><h2>MA20 / MA60 占比趋势</h2><span class="heat-muted">缺日留空 · Esc 退出</span></header>
+      <div id="hb-ma-chart" class="workbench-time-chart"></div>
+    </section>
+    <section class="zt-box">
+      <header>
+        <h2>沪深 300 vs 等权涨跌中位数</h2>
+        <label class="hb-div-toggle"><input type="checkbox" id="hb-div-only"> 仅看指数涨而中位数跌</label>
+      </header>
+      <div id="hb-ret-chart" class="workbench-time-chart"></div>
+      <div id="hb-div-days" class="hb-div-days"></div>
+    </section>
+  </div>
+
+  <div class="hb-grid">
+    <section class="zt-box">
+      <header><h2>行业等权上涨占比</h2><span id="hb-ind-badge" class="heat-muted"></span></header>
+      <div id="hb-industries" class="heat-scroll"></div>
+      <div id="hb-ind-pager" class="heat-pager"></div>
+    </section>
+    <section class="zt-box">
+      <header>
+        <h2>历史覆盖与补齐计划</h2>
+        <span class="heat-badge">不自动下载</span>
+      </header>
+      <div id="hb-plan" class="hb-plan-body"></div>
+      {% if not demo %}
+      <div class="hb-plan-actions" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <label>模式 <select id="hb-sync-mode"><option value="incremental">增量补齐（仅缺口）</option><option value="resync">重新同步（全量）</option></select></label>
+        <label>每批 <input type="number" id="hb-batch-size" min="10" max="200" step="10" value="50"> 只</label>
+        <label><input type="checkbox" id="hb-allow-net"> 允许联网同步</label>
+        <button type="button" id="hb-backfill-btn">确认补齐计划</button>
+        <button type="button" id="hb-backfill-run">执行下一批</button>
+        <button type="button" id="hb-backfill-retry" hidden>仅重试失败</button>
+      </div>
+      <p id="hb-backfill-progress" class="heat-note"></p>
+      <p id="hb-backfill-msg" role="status" class="heat-note"></p>
+      {% endif %}
+    </section>
+  </div>
+
+  <section class="zt-box hb-samples-card">
+    <header>
+      <h2>样本纳入与排除清单</h2>
+      <div id="hb-sfilter" class="heat-tabs">
+        <button type="button" data-sf="all" aria-pressed="true">全部</button>
+        <button type="button" data-sf="excluded" aria-pressed="false">仅排除/历史不足</button>
+        <button type="button" data-sf="high252" aria-pressed="false">252日新高</button>
+        <button type="button" data-sf="low60" aria-pressed="false">60日新低</button>
+      </div>
+    </header>
+    <p id="hb-scope" class="heat-note"></p>
+    <div id="hb-samples" class="heat-scroll"></div>
+    <div id="hb-samples-pager" class="heat-pager"></div>
+  </section>
+</main>
+{% include "workbench-chart-assets.html" %}
+<script src="/assets/heat-breadth.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

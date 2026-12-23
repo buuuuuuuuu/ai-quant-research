@@ -556,6 +556,8 @@ def test_schedule_timeout_prevents_concurrent_duplicate_worker(tmp_path):
         time.sleep(0.05)
     st = next(t for t in sched2.list_tasks() if t["code"] == "archive_close")
     assert st["last_status"] == "failed"
+    assert st["attempts_today"] == 1
+    assert not any(entry.get("status") == "done" for entry in st["logs"])
     assert max_active == 1
 
 
@@ -625,3 +627,42 @@ def test_incremental_backup_reuses_unchanged_objects(tmp_path):
     # Restoring from b2 reconstructs BOTH files cleanly.
     drill = store.restore_from_backup(b2["backup_id"], target_dir=tmp_path / "restore-b2")
     assert drill["status"] == "verified" and drill["verified_files"] == 2
+
+
+def test_schedule_windows_lock_and_refuses_lockless(tmp_path, monkeypatch):
+    """P1-5: Uses msvcrt.locking on Windows and refuses lockless execution when neither exists."""
+    import builtins
+    import types
+
+    sched = HeatScheduleStore(tmp_path)
+    real_import = builtins.__import__
+    calls = []
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda fd, mode, nbytes: calls.append((mode, nbytes)),
+    )
+
+    def import_windows(name, *args, **kwargs):
+        if name == "fcntl":
+            raise ImportError("no fcntl on windows")
+        if name == "msvcrt":
+            return fake_msvcrt
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_windows)
+    fd = sched._acquire_exec_fd("archive_close")
+    assert fd is not None
+    assert calls == [(1, 1)]
+    sched._release_exec_fd(fd)
+    assert calls == [(1, 1), (2, 1)]
+
+    def import_neither(name, *args, **kwargs):
+        if name in ("fcntl", "msvcrt"):
+            raise ImportError(f"no {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_neither)
+    with pytest.raises(RuntimeError, match="拒绝无锁运行"):
+        sched._acquire_exec_fd("archive_close")

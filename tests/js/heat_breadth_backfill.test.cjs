@@ -213,3 +213,221 @@ test("switching historical date to mismatched window disables run and retry butt
   assert.doesNotMatch(get("backfill-progress").textContent, /不一致/);
 });
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return {promise, resolve, reject};
+}
+
+function makeFixturePayload(dateStr, ws, we, stateOverrides = {}) {
+  return {
+    date: dateStr,
+    dates: ["2025-10-15", "2025-12-19"],
+    history: [],
+    samples: [],
+    industry_breadth: {rows: [], up_count: 0, total_count: 0},
+    backfill_plan: {
+      mode: "incremental",
+      price_basis: "qfq",
+      source: "本地 published_daily_bar JOIN security_master",
+      available_days: 200,
+      target_days: 252,
+      security_count: 12,
+      covered_security_count: 0,
+      uncovered_security_count: 12,
+      window_start: ws,
+      window_end: we,
+      estimated_rows: 624,
+      estimated_disk_mb: 0.1,
+      estimated_batches: 2,
+      estimated_peak_ram_mb: 128,
+      status: "ready",
+      can_execute: true,
+      note: "待补 12 只",
+    },
+    backfill_state: {
+      status: "partial",
+      confirmed: true,
+      mode: "incremental",
+      batch_size: 10,
+      target_days: 252,
+      start_date: "2025-01-02",
+      end_date: "2025-12-19",
+      total_symbols: 12,
+      completed_count: 9,
+      pending_count: 2,
+      failed_count: 1,
+      failed_partition_count: 1,
+      remaining_batches: 1,
+      retry_batches: 1,
+      ...stateOverrides,
+    },
+  };
+}
+
+test("slow date switch immediately disables all three buttons and blocks stale POSTs", async () => {
+  const slowOld = deferred();
+  const posted = [];
+  const {get} = harness(async (url, opts) => {
+    const u = String(url);
+    if (opts && opts.method === "POST") {
+      posted.push(JSON.parse(opts.body));
+      return {ok: true, json: async () => ({})};
+    }
+    if (u.includes("day=2025-10-15")) {
+      const data = await slowOld.promise;
+      return {ok: true, json: async () => data};
+    }
+    return {
+      ok: true,
+      json: async () => makeFixturePayload("2025-12-19", "2025-01-02", "2025-12-19"),
+    };
+  });
+
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-btn").disabled, false);
+  assert.equal(get("backfill-run").disabled, false);
+  assert.equal(get("backfill-retry").disabled, false);
+
+  // Start slow load for 2025-10-15 -> ALL 3 buttons disabled IMMEDIATELY!
+  get("date").value = "2025-10-15";
+  const pendingLoad = get("date").onchange();
+  assert.equal(get("backfill-btn").disabled, true);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").disabled, true);
+
+  // Attempting to click any button while loading MUST NOT fire a POST using old payload.
+  get("backfill-btn").onclick();
+  get("backfill-run").onclick();
+  get("backfill-retry").onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(posted.length, 0);
+
+  // Resolve slow load -> buttons recompute strictly for 2025-10-15 (confirm enabled, run/retry disabled due to mismatch).
+  slowOld.resolve(makeFixturePayload("2025-10-15", "2024-10-20", "2025-10-15"));
+  await pendingLoad;
+  assert.equal(get("backfill-btn").disabled, false);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").disabled, true);
+});
+
+test("failed date load keeps all three buttons disabled and never reuses old payload", async () => {
+  const posted = [];
+  const {get} = harness(async (url, opts) => {
+    const u = String(url);
+    if (opts && opts.method === "POST") {
+      posted.push(JSON.parse(opts.body));
+      return {ok: true, json: async () => ({})};
+    }
+    if (u.includes("day=2025-10-15")) {
+      throw new Error("加载失败 500");
+    }
+    return {
+      ok: true,
+      json: async () => makeFixturePayload("2025-12-19", "2025-01-02", "2025-12-19"),
+    };
+  });
+
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-btn").disabled, false);
+  assert.equal(get("backfill-run").disabled, false);
+  assert.equal(get("backfill-retry").disabled, false);
+
+  get("date").value = "2025-10-15";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  assert.match(get("error").textContent, /加载失败 500/);
+  assert.equal(get("backfill-btn").disabled, true);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").disabled, true);
+
+  // Even programmatic invocation MUST NOT use old 2025-12-19 payload.
+  get("backfill-btn").onclick();
+  get("backfill-run").onclick();
+  get("backfill-retry").onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(posted.length, 0);
+});
+
+test("delayed old POST response or error cannot overwrite new date plan, state, message, or buttons", async () => {
+  const delayedPost = deferred();
+  const delayedErrPost = deferred();
+  let postCount = 0;
+
+  const {get} = harness(async (url, opts) => {
+    const u = String(url);
+    if (opts && opts.method === "POST") {
+      postCount++;
+      if (postCount === 1) {
+        const res = await delayedPost.promise;
+        return {ok: true, json: async () => res};
+      }
+      await delayedErrPost.promise;
+      throw new Error("OLD_POST_ERR");
+    }
+    if (u.includes("day=2025-10-15")) {
+      return {
+        ok: true,
+        json: async () => makeFixturePayload("2025-10-15", "2024-10-20", "2025-10-15"),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => makeFixturePayload("2025-12-19", "2025-01-02", "2025-12-19"),
+    };
+  });
+
+  await new Promise(r => setImmediate(r));
+  // Fire POST on 2025-12-19, leave it pending.
+  get("backfill-run").onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(postCount, 1);
+
+  // Switch to 2025-10-15 (mismatched window -> run/retry disabled).
+  get("date").value = "2025-10-15";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  assert.match(get("plan").innerHTML, /2024-10-20 ~ 2025-10-15/);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").disabled, true);
+
+  // Now resolve delayed old POST from 2025-12-19 -> MUST be ignored completely!
+  delayedPost.resolve({
+    status: "complete",
+    executed: true,
+    message: "OLD_DATE_POST_MSG",
+    plan: makeFixturePayload("2025-12-19", "2025-01-02", "2025-12-19").backfill_plan,
+    state: makeFixturePayload("2025-12-19", "2025-01-02", "2025-12-19", {
+      status: "complete",
+      completed_count: 12,
+      pending_count: 0,
+      failed_count: 0,
+    }).backfill_state,
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-msg").textContent, "");
+  assert.match(get("plan").innerHTML, /2024-10-20 ~ 2025-10-15/);
+  assert.match(get("backfill-progress").textContent, /不一致/);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.equal(get("backfill-retry").disabled, true);
+
+  // Also verify delayed POST error from old date cannot clobber error text on new date.
+  get("date").value = "2025-12-19";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  get("backfill-run").onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(postCount, 2);
+
+  get("date").value = "2025-10-15";
+  await get("date").onchange();
+  await new Promise(r => setImmediate(r));
+  delayedErrPost.reject(new Error("OLD_POST_ERR"));
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("error").textContent, "");
+});
+
+

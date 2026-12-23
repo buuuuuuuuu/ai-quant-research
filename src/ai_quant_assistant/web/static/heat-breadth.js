@@ -111,6 +111,14 @@
       : `<span class="heat-muted">已全部显示（共 ${allRows.length} 个行业）</span>`;
   }
 
+  function setBackfillButtonsDisabled(disabled) {
+    for (const id of ["backfill-btn", "backfill-run", "backfill-retry"]) {
+      if ($(id)) $(id).disabled = disabled;
+    }
+  }
+
+  let backfillRev = 0;
+
   function renderPlan(d, syncControls = true) {
     const plan = d.backfill_plan || {};
     const covLine = plan.covered_security_count != null
@@ -150,6 +158,9 @@
       if (syncControls && $("sync-mode") && st.confirmed && document.activeElement !== $("sync-mode") && st.mode) {
         $("sync-mode").value = st.mode;
       }
+    }
+    if ($("backfill-btn")) {
+      $("backfill-btn").disabled = false;
     }
     if ($("backfill-retry") && st) {
       $("backfill-retry").hidden = !(st.failed_count > 0);
@@ -196,6 +207,9 @@
 
   async function load(day="") {
     const ticket = ++rev;
+    backfillRev++;
+    payload = null;
+    setBackfillButtonsDisabled(true);
     $("error").textContent = "";
     $("status").textContent = "读取广度数据…";
     try {
@@ -223,6 +237,8 @@
       renderSamples(res);
     } catch (e) {
       if (ticket === rev) {
+        payload = null;
+        setBackfillButtonsDisabled(true);
         $("status").textContent = "";
         $("error").textContent = e.message;
       }
@@ -258,7 +274,10 @@
     renderIndustries(payload);
   };
   async function callBackfill(body, confirmText) {
+    if (!payload) return;
     if (!confirm(confirmText)) return;
+    const loadTicket = rev;
+    const postTicket = ++backfillRev;
     $("error").textContent = "";
     try {
       const res = await api("/api/v1/market-heat/breadth/backfill", {}, {
@@ -266,13 +285,13 @@
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(body),
       });
+      if (loadTicket !== rev || postTicket !== backfillRev || !payload) return;
       $("backfill-msg").textContent = res.message || "已更新补齐状态";
-      if (payload && (res.state || res.plan)) {
-        if (res.state) payload.backfill_state = res.state;
-        if (res.plan) payload.backfill_plan = res.plan;
-        renderPlan(payload);
-      }
+      if (res.state) payload.backfill_state = res.state;
+      if (res.plan) payload.backfill_plan = res.plan;
+      renderPlan(payload);
     } catch (e) {
+      if (loadTicket !== rev || postTicket !== backfillRev) return;
       $("error").textContent = e.message;
     }
   }

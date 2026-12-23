@@ -469,8 +469,13 @@ def compute_quality(
                 s_miss += 1
                 continue
             miss_set = set(rec.get("required_missing") or ()) | set(rec.get("missing_fields") or ())
+            row_defects = [
+                f for f in miss_set if ("收盘价" in f or "涨跌幅" in f or "交易状态" in f)
+            ]
             if mlabel in miss_set or "全部必需数据" in miss_set:
                 s_miss += 1
+            elif code == "stocks" and row_defects:
+                s_part += 1
             elif int(rec.get("conflict_count") or 0) > 0 and code in (
                 "zt_pool",
                 "dt_pool",

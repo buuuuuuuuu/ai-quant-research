@@ -126,14 +126,30 @@
       ).join("") + `</tbody></table>`;
 
     $("templates").innerHTML = `<table><thead><tr><th>时间（北京）</th><th>任务</th><th>日历口径</th><th>状态</th><th>最近运行</th>${demo?"":"<th>操作</th>"}<th>说明</th></tr></thead><tbody>` +
-      (d.schedule_templates || []).map(t =>
-        `<tr><td>${esc(t.time)}</td><td><strong>${esc(t.label)}</strong></td><td>${t.calendar === "trading_days" ? "交易日" : "自然日"}</td><td>${t.enabled ? "已开启" : "已关闭"}</td><td>${esc(t.last_status || "idle")}</td>` +
+      (d.schedule_templates || []).map(t => {
+        const chHtml = t.code === "live_opinion"
+          ? `<div class="hq-opinion-chs" style="margin-top:6px;display:flex;gap:10px;flex-wrap:wrap;font-size:12px">` +
+            [["vote","百度投票"],["forum","股吧抽样"],["snowball","雪球讨论"]].map(([ck, cl]) => {
+              const on = Boolean(t.channels && t.channels[ck]);
+              return `<label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" data-op-ch="${ck}" ${on?"checked":""} ${demo?"disabled":""}>${cl}</label>`;
+            }).join("") +
+            (demo ? "" : ` <button type="button" data-save-op-ch="1">保存渠道</button>`) +
+            `</div>`
+          : "";
+        return `<tr><td>${esc(t.time)}</td><td><strong>${esc(t.label)}</strong>${chHtml}</td><td>${t.calendar === "trading_days" ? "交易日" : "自然日"}</td><td>${t.enabled ? "已开启" : "已关闭"}</td><td>${esc(t.last_status || "idle")}</td>` +
         (demo ? "" : `<td><button type="button" data-toggle-sched="${esc(t.code)}" data-next="${t.enabled?"0":"1"}">${t.enabled?"关闭":"开启"}</button></td>`) +
-        `<td>${esc(t.description)}</td></tr>`
-      ).join("") + `</tbody></table>`;
+        `<td>${esc(t.description)}</td></tr>`;
+      }).join("") + `</tbody></table>`;
 
-    const pick = d.rows?.some(r => r.date === selectedDay) ? selectedDay : (d.rows?.[d.rows.length - 1]?.date || "");
-    renderDetail(pick);
+    // P1-3: When a specific historical day was requested and is missing from rows, NEVER auto-jump to latest!
+    if (selectedDay && !(d.rows || []).some(r => r.date === selectedDay)) {
+      $("detail-date").textContent = `${selectedDay} · 缺失`;
+      $("detail-body").innerHTML = `<p class="heat-note">所选历史日期 ${esc(selectedDay)} 在当前窗口内无归档记录（未自动跳转最新日期）。</p>`;
+      syncNavLinks(selectedDay);
+    } else {
+      const pick = selectedDay || (d.rows?.[d.rows.length - 1]?.date || "");
+      renderDetail(pick);
+    }
   }
 
   async function load() {
@@ -157,7 +173,10 @@
   function showDrillResult(res, prefix) {
     $("drill-card").hidden = false;
     $("drill-badge").textContent = STATUS_LABEL[res.status] || res.status;
-    $("drill-body").textContent = `${prefix}${res.note} 已校验 ${res.verified_files ?? 0}/${res.checked_files ?? 0} 个文件，总体积 ${((res.total_bytes || 0) / 1024).toFixed(1)} KB，时间 ${res.checked_at || res.created_at || "—"}。`;
+    const inc = res.backup_mode === "incremental"
+      ? `（增量：新增复制 ${res.copied_files ?? 0} 个，复用 ${res.reused_files ?? 0} 个）`
+      : "";
+    $("drill-body").textContent = `${prefix}${res.note}${inc} 已校验 ${res.verified_files ?? 0}/${res.checked_files ?? 0} 个文件，总体积 ${((res.total_bytes || 0) / 1024).toFixed(1)} KB，时间 ${res.checked_at || res.created_at || "—"}。`;
   }
 
   $("days").onchange = load;
@@ -166,10 +185,44 @@
     if (btn) renderDetail(btn.dataset.pick);
   };
   $("templates").onclick = async e => {
+    if (demo) return;
+    const saveCh = e.target.closest("[data-save-op-ch]");
+    if (saveCh) {
+      const boxes = [...$("templates").querySelectorAll("[data-op-ch]")];
+      const channels = {};
+      for (const b of boxes) channels[b.dataset.opCh] = b.checked;
+      const anyOn = Object.values(channels).some(Boolean);
+      if (!anyOn) {
+        $("error").textContent = "请至少选择一个独立舆情渠道（百度投票 / 股吧抽样 / 雪球讨论），否则任务到期将自动跳过。";
+        if (!confirm("当前未选择任何独立舆情渠道，保存后任务到期将自动跳过。确认保存？")) return;
+      } else {
+        $("error").textContent = "";
+      }
+      try {
+        await api("/api/v1/market-heat/quality/schedules/live_opinion", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({confirm: true, channels}),
+        });
+        $("status").textContent = anyOn ? "独立舆情渠道配置已保存。" : "已保存（未启用任何渠道，到期将跳过）。";
+        await load();
+      } catch (err) {
+        $("error").textContent = err.message;
+      }
+      return;
+    }
     const btn = e.target.closest("[data-toggle-sched]");
-    if (!btn || demo) return;
+    if (!btn) return;
     const enable = btn.dataset.next === "1";
     const code = btn.dataset.toggleSched;
+    if (code === "live_opinion" && enable) {
+      const boxes = [...$("templates").querySelectorAll("[data-op-ch]")];
+      const anyOn = boxes.some(b => b.checked);
+      if (!anyOn) {
+        $("error").textContent = "请先勾选至少一个独立舆情渠道（百度投票 / 股吧抽样 / 雪球讨论）后再开启任务。";
+        return;
+      }
+    }
     if (!confirm(`确认${enable ? "开启" : "关闭"}归档调度任务「${code}」？不会改动现有每日同步计划。`)) return;
     try {
       await api(`/api/v1/market-heat/quality/schedules/${encodeURIComponent(code)}`, {}, {

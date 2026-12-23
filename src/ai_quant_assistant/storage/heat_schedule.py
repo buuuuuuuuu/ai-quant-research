@@ -17,10 +17,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -32,6 +31,8 @@ from ai_quant_assistant.storage.locks import InterProcessFileLock
 logger = logging.getLogger(__name__)
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 OPINION_CHANNELS = ("vote", "forum", "snowball")
+_ACTIVE_GUARD = threading.Lock()
+_ACTIVE_WORKERS: dict[tuple[str, str], threading.Thread] = {}
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -133,8 +134,13 @@ class HeatScheduleStore:
             return []
         recovered: list[str] = []
         now_ts = time.time() if now_epoch is None else float(now_epoch)
+        root_key = str(self.root.resolve())
         for tpl in SCHEDULE_TEMPLATES:
             code = tpl["code"]
+            with _ACTIVE_GUARD:
+                w = _ACTIVE_WORKERS.get((root_key, code))
+                if w is not None and w.is_alive():
+                    continue
             tlock = self._task_lock(code)
             try:
                 with tlock.hold(timeout_seconds=0):
@@ -331,6 +337,40 @@ class HeatScheduleStore:
             self._write_raw(state)
             return dict(task)
 
+    def _acquire_exec_fd(self, code: str) -> int | None:
+        """Acquire a non-blocking OS-level exclusive flock fd kept open until worker finishes."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        lock_file = self.root / f".task-{code}.lock"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except ImportError:
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            return None
+
+    @staticmethod
+    def _release_exec_fd(fd: int | None) -> None:
+        if fd is None:
+            return
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
     def tick(
         self,
         *,
@@ -338,78 +378,130 @@ class HeatScheduleStore:
         is_trading_day: bool | None = None,
         handlers: dict[str, Callable[[str], dict]] | None = None,
     ) -> list[dict]:
-        """Atomically claim and execute due enabled tasks serially with OS flock & lease protection."""
+        """Atomically claim and execute due enabled tasks serially with OS flock & lease protection.
+
+        If a worker exceeds `timeout_seconds`, the OS flock and active-worker entry stay HELD
+        until the worker actually exits its `finally` block — preventing any second concurrent
+        instance of the same task from starting on a subsequent `tick()` (P0-3).
+        """
         self.recover_stale()
         current = now or datetime.now(SHANGHAI)
         today = current.date().isoformat()
         hhmm = current.strftime("%H:%M")
         results = []
         handlers = handlers or {}
+        root_key = str(self.root.resolve())
         for tpl in SCHEDULE_TEMPLATES:
             code = tpl["code"]
-            tlock = self._task_lock(code)
-            try:
-                with tlock.hold(timeout_seconds=0):
-                    claimed = self._claim_task(
-                        code, today=today, hhmm=hhmm, is_trading_day=is_trading_day
+            worker_key = (root_key, code)
+            with _ACTIVE_GUARD:
+                existing_worker = _ACTIVE_WORKERS.get(worker_key)
+                if existing_worker is not None and existing_worker.is_alive():
+                    # Old worker (even if timed out earlier) is STILL alive — NEVER spawn a duplicate!
+                    continue
+                exec_fd = self._acquire_exec_fd(code)
+                if exec_fd is None:
+                    # Another process/instance owns this task right now.
+                    continue
+                claimed = self._claim_task(
+                    code, today=today, hhmm=hhmm, is_trading_day=is_trading_day
+                )
+                if claimed is None:
+                    self._release_exec_fd(exec_fd)
+                    continue
+                fn = handlers.get(code)
+                if fn is None:
+                    rec = self.record_run(
+                        code,
+                        day=today,
+                        status="skipped",
+                        message="未注册执行器，已跳过",
                     )
-                    if claimed is None:
-                        continue
-                    fn = handlers.get(code)
-                    if fn is None:
-                        results.append(
-                            self.record_run(
-                                code,
-                                day=today,
-                                status="skipped",
-                                message="未注册执行器，已跳过",
-                            )
-                        )
-                        continue
-                    timeout = max(1, int(claimed.get("timeout_seconds") or 300))
-                    pool = ThreadPoolExecutor(max_workers=1)
+                    self._release_exec_fd(exec_fd)
+                    results.append(rec)
+                    continue
+
+                timeout = max(1, int(claimed.get("timeout_seconds") or 300))
+                done = threading.Event()
+                timed_out = threading.Event()
+                outcome_box: dict = {}
+
+                def _worker(
+                    _fn=fn,
+                    _code=code,
+                    _today=today,
+                    _fd=exec_fd,
+                    _wkey=worker_key,
+                    _done=done,
+                    _timed_out=timed_out,
+                    _timeout=timeout,
+                    _box=outcome_box,
+                ) -> None:
                     try:
-                        fut = pool.submit(fn, today)
-                        outcome = fut.result(timeout=timeout)
-                        status = (outcome or {}).get("status", "done")
+                        raw = _fn(_today)
+                        status = (raw or {}).get("status", "done")
                         if status in ("verified", "ok", "complete"):
                             status = "done"
                         elif status not in ("done", "partial", "failed", "skipped"):
                             status = "done"
-                        msg = (
-                            (outcome or {}).get("message") or (outcome or {}).get("note") or status
-                        )
-                        err = (
-                            (outcome or {}).get("error")
-                            if status in ("failed", "partial")
-                            else None
-                        )
-                        rec = self.record_run(
-                            code, day=today, status=status, message=msg, error=err
-                        )
-                    except FuturesTimeoutError:
-                        rec = self.record_run(
-                            code,
-                            day=today,
-                            status="failed",
-                            error=f"执行超时（超过 {timeout} 秒）",
-                            message="执行超时",
+                        msg = (raw or {}).get("message") or (raw or {}).get("note") or status
+                        err = (raw or {}).get("error") if status in ("failed", "partial") else None
+                        _box["rec"] = self.record_run(
+                            _code, day=_today, status=status, message=msg, error=err
                         )
                     except Exception as exc:
-                        logger.exception("Heat schedule task %s failed", code)
-                        rec = self.record_run(
-                            code,
-                            day=today,
+                        logger.exception("Heat schedule task %s failed", _code)
+                        _box["rec"] = self.record_run(
+                            _code,
+                            day=_today,
                             status="failed",
                             error=str(exc),
                             message=f"执行失败：{exc}",
                         )
                     finally:
-                        pool.shutdown(wait=False, cancel_futures=True)
-                    results.append(rec)
-            except RuntimeError:
-                # Another process/instance already owns this task right now.
-                continue
+                        if _timed_out.is_set():
+                            # Worker finally ended after timeout; record final failed status cleanly.
+                            try:
+                                self.record_run(
+                                    _code,
+                                    day=_today,
+                                    status="failed",
+                                    error=f"执行超时（超过 {_timeout} 秒）后已退出",
+                                    message="超时任务已退出，释放执行锁",
+                                )
+                            except Exception:
+                                logger.exception("Failed finalizing timed-out task %s", _code)
+                        with _ACTIVE_GUARD:
+                            _ACTIVE_WORKERS.pop(_wkey, None)
+                        self._release_exec_fd(_fd)
+                        _done.set()
+
+                worker = threading.Thread(target=_worker, name=f"heat-sched-{code}", daemon=True)
+                _ACTIVE_WORKERS[worker_key] = worker
+                worker.start()
+
+            if done.wait(timeout=timeout):
+                if "rec" in outcome_box:
+                    results.append(outcome_box["rec"])
+            else:
+                timed_out.set()
+                err_msg = f"执行超时（超过 {timeout} 秒），旧任务仍在运行中，已锁定防止并发重入"
+                with self.lock.hold(timeout_seconds=5):
+                    state = self._read_raw()
+                    task = state["tasks"].get(code)
+                    if task:
+                        # Keep last_status='running' & pid/lease intact while thread still holds exec_fd!
+                        task["last_error"] = err_msg
+                        task["logs"] = list(task.get("logs") or [])[-29:] + [
+                            {
+                                "at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+                                "day": today,
+                                "status": "timeout_locked",
+                                "message": err_msg,
+                            }
+                        ]
+                        self._write_raw(state)
+                        results.append(dict(task))
         return results
 
 

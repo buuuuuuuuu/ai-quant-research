@@ -69,9 +69,13 @@ def load_open_days_verified(
         dstr = tdate.isoformat()
         if idx > 0:
             prev_tdate, _, prev_sess = rows[idx - 1]
-            if prev_open is not None and prev_open != prev_tdate:
+            prev_ok = prev_open is not None and prev_open == prev_tdate
+            sess_ok = sess_no is not None and prev_sess is not None and sess_no == prev_sess + 1
+            if not (prev_ok or sess_ok):
                 contiguous = False
-            if sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
+            elif prev_open is not None and prev_open != prev_tdate:
+                contiguous = False
+            elif sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
                 contiguous = False
         days.append(dstr)
     return days, contiguous

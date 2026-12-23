@@ -507,6 +507,52 @@ class HeatStore:
             warnings=warnings,
         )
 
+    @staticmethod
+    def _merge_snapshots(base: dict, supplement: dict) -> dict:
+        """Merge missing pools and stock fields from `supplement` into `base` without downgrading."""
+        merged = dict(base)
+        for key in ("benchmark", "market_time", "fetched_at", "available_at"):
+            if merged.get(key) is None and supplement.get(key) is not None:
+                merged[key] = supplement[key]
+        if supplement.get("source") and not merged.get("source"):
+            merged["source"] = supplement["source"]
+        if supplement.get("stocks"):
+            b_stocks = dict(merged.get("stocks") or {})
+            for code, s_row in supplement["stocks"].items():
+                if code not in b_stocks:
+                    b_stocks[code] = dict(s_row)
+                else:
+                    cur = dict(b_stocks[code])
+                    for f, val in s_row.items():
+                        if cur.get(f) is None or (f == "trade_status" and cur.get(f) == "unknown"):
+                            if val is not None:
+                                cur[f] = val
+                    b_stocks[code] = cur
+            merged["stocks"] = b_stocks
+        for pool_key in ("up", "up_meta", "down", "dt_meta", "zb", "yesterday_zt"):
+            if merged.get(pool_key) is None and supplement.get(pool_key) is not None:
+                merged[pool_key] = supplement[pool_key]
+            elif isinstance(merged.get(pool_key), dict) and isinstance(
+                supplement.get(pool_key), dict
+            ):
+                pool_merged = dict(merged[pool_key])
+                for code, item in supplement[pool_key].items():
+                    if code not in pool_merged:
+                        pool_merged[code] = item
+                    elif isinstance(pool_merged[code], dict) and isinstance(item, dict):
+                        entry = dict(pool_merged[code])
+                        for f, val in item.items():
+                            if entry.get(f) is None and val is not None:
+                                entry[f] = val
+                        pool_merged[code] = entry
+                merged[pool_key] = pool_merged
+        merged["warnings"] = list(
+            dict.fromkeys(
+                list(merged.get("warnings") or []) + list(supplement.get("warnings") or [])
+            )
+        )
+        return merged
+
     def repair_archive(
         self,
         day: str,
@@ -515,14 +561,25 @@ class HeatStore:
         snapshot_override: dict | None = None,
         allow_network_missing: bool = False,
     ) -> dict:
-        """Repair missing or partial archive for `day` without overwriting complete versions."""
+        """Repair missing or partial archive for `day` by merging onto existing archive version."""
         existing = self.archive.read_meta(day, "close")
         if existing and existing.get("status") == "complete":
             return {"status": "complete", "version": existing.get("version"), "repaired": False}
+
+        base_archive = self.archive.snapshot_from_archive(day, "close")
+        local_snap = self._snapshot_from_local(day) if self.path(day).exists() else None
         if snapshot_override is not None:
-            snapshot = snapshot_override
-        elif self.path(day).exists():
-            snapshot = self._snapshot_from_local(day)
+            snapshot = (
+                self._merge_snapshots(base_archive, snapshot_override)
+                if base_archive is not None
+                else dict(snapshot_override)
+            )
+        elif base_archive is not None:
+            snapshot = (
+                self._merge_snapshots(base_archive, local_snap) if local_snap else base_archive
+            )
+        elif local_snap is not None:
+            snapshot = local_snap
         else:
             raise ValueError(f"{day} 既无主快照也无补采数据，无法修复归档")
 
@@ -562,6 +619,7 @@ class HeatStore:
                 "version": meta["version"],
                 "error": None,
                 "missing_fields": meta.get("missing_fields") or [],
+                "required_missing": meta.get("required_missing") or [],
                 "conflict_count": meta.get("conflict_count", 0),
                 "repaired": True,
             }

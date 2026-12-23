@@ -25,10 +25,16 @@ class LiveOpinionStore:
     def path(self, day):
         return self.root / (date.fromisoformat(day).isoformat() + ".parquet")
 
+    def dates(self):
+        return sorted(p.stem for p in self.root.glob("????-??-??.parquet"))
+
     def read(self, day=None):
-        dates = sorted(p.stem for p in self.root.glob("????-??-??.parquet"))
+        dates = self.dates()
         today = opinion.now().date().isoformat()
         selected = day or (dates[-1] if dates else today)
+        return dict(day=selected, dates=dates, today=today, sources=self.sources(selected))
+
+    def sources(self, selected):
         path = self.path(selected)
         sources = {}
         if path.exists():
@@ -36,7 +42,7 @@ class LiveOpinionStore:
             if record["day"] != selected:
                 raise FeedError("舆情快照日期异常")
             sources = record["sources"]
-        return dict(day=selected, dates=dates, today=today, sources=sources)
+        return sources
 
     def _fetch(self, kind, day, report):
         if kind == "vote":

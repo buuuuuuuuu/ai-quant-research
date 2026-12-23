@@ -198,10 +198,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ai_quant_assistant.storage.national_team import NationalTeamService
 
     national_team_service = NationalTeamService(database)
-    national_team_tasks = NationalTeamTaskManager(national_team_service, datasets=(national_team_service.dataset,), worker_name="national-team")
-    index_fund_tasks = ManagedStockTaskManager(IndexFundSync(database), datasets=(IndexFundSync.dataset,), worker_name="index-fund")
+    national_team_tasks = NationalTeamTaskManager(
+        national_team_service,
+        datasets=(national_team_service.dataset,),
+        worker_name="national-team",
+    )
+    index_fund_tasks = ManagedStockTaskManager(
+        IndexFundSync(database), datasets=(IndexFundSync.dataset,), worker_name="index-fund"
+    )
     security_master_service = SecurityMasterRefreshService.from_settings(
-        database, resolved_settings, task_repository, operation_lock,
+        database,
+        resolved_settings,
+        task_repository,
+        operation_lock,
     )
     security_master_tasks = SecurityMasterTaskManager(security_master_service)
     heat_store = HeatStore(resolved_settings.cache_dir)
@@ -324,6 +333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.database = database
+    app.state.settings = resolved_settings
     app.state.national_team = national_team_service
     app.state.backtest_tasks = task_manager
     app.state.backtest_runs = run_repository
@@ -363,9 +373,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     )
     app.include_router(managed_stock_router(managed_stock_tasks, resolved_settings.web_username))
-    app.include_router(terminal_router(
-        database, resolved_settings.cache_dir, run_repository, daily_signal_repository
-    ))
+    app.include_router(
+        terminal_router(
+            database, resolved_settings.cache_dir, run_repository, daily_signal_repository
+        )
+    )
     app.include_router(
         heat_router(
             resolved_settings.cache_dir,
@@ -386,15 +398,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     from ai_quant_assistant.api.index_fund_routes import index_fund_router
 
-    app.include_router(national_team_router(national_team_service, national_team_tasks, templates, asset_version, resolved_settings.web_username))
-    app.include_router(index_fund_router(database, templates, asset_version, resolved_settings.web_username, index_fund_tasks))
+    app.include_router(
+        national_team_router(
+            national_team_service,
+            national_team_tasks,
+            templates,
+            asset_version,
+            resolved_settings.web_username,
+        )
+    )
+    app.include_router(
+        index_fund_router(
+            database, templates, asset_version, resolved_settings.web_username, index_fund_tasks
+        )
+    )
     from ai_quant_assistant.api.research_dashboard_routes import research_dashboard_router
     from ai_quant_assistant.api.stock_research_routes import stock_research_router
     from ai_quant_assistant.research.stock_workbench import StockResearchWorkbench
 
-    app.include_router(stock_research_router(StockResearchWorkbench(database), templates, asset_version, resolved_settings.web_username))
-    app.include_router(research_dashboard_router(research_dashboard, templates, asset_version, resolved_settings.web_username))
-    app.include_router(run_center_router(database, templates, asset_version, resolved_settings.web_username, resolved_settings.artifact_dir))
+    app.include_router(
+        stock_research_router(
+            StockResearchWorkbench(database),
+            templates,
+            asset_version,
+            resolved_settings.web_username,
+        )
+    )
+    app.include_router(
+        research_dashboard_router(
+            research_dashboard, templates, asset_version, resolved_settings.web_username
+        )
+    )
+    app.include_router(
+        run_center_router(
+            database,
+            templates,
+            asset_version,
+            resolved_settings.web_username,
+            resolved_settings.artifact_dir,
+        )
+    )
     app.state.stock_pool_sync_tasks = stock_pool_sync_tasks
     app.state.security_master_tasks = security_master_tasks
     app.mount("/assets", StaticFiles(directory=web_root / "static"), name="assets")
@@ -413,9 +456,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not isinstance(excluded, list) or not excluded or len(excluded) > 500:
                     raise ValueError("请明确列出本次排除的股票及原因")
                 codes = [item.get("symbol") for item in excluded if isinstance(item, dict)]
-                if len(codes) != len(excluded) or any(not isinstance(code, str) for code in codes) or len(set(codes)) != len(codes) or any(
-                    not isinstance(item.get("reason"), str) or not item["reason"].strip()
-                    or len(item["reason"]) > 200 for item in excluded
+                if (
+                    len(codes) != len(excluded)
+                    or any(not isinstance(code, str) for code in codes)
+                    or len(set(codes)) != len(codes)
+                    or any(
+                        not isinstance(item.get("reason"), str)
+                        or not item["reason"].strip()
+                        or len(item["reason"]) > 200
+                        for item in excluded
+                    )
                 ):
                     raise ValueError("排除记录的股票或原因不完整")
                 origin_id = adjustment.get("pool_id")
@@ -423,14 +473,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if origin_id is not None:
                     if not isinstance(origin_revision, int) or origin_revision < 1:
                         raise ValueError("原股票池 revision 未记录")
-                    original = stock_pools.resolve(origin_id, revision=origin_revision)["resolved_symbols"]
+                    original = stock_pools.resolve(origin_id, revision=origin_revision)[
+                        "resolved_symbols"
+                    ]
                 else:
                     original = adjustment.get("source_symbols")
                     if not isinstance(original, list) or len(original) > 500:
                         raise ValueError("原明确股票范围未记录")
-                if any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) for code in original) or len(set(original)) != len(original):
+                if any(
+                    not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)
+                    for code in original
+                ) or len(set(original)) != len(original):
                     raise ValueError("原股票范围无效")
-                if set(codes) - set(original) or symbols != [code for code in original if code not in codes]:
+                if set(codes) - set(original) or symbols != [
+                    code for code in original if code not in codes
+                ]:
                     raise ValueError("调整后的冻结范围与原范围及排除股票不一致")
             canonical = json.dumps(symbols, ensure_ascii=False, separators=(",", ":"))
             return symbols, {
@@ -561,9 +618,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/backtests/screen", include_in_schema=False)
     def workbench(request: Request):
         page_id, page_title = {
-            "/": ("overview", "总览"), "/data": ("data", "数据与股票池"),
-            "/data/pools": ("pools", "股票池管理"), "/research": ("research", "研究中心"),
-            "/research/copilot": ("copilot", "AI 研究助手"), "/system": ("system", "系统管理"),
+            "/": ("overview", "总览"),
+            "/data": ("data", "数据与股票池"),
+            "/data/pools": ("pools", "股票池管理"),
+            "/research": ("research", "研究中心"),
+            "/research/copilot": ("copilot", "AI 研究助手"),
+            "/system": ("system", "系统管理"),
             "/backtests/new": ("backtest", "财务因子回测"),
             "/backtests/factors": ("lab", "因子实验"),
             "/backtests/screen": ("screen", "条件选股"),
@@ -646,12 +706,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/data/securities")
     def data_securities(
-        query: str = "", dataset: str = "all", page: int = 1, page_size: int = 50,
+        query: str = "",
+        dataset: str = "all",
+        page: int = 1,
+        page_size: int = 50,
         managed_only: bool = False,
     ) -> dict[str, Any]:
         try:
             return data_explorer.securities(
-                query=query, dataset=dataset, page=page, page_size=page_size, managed_only=managed_only
+                query=query,
+                dataset=dataset,
+                page=page,
+                page_size=page_size,
+                managed_only=managed_only,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1365,9 +1432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/stock-pools/{pool_id}/members")
-    def add_stock_pool_members(
-        pool_id: str, request: StockPoolMembersAddRequest
-    ) -> dict[str, Any]:
+    def add_stock_pool_members(pool_id: str, request: StockPoolMembersAddRequest) -> dict[str, Any]:
         try:
             return stock_pools.add_members(
                 pool_id,
@@ -1450,9 +1515,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="stock pool not found") from exc
 
     @app.post("/api/v1/stock-pools/{pool_id}/set-default")
-    def set_default_stock_pool(
-        pool_id: str, request: StockPoolRevisionRequest
-    ) -> dict[str, Any]:
+    def set_default_stock_pool(pool_id: str, request: StockPoolRevisionRequest) -> dict[str, Any]:
         try:
             return stock_pools.set_default(
                 pool_id,
@@ -1467,9 +1530,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/stock-pools/{pool_id}/duplicate", status_code=201)
-    def duplicate_stock_pool(
-        pool_id: str, request: StockPoolDuplicateRequest
-    ) -> dict[str, Any]:
+    def duplicate_stock_pool(pool_id: str, request: StockPoolDuplicateRequest) -> dict[str, Any]:
         try:
             return stock_pools.duplicate(
                 pool_id,
@@ -1485,9 +1546,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/stock-pools/{pool_id}/sync-missing", status_code=202)
-    def synchronize_stock_pool(
-        pool_id: str, request: StockPoolSyncRequest
-    ) -> dict[str, Any]:
+    def synchronize_stock_pool(pool_id: str, request: StockPoolSyncRequest) -> dict[str, Any]:
         try:
             return stock_pool_sync_tasks.submit(
                 pool_id,
@@ -1772,18 +1831,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "complete": report.get("complete"),
                     "blocker_count": len(report.get("blockers") or []),
                     "affected_symbols": report.get("affected_symbols"),
-                    "benchmark": next((item for item in report.get("checks", [])
-                                       if item.get("dataset") == "benchmark_daily_bar"), None),
+                    "benchmark": next(
+                        (
+                            item
+                            for item in report.get("checks", [])
+                            if item.get("dataset") == "benchmark_daily_bar"
+                        ),
+                        None,
+                    ),
                     "gap_checks": [
-                        {"symbol": item.get("symbol"), "adjustment": item.get("adjustment"),
-                         "counts": item.get("gap_summary")}
+                        {
+                            "symbol": item.get("symbol"),
+                            "adjustment": item.get("adjustment"),
+                            "counts": item.get("gap_summary"),
+                        }
                         for item in report.get("checks", [])
                         if item.get("dataset") == "daily_bar" and item.get("gap_summary")
                     ],
                 }
             except (RuntimeError, ValueError, TypeError, KeyError) as exc:
                 if request.scope_adjustment is not None:
-                    raise ValueError("调整后的股票范围必须重新通过本地数据预检；当前无法完成检查") from exc
+                    raise ValueError(
+                        "调整后的股票范围必须重新通过本地数据预检；当前无法完成检查"
+                    ) from exc
                 snapshot = None
             if request.scope_adjustment is not None and (
                 snapshot is None or snapshot["ready"] is not True or snapshot["blocker_count"]
@@ -1848,12 +1918,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return payload
         symbols = [str(value) for value in payload.get("spec", {}).get("symbols", [])]
         if not symbols or len(symbols) > 500 or not database.path.is_file():
-            payload["display_metadata"] = {"symbol_names": {}, "name_source": "historical_unrecorded"}
+            payload["display_metadata"] = {
+                "symbol_names": {},
+                "name_source": "historical_unrecorded",
+            }
             return payload
         with database.connect(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT symbol, name FROM security_master WHERE symbol IN ("
-                + ",".join("?" for _ in symbols) + ")", symbols,
+                + ",".join("?" for _ in symbols)
+                + ")",
+                symbols,
             ).fetchall()
         payload["display_metadata"] = {
             "symbol_names": {str(symbol): str(name) for symbol, name in rows if name},
@@ -1872,17 +1947,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_to: date | None = None,
         min_notional: float | None = None,
         max_notional: float | None = None,
-        sort: Annotated[str, Query(pattern=r"^(execution_date|symbol|side|shares|notional|cost)$")] = "execution_date",
+        sort: Annotated[
+            str, Query(pattern=r"^(execution_date|symbol|side|shares|notional|cost)$")
+        ] = "execution_date",
         direction: Annotated[str, Query(pattern=r"^(asc|desc)$")] = "desc",
     ) -> dict[str, Any]:
         try:
             return daily_signal_repository.executed_orders(
-                run_id, page=page, page_size=page_size,
-                symbols=tuple(value for value in symbols.split(",") if value), side=side,
+                run_id,
+                page=page,
+                page_size=page_size,
+                symbols=tuple(value for value in symbols.split(",") if value),
+                side=side,
                 date_from=date_from.isoformat() if date_from else "",
                 date_to=date_to.isoformat() if date_to else "",
-                min_notional=min_notional, max_notional=max_notional,
-                sort=sort, direction=direction,
+                min_notional=min_notional,
+                max_notional=max_notional,
+                sort=sort,
+                direction=direction,
             )
         except KeyError as exc:
             raise HTTPException(404, "daily signal run not found") from exc
@@ -1973,9 +2055,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         try:
             symbols, context = resolve_stock_selection(request)
-            return service.run(
-                request.to_spec(resolved_symbols=symbols, stock_pool=context)
-            )
+            return service.run(request.to_spec(resolved_symbols=symbols, stock_pool=context))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="stock pool not found") from exc
         except ValueError as exc:

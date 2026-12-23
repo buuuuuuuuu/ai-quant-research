@@ -40,6 +40,7 @@ class HeatBackfillStore:
             pending_symbols=[],
             completed_symbols=[],
             failed_symbols={},
+            failed_partitions={},
             batches=[],
             updated_at=None,
         )
@@ -74,6 +75,7 @@ class HeatBackfillStore:
         done = len(state.get("completed_symbols") or [])
         pending = len(state.get("pending_symbols") or [])
         failed = len(state.get("failed_symbols") or {})
+        failed_parts = dict(state.get("failed_partitions") or {})
         batch_size = max(1, int(state.get("batch_size") or 50))
         return dict(
             status=state.get("status", "idle"),
@@ -87,7 +89,9 @@ class HeatBackfillStore:
             completed_count=done,
             pending_count=pending,
             failed_count=failed,
-            failed_symbols=sorted((state.get("failed_symbols") or {}).keys())[:50],
+            failed_symbols=sorted((state.get("failed_symbols") or {}).keys()),
+            failed_partition_count=len(failed_parts),
+            failed_partitions=failed_parts,
             remaining_batches=(pending + batch_size - 1) // batch_size if pending > 0 else 0,
             completed_batches=len(state.get("batches") or []),
             last_batch=(state.get("batches") or [])[-1] if state.get("batches") else None,
@@ -122,6 +126,7 @@ class HeatBackfillStore:
                 pending_symbols=deduped,
                 completed_symbols=[],
                 failed_symbols={},
+                failed_partitions={},
                 batches=[],
                 updated_at=_now_iso(),
             )
@@ -137,9 +142,9 @@ class HeatBackfillStore:
     ) -> dict[str, Any]:
         """Execute up to `max_batches` bounded incremental batches, persisting after each.
 
-        Failed symbols ALWAYS remain in `failed_symbols` AND stay eligible in `pending_symbols`
-        (prioritized at the front) until retried successfully. `status` is NEVER `complete`
-        while any symbol remains in `failed_symbols` or `pending_symbols` (P0-2).
+        Failed symbols and ALL failed partition records remain persisted until retried
+        successfully. `status` is NEVER `complete` while any symbol or partition remains
+        unresolved (P0-2).
         """
         if max_batches < 1 or max_batches > 10:
             raise ValueError("单次执行批次数必须在 1 到 10 之间")
@@ -155,9 +160,10 @@ class HeatBackfillStore:
             completed: list[str] = list(state.get("completed_symbols") or [])
             completed_set = set(completed)
             failed: dict[str, str] = dict(state.get("failed_symbols") or {})
+            failed_parts: dict[str, dict[str, Any]] = dict(state.get("failed_partitions") or {})
             batches: list[dict[str, Any]] = list(state.get("batches") or [])
 
-            if not pending and not failed:
+            if not pending and not failed and not failed_parts:
                 state["status"] = "complete"
                 self._write_unlocked(state)
                 return self._public_view(state)
@@ -192,22 +198,52 @@ class HeatBackfillStore:
                     if isinstance(outcome, int):
                         rows_written = outcome
                         batch_failed: dict[str, str] = {}
+                        batch_failed_parts: dict[str, dict[str, Any]] = {}
                     else:
                         rows_written = int((outcome or {}).get("rows_written") or 0)
                         batch_failed = {
                             str(k): str(v) for k, v in ((outcome or {}).get("failed") or {}).items()
                         }
+                        raw_fp = (outcome or {}).get("failed_partitions") or {}
+                        batch_failed_parts = {
+                            str(pk): (
+                                dict(info) if isinstance(info, dict) else {"error": str(info)}
+                            )
+                            for pk, info in raw_fp.items()
+                        }
+                        for pk, info in batch_failed_parts.items():
+                            psym = str(info.get("symbol") or "").strip()
+                            if psym and psym not in batch_failed:
+                                batch_failed[psym] = str(
+                                    info.get("error") or f"partition failed: {pk}"
+                                )
+
+                    chunk_set = set(chunk)
                     succeeded = [s for s in chunk if s not in batch_failed]
                     for sym in succeeded:
                         failed.pop(sym, None)
+                        for pk in [
+                            k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
+                        ]:
+                            failed_parts.pop(pk, None)
                         if sym not in completed_set:
                             completed.append(sym)
                             completed_set.add(sym)
                     for sym, err in batch_failed.items():
                         failed[sym] = err
-                    # Keep failed symbols at the front of pending so the next run retries ONLY them!
+                        for pk in [
+                            k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
+                        ]:
+                            failed_parts.pop(pk, None)
+                    for pk, info in batch_failed_parts.items():
+                        failed_parts[pk] = info
+                    if batch_failed:
+                        failed_set = set(batch_failed.keys())
+                        completed = [s for s in completed if s not in failed_set]
+                        completed_set = set(completed)
+
                     failed_list = list(batch_failed.keys())
-                    rest_dedup = [s for s in rest if s not in batch_failed]
+                    rest_dedup = [s for s in rest if s not in batch_failed and s not in chunk_set]
                     pending = failed_list + rest_dedup
 
                     b_status = "partial" if batch_failed else "ok"
@@ -218,6 +254,7 @@ class HeatBackfillStore:
                             symbols_count=len(chunk),
                             succeeded_count=len(succeeded),
                             failed_count=len(batch_failed),
+                            failed_partition_count=len(batch_failed_parts),
                             rows_written=rows_written,
                             status=b_status,
                             started_at=started_at,
@@ -227,9 +264,18 @@ class HeatBackfillStore:
                         )
                     )
                 except Exception as exc:
-                    # Keep chunk in pending and failed so retries target it cleanly.
                     for sym in chunk:
                         failed[sym] = str(exc)
+                        failed_parts[f"{sym}:batch"] = {
+                            "symbol": sym,
+                            "status": "batch_failed",
+                            "error": str(exc),
+                        }
+                    failed_set = set(chunk)
+                    completed = [s for s in completed if s not in failed_set]
+                    pending = list(
+                        dict.fromkeys(list(chunk) + [s for s in pending if s not in failed_set])
+                    )
                     batches.append(
                         dict(
                             batch_no=batch_no,
@@ -237,6 +283,7 @@ class HeatBackfillStore:
                             symbols_count=len(chunk),
                             succeeded_count=0,
                             failed_count=len(chunk),
+                            failed_partition_count=len(chunk),
                             rows_written=0,
                             status="failed",
                             started_at=started_at,
@@ -247,6 +294,7 @@ class HeatBackfillStore:
                     state["pending_symbols"] = pending
                     state["completed_symbols"] = completed
                     state["failed_symbols"] = failed
+                    state["failed_partitions"] = failed_parts
                     state["batches"] = batches
                     state["status"] = "partial" if completed else "failed"
                     self._write_unlocked(state)
@@ -255,8 +303,9 @@ class HeatBackfillStore:
                 state["pending_symbols"] = pending
                 state["completed_symbols"] = completed
                 state["failed_symbols"] = failed
+                state["failed_partitions"] = failed_parts
                 state["batches"] = batches
-                if failed or pending:
+                if failed or failed_parts or pending:
                     state["status"] = "partial" if (completed or not failed) else "failed"
                 else:
                     state["status"] = "complete"
@@ -265,12 +314,28 @@ class HeatBackfillStore:
             return self._public_view(state)
 
 
-def build_market_sync_executor(database, *, provider_factory=None) -> BatchExecutor:
-    """Wrap the repository's existing `MarketDataSyncService` as a bounded batch executor."""
+def build_market_sync_executor(
+    database,
+    *,
+    settings=None,
+    cache_dir: Path | None = None,
+    provider_factory=None,
+) -> BatchExecutor:
+    """Wrap `MarketDataSyncService` using the repository's real `AkShareProvider` config.
+
+    Evaluates per-symbol completion strictly from ALL rows of `sync_partition` for the
+    executed `batch_id` (NEVER from truncated `errors[:20]` or `row_count`) (P0-1, P0-2).
+    """
     from datetime import date as _date
 
+    from ai_quant_assistant.config import Settings
     from ai_quant_assistant.domain.models import DataSyncSpec
     from ai_quant_assistant.storage.sync_service import MarketDataSyncService
+
+    resolved_settings = settings or Settings(data_dir=database.layout.root)
+    resolved_cache = (
+        Path(cache_dir) if cache_dir else (resolved_settings.cache_dir / "heat-backfill")
+    )
 
     def _run_batch(symbols: list[str], start_date: str, end_date: str) -> dict[str, Any]:
         if provider_factory is not None:
@@ -278,7 +343,12 @@ def build_market_sync_executor(database, *, provider_factory=None) -> BatchExecu
         else:
             from ai_quant_assistant.providers.akshare_provider import AkShareProvider
 
-            provider = AkShareProvider()
+            provider = AkShareProvider(
+                cache_dir=resolved_cache,
+                retries=resolved_settings.akshare_retries,
+                timeout_seconds=resolved_settings.akshare_timeout_seconds,
+                refresh=True,
+            )
         svc = MarketDataSyncService(
             database=database,
             layout=database.layout,
@@ -294,16 +364,75 @@ def build_market_sync_executor(database, *, provider_factory=None) -> BatchExecu
             resume=True,
         )
         res = svc.run(spec)
-        errs = list(res.get("errors") or [])
+        batch_id = res.get("batch_id")
         failed: dict[str, str] = {}
-        for e in errs:
-            if isinstance(e, dict) and e.get("symbol"):
-                failed[str(e["symbol"])] = str(e.get("error") or e.get("message") or e)
-            elif isinstance(e, str):
-                for s in symbols:
-                    if s in e:
-                        failed[s] = e
-        rows_written = int(res.get("published_rows") or res.get("row_count") or 0)
-        return {"rows_written": rows_written, "failed": failed}
+        failed_partitions: dict[str, dict[str, Any]] = {}
+        rows_written = 0
+        seen_symbols: set[str] = set()
+
+        if batch_id:
+            with database.connect(read_only=True) as conn:
+                part_rows = conn.execute(
+                    """
+                    SELECT s.symbol, p.partition_key, p.adjustment, p.start_date, p.end_date,
+                           p.status, p.error, p.row_count
+                    FROM sync_partition p
+                    JOIN security_master s USING (security_id)
+                    WHERE p.batch_id = ?
+                    ORDER BY s.symbol, p.adjustment, p.start_date
+                    """,
+                    [batch_id],
+                ).fetchall()
+            sym_errors: dict[str, list[str]] = {}
+            for sym, pkey, adj, pstart, pend, pstatus, perr, prow_cnt in part_rows:
+                sym_str = str(sym)
+                seen_symbols.add(sym_str)
+                if pstatus == "published":
+                    rows_written += int(prow_cnt or 0)
+                else:
+                    msg = str(perr or f"partition status={pstatus}")
+                    failed_partitions[str(pkey)] = {
+                        "symbol": sym_str,
+                        "partition_key": str(pkey),
+                        "adjustment": str(adj),
+                        "start_date": pstart.isoformat()
+                        if hasattr(pstart, "isoformat")
+                        else str(pstart),
+                        "end_date": pend.isoformat() if hasattr(pend, "isoformat") else str(pend),
+                        "status": str(pstatus),
+                        "error": msg,
+                    }
+                    sym_errors.setdefault(sym_str, []).append(f"{pkey}: {msg}")
+            for sym_str, errs in sym_errors.items():
+                failed[sym_str] = "; ".join(errs)
+
+        for sym in symbols:
+            if sym not in seen_symbols and sym not in failed:
+                err_msg = str(res.get("error") or "sync_partition missing for symbol")
+                failed[sym] = err_msg
+                failed_partitions[f"{sym}:missing"] = {
+                    "symbol": sym,
+                    "partition_key": f"{sym}:missing",
+                    "status": "missing",
+                    "error": err_msg,
+                }
+
+        if res.get("status") != "published" and not failed:
+            err_msg = str(res.get("error") or f"sync batch status={res.get('status')}")
+            for sym in symbols:
+                failed[sym] = err_msg
+                failed_partitions[f"{sym}:batch"] = {
+                    "symbol": sym,
+                    "partition_key": f"{sym}:batch",
+                    "status": str(res.get("status") or "failed"),
+                    "error": err_msg,
+                }
+
+        return {
+            "batch_id": batch_id,
+            "rows_written": rows_written,
+            "failed": failed,
+            "failed_partitions": failed_partitions,
+        }
 
     return _run_batch

@@ -569,3 +569,218 @@ def test_backfill_partial_failure_retries_only_failed_symbols(tmp_path):
     assert st2["failed_count"] == 0
     assert st2["failed_symbols"] == []
     assert st2["pending_count"] == 0
+
+
+def _fake_calendar(start: date, end: date):
+    import pandas as pd
+
+    rows = []
+    prev = None
+    sess = 1
+    cur = start
+    while cur <= end:
+        if cur.weekday() < 5:
+            rows.append(
+                {
+                    "exchange": "SSE",
+                    "trade_date": cur,
+                    "is_open": True,
+                    "previous_open_date": prev,
+                    "next_open_date": None,
+                    "session_no": sess,
+                    "source": "akshare",
+                }
+            )
+            prev = cur
+            sess += 1
+        cur += timedelta(days=1)
+    return pd.DataFrame(rows)
+
+
+def _fake_bars(symbol: str, start: date, end: date, adj: str):
+    import pandas as pd
+
+    rows = []
+    cur = start
+    while cur <= end:
+        if cur.weekday() < 5:
+            rows.append(
+                {
+                    "security_id": f"SSE.{symbol}" if symbol.startswith("6") else f"SZSE.{symbol}",
+                    "trade_date": cur,
+                    "adjustment": adj,
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 1000.0,
+                    "amount": 10200.0,
+                    "source": "akshare",
+                }
+            )
+        cur += timedelta(days=1)
+    return pd.DataFrame(rows)
+
+
+def test_real_app_backfill_executor_and_partition_failures(tmp_path, monkeypatch):
+    """P0-1, P0-2, P1-1: Real create_app() -> build_market_sync_executor -> AkShareProvider -> MarketDataSyncService."""
+    from ai_quant_assistant.providers.akshare_provider import AkShareProvider
+    from ai_quant_assistant.storage.heat_backfill import (
+        HeatBackfillStore,
+        build_market_sync_executor,
+    )
+
+    init_kwargs = []
+    real_init = AkShareProvider.__init__
+
+    def spy_init(self, *args, **kwargs):
+        init_kwargs.append(dict(kwargs))
+        return real_init(self, *args, **kwargs)
+
+    fail_set: set[tuple[str, str, int]] = set()
+    fail_calendar = False
+
+    def mock_cal(self):
+        if fail_calendar:
+            raise RuntimeError("calendar upstream down")
+        return _fake_calendar(date(2025, 12, 29), date(2026, 1, 5))
+
+    def mock_bars(self, symbol, start_date, end_date, adjustment="qfq"):
+        if (symbol, adjustment, start_date.year) in fail_set:
+            raise RuntimeError(f"boom {symbol} {adjustment} {start_date.year}")
+        return _fake_bars(symbol, start_date, end_date, adjustment)
+
+    monkeypatch.setattr(AkShareProvider, "__init__", spy_init)
+    monkeypatch.setattr(AkShareProvider, "get_trading_calendar", mock_cal)
+    monkeypatch.setattr(AkShareProvider, "get_daily_bars", mock_bars)
+
+    # 1) Real app initialization path + P1-1 batch_size mismatch rejected with 409!
+    settings = _settings(tmp_path / "app")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    syms10 = [f"{600000 + i:06d}" for i in range(10)]
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{s}", s, f"S{s}") for s in syms10],
+        )
+
+    app = create_app(settings)
+    assert app.state.settings.cache_dir == settings.cache_dir
+    with TestClient(app) as client:
+        plan_res = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 50,
+                "start_date": "2025-12-29",
+                "end_date": "2026-01-05",
+            },
+        )
+        assert plan_res.status_code == 200
+        # Modifying batch_size from 50 to 10 without re-confirming MUST return 409!
+        mismatch = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True, "allow_network": True},
+        )
+        assert mismatch.status_code == 409
+
+        # Confirm with batch_size=10 and fail 1 qfq partition (plus another cross-year qfq for same stock!).
+        client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "start_date": "2025-12-29",
+                "end_date": "2026-01-05",
+            },
+        )
+        fail_set.add(("600009", "qfq", 2026))
+        r_one = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True, "allow_network": True},
+        )
+        assert r_one.status_code == 200
+        st1 = r_one.json()["state"]
+        # Real AkShareProvider initialized with required cache_dir, retries, timeout_seconds!
+        assert init_kwargs and init_kwargs[-1]["cache_dir"] is not None
+        assert init_kwargs[-1]["retries"] == settings.akshare_retries
+        assert init_kwargs[-1]["timeout_seconds"] == settings.akshare_timeout_seconds
+        assert st1["status"] == "partial"
+        assert st1["completed_count"] == 9 and st1["failed_count"] == 1
+        assert st1["failed_symbols"] == ["600009"]
+        assert any("SSE.600009:qfq:2026" in k for k in st1["failed_partitions"])
+
+        # Clear failure and retry ONLY 600009 -> MUST clear failed_symbols & failed_partitions -> complete!
+        fail_set.clear()
+        r_retry = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "execute": True,
+                "allow_network": True,
+                "retry_only": True,
+            },
+        ).json()["state"]
+        assert r_retry["status"] == "complete"
+        assert r_retry["completed_count"] == 10
+        assert r_retry["failed_count"] == 0
+        assert r_retry["failed_partition_count"] == 0
+
+    def _fresh_db(name: str, syms: list[str]) -> LocalDatabase:
+        s = _settings(tmp_path / name)
+        d = LocalDatabase(path=s.duckdb_path, layout=DataLayout.from_root(s.data_dir))
+        d.initialize()
+        with d.connect() as conn:
+            conn.executemany(
+                """INSERT INTO security_master
+                   (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+                   VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+                [(f"SSE.{sym}", sym, f"S{sym}") for sym in syms],
+            )
+        return d
+
+    # 2) Same stock fails across multiple partitions (cross-year + none/qfq).
+    db_multi = _fresh_db("db_multi", syms10)
+    bf_multi = HeatBackfillStore(tmp_path / "bf_multi")
+    bf_multi.confirm_plan(
+        symbols=syms10, start_date="2025-12-29", end_date="2026-01-05", batch_size=10
+    )
+    fail_set.update({("600003", "none", 2025), ("600003", "qfq", 2026)})
+    exec_multi = build_market_sync_executor(db_multi, settings=settings, cache_dir=tmp_path / "c2")
+    st_m = bf_multi.run_next_batch(executor=exec_multi, max_batches=1)
+    assert st_m["status"] == "partial"
+    assert st_m["failed_symbols"] == ["600003"]
+    assert st_m["failed_partition_count"] == 2
+
+    # 3) >20 partitions fail (12 stocks x 2 years = 24 failed qfq partitions — NO truncation!).
+    syms12 = [f"{600100 + i:06d}" for i in range(12)]
+    db24 = _fresh_db("db24", syms12)
+    fail_set.clear()
+    for s in syms12:
+        fail_set.add((s, "qfq", 2025))
+        fail_set.add((s, "qfq", 2026))
+    bf24 = HeatBackfillStore(tmp_path / "bf24")
+    bf24.confirm_plan(symbols=syms12, start_date="2025-12-29", end_date="2026-01-05", batch_size=12)
+    exec24 = build_market_sync_executor(db24, settings=settings, cache_dir=tmp_path / "c3")
+    st24 = bf24.run_next_batch(executor=exec24, max_batches=1)
+    assert st24["status"] == "failed"
+    assert st24["failed_count"] == 12
+    assert st24["failed_partition_count"] == 24  # Strictly ALL 24 retained, NOT truncated to 20!
+
+    # 4) Whole-batch failure (calendar raises) -> ALL symbols failed!
+    fail_set.clear()
+    fail_calendar = True
+    db_all = _fresh_db("db_all", syms10)
+    bf_all = HeatBackfillStore(tmp_path / "bf_all")
+    bf_all.confirm_plan(
+        symbols=syms10, start_date="2025-12-29", end_date="2026-01-05", batch_size=10
+    )
+    exec_all = build_market_sync_executor(db_all, settings=settings, cache_dir=tmp_path / "c4")
+    st_all = bf_all.run_next_batch(executor=exec_all, max_batches=1)
+    assert st_all["status"] == "failed"
+    assert st_all["failed_count"] == 10
+    assert st_all["completed_count"] == 0

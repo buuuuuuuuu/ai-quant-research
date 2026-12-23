@@ -174,6 +174,7 @@ SOURCE_DEFINITIONS = [
         "required": True,
         "missing_label": "全市场行情",
         "due_time": "15:30",
+        "calendar": "trading_days",
         "default_enabled": True,
     },
     {
@@ -182,6 +183,7 @@ SOURCE_DEFINITIONS = [
         "required": True,
         "missing_label": "涨停池",
         "due_time": "15:30",
+        "calendar": "trading_days",
         "default_enabled": True,
     },
     {
@@ -190,6 +192,7 @@ SOURCE_DEFINITIONS = [
         "required": True,
         "missing_label": "跌停池",
         "due_time": "15:30",
+        "calendar": "trading_days",
         "default_enabled": True,
     },
     {
@@ -198,6 +201,7 @@ SOURCE_DEFINITIONS = [
         "required": True,
         "missing_label": "炸板池",
         "due_time": "15:30",
+        "calendar": "trading_days",
         "default_enabled": True,
     },
     {
@@ -206,6 +210,7 @@ SOURCE_DEFINITIONS = [
         "required": True,
         "missing_label": "昨日涨停池",
         "due_time": "15:30",
+        "calendar": "trading_days",
         "default_enabled": True,
     },
     {
@@ -214,6 +219,7 @@ SOURCE_DEFINITIONS = [
         "required": False,
         "missing_label": "晚间独立舆情",
         "due_time": "22:00",
+        "calendar": "natural_days",
         "default_enabled": False,
     },
 ]
@@ -224,14 +230,22 @@ def filter_due_days(
     *,
     now: datetime,
     due_hhmm: str = "15:30",
+    enabled_at: str | None = None,
 ) -> list[str] | None:
-    """Exclude future days and today before `due_hhmm` (Beijing time) from the denominator."""
+    """Exclude future days, today before `due_hhmm`, and days prior to `enabled_at`."""
     if open_days is None:
         return None
     today = now.date().isoformat()
     cur_hhmm = now.strftime("%H:%M")
+    en_day = enabled_at[:10] if (enabled_at and len(enabled_at) >= 10) else None
+    en_hhmm = enabled_at[11:16] if (enabled_at and len(enabled_at) >= 16) else None
     due = []
     for d in sorted(dict.fromkeys(open_days)):
+        if en_day is not None:
+            if d < en_day:
+                continue
+            if d == en_day and en_hhmm is not None and due_hhmm < en_hhmm:
+                continue
         if d < today:
             due.append(d)
         elif d == today and cur_hhmm >= due_hhmm:
@@ -244,41 +258,114 @@ def compute_quality(
     day_records: dict[str, dict],
     *,
     source_enabled: dict[str, bool] | None = None,
+    source_meta: dict[str, dict] | None = None,
+    natural_days: list[str] | None = None,
     now: datetime | None = None,
 ):
     """Compute strict completeness metrics without fabricating ratios on unknown calendars.
 
-    Each entry in `day_records` maps day -> {"status": "complete"|"partial"|"missing", ...}.
-    Duplicate retries for the same day are deduplicated by day key.
-    Per-source completeness respects enabled status, due time, and required fields.
+    Per-source completeness respects enabled status, `enabled_at`, actual scheduled `due_time`,
+    calendar kind (`trading_days` vs `natural_days`), and required fields.
     """
-    enabled_map = {
-        s["code"]: bool(
-            source_enabled[s["code"]]
-            if (source_enabled and s["code"] in source_enabled)
-            else s["default_enabled"]
-        )
-        for s in SOURCE_DEFINITIONS
-    }
+    enabled_map: dict[str, bool] = {}
+    meta_map: dict[str, dict] = {}
+    for s in SOURCE_DEFINITIONS:
+        code = s["code"]
+        sm = (source_meta or {}).get(code) or {}
+        if code in (source_enabled or {}):
+            is_en = bool(source_enabled[code])
+        elif "enabled" in sm:
+            is_en = bool(sm["enabled"])
+        else:
+            is_en = s["default_enabled"]
+        enabled_map[code] = is_en
+        meta_map[code] = {
+            "enabled": is_en,
+            "enabled_at": sm.get("enabled_at"),
+            "due_time": sm.get("due_time") or s["due_time"],
+            "calendar": sm.get("calendar") or s["calendar"],
+        }
+
+    def _source_rows_for_unknown() -> list[dict]:
+        rows_out = []
+        for s in SOURCE_DEFINITIONS:
+            code = s["code"]
+            m = meta_map[code]
+            if not m["enabled"]:
+                rows_out.append(
+                    dict(
+                        code=code,
+                        label=s["label"],
+                        required=s["required"],
+                        enabled=False,
+                        due_time=m["due_time"],
+                        calendar=m["calendar"],
+                        due_days=0,
+                        complete_days=None,
+                        partial_days=None,
+                        missing_days=None,
+                        completeness_rate=None,
+                        note="未启用，不计入分母",
+                    )
+                )
+            elif m["calendar"] == "natural_days" and natural_days is not None and now is not None:
+                due_list = (
+                    filter_due_days(
+                        natural_days, now=now, due_hhmm=m["due_time"], enabled_at=m["enabled_at"]
+                    )
+                    or []
+                )
+                s_comp = s_part = s_miss = 0
+                for d in due_list:
+                    rec = day_records.get(d) or {}
+                    st = rec.get("live_opinion_status")
+                    if st == "ready":
+                        s_comp += 1
+                    elif st == "partial":
+                        s_part += 1
+                    else:
+                        s_miss += 1
+                den = len(due_list)
+                rows_out.append(
+                    dict(
+                        code=code,
+                        label=s["label"],
+                        required=s["required"],
+                        enabled=True,
+                        due_time=m["due_time"],
+                        calendar=m["calendar"],
+                        due_days=den,
+                        complete_days=s_comp,
+                        partial_days=s_part,
+                        missing_days=s_miss,
+                        completeness_rate=round(100.0 * s_comp / den, 1) if den > 0 else None,
+                        note=(
+                            f"自然日完整 {s_comp}/{den}，部分 {s_part}，缺失 {s_miss}"
+                            if den > 0
+                            else "无已到期自然日"
+                        ),
+                    )
+                )
+            else:
+                rows_out.append(
+                    dict(
+                        code=code,
+                        label=s["label"],
+                        required=s["required"],
+                        enabled=True,
+                        due_time=m["due_time"],
+                        calendar=m["calendar"],
+                        due_days=None,
+                        complete_days=None,
+                        partial_days=None,
+                        missing_days=None,
+                        completeness_rate=None,
+                        note="交易日历未知，暂不计算完整率。",
+                    )
+                )
+        return rows_out
+
     if expected_days is None:
-        by_source = [
-            dict(
-                code=s["code"],
-                label=s["label"],
-                required=s["required"],
-                enabled=enabled_map[s["code"]],
-                due_time=s["due_time"],
-                due_days=None,
-                complete_days=None,
-                partial_days=None,
-                missing_days=None,
-                completeness_rate=None,
-                note="未启用，不计入分母"
-                if not enabled_map[s["code"]]
-                else "交易日历未知，暂不计算完整率。",
-            )
-            for s in SOURCE_DEFINITIONS
-        ]
         return dict(
             calendar_known=False,
             expected_count=None,
@@ -288,11 +375,10 @@ def compute_quality(
             conflict_days=None,
             completeness_rate=None,
             completeness_note="交易日历未知，暂不计算完整率。",
-            by_source=by_source,
+            by_source=_source_rows_for_unknown(),
             rows=[],
         )
 
-    # Deduplicate and keep sorted order; closed/non-due days are excluded by caller.
     days = sorted(dict.fromkeys(expected_days))
     complete = partial = missing = conflict_days = 0
     rows = []
@@ -332,21 +418,23 @@ def compute_quality(
                 backfillable=rec.get("backfillable"),
                 task_id=rec.get("task_id"),
                 source=rec.get("source"),
+                live_opinion_status=rec.get("live_opinion_status"),
             )
         )
 
     by_source = []
     for s in SOURCE_DEFINITIONS:
         code = s["code"]
-        is_enabled = enabled_map[code]
-        if not is_enabled:
+        m = meta_map[code]
+        if not m["enabled"]:
             by_source.append(
                 dict(
                     code=code,
                     label=s["label"],
                     required=s["required"],
                     enabled=False,
-                    due_time=s["due_time"],
+                    due_time=m["due_time"],
+                    calendar=m["calendar"],
                     due_days=0,
                     complete_days=None,
                     partial_days=None,
@@ -356,23 +444,31 @@ def compute_quality(
                 )
             )
             continue
-        due_list = filter_due_days(days, now=now, due_hhmm=s["due_time"]) if now else days
+        base_days = (
+            natural_days if (m["calendar"] == "natural_days" and natural_days is not None) else days
+        )
+        due_list = (
+            filter_due_days(base_days, now=now, due_hhmm=m["due_time"], enabled_at=m["enabled_at"])
+            if now
+            else base_days
+        )
         s_comp = s_part = s_miss = 0
         mlabel = s["missing_label"]
         for d in due_list or []:
             rec = day_records.get(d)
-            if not rec or rec.get("status") == "missing":
-                s_miss += 1
-                continue
-            miss_set = set(rec.get("required_missing") or ()) | set(rec.get("missing_fields") or ())
             if code == "live_opinion":
-                if rec.get("live_opinion_status") == "ready":
+                st = (rec or {}).get("live_opinion_status")
+                if st == "ready":
                     s_comp += 1
-                elif rec.get("live_opinion_status") == "partial":
+                elif st == "partial":
                     s_part += 1
                 else:
                     s_miss += 1
                 continue
+            if not rec or rec.get("status") == "missing":
+                s_miss += 1
+                continue
+            miss_set = set(rec.get("required_missing") or ()) | set(rec.get("missing_fields") or ())
             if mlabel in miss_set or "全部必需数据" in miss_set:
                 s_miss += 1
             elif int(rec.get("conflict_count") or 0) > 0 and code in (
@@ -385,22 +481,24 @@ def compute_quality(
                 s_comp += 1
         den = len(due_list or [])
         s_rate = round(100.0 * s_comp / den, 1) if den > 0 else None
+        cal_label = "自然日" if m["calendar"] == "natural_days" else "交易日"
         by_source.append(
             dict(
                 code=code,
                 label=s["label"],
                 required=s["required"],
                 enabled=True,
-                due_time=s["due_time"],
+                due_time=m["due_time"],
+                calendar=m["calendar"],
                 due_days=den,
                 complete_days=s_comp,
                 partial_days=s_part,
                 missing_days=s_miss,
                 completeness_rate=s_rate,
                 note=(
-                    f"完整 {s_comp}/{den} 日，部分 {s_part} 日，缺失 {s_miss} 日"
+                    f"{cal_label}完整 {s_comp}/{den}，部分 {s_part}，缺失 {s_miss}"
                     if den > 0
-                    else "无已到期交易日"
+                    else f"无已到期{cal_label}"
                 ),
             )
         )

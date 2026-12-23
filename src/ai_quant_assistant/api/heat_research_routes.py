@@ -22,6 +22,10 @@ class ConfirmBody(BaseModel):
     confirm: StrictBool
 
 
+class RestoreDrillBody(ConfirmBody):
+    backup_id: str | None = None
+
+
 class RetryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
@@ -35,7 +39,8 @@ class ScheduleUpdateBody(BaseModel):
     enabled: StrictBool | None = None
     time: str | None = None
     max_retries: int | None = Field(default=None, ge=0, le=5)
-    timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=1800)
+    channels: dict[str, StrictBool] | None = None
 
 
 def load_open_days_verified(
@@ -167,21 +172,67 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         now = datetime.now(SHANGHAI)
         end_date = now.date()
         start_date = end_date - timedelta(days=max(days * 2, 30))
-        open_days = load_open_days(
+        open_days, cal_ok = load_open_days_verified(
             getattr(request.app.state, "database", None),
             start_date.isoformat(),
             end_date.isoformat(),
         )
-        due_days = filter_due_days(open_days, now=now, due_hhmm="15:30")
-        expected = due_days[-days:] if due_days is not None else None
-
         tasks = store.schedules.list_tasks()
-        live_enabled = any(t["code"] == "live_opinion" and t["enabled"] for t in tasks)
-        source_enabled = {"live_opinion": live_enabled}
+        task_map = {t["code"]: t for t in tasks}
+        close_task = task_map.get("archive_close") or {}
+        opinion_task = task_map.get("live_opinion") or {}
+        close_due = close_task.get("time") or "15:30"
+        opinion_due = opinion_task.get("time") or "22:00"
+        opinion_channels = [
+            ch for ch, on in (opinion_task.get("channels") or {}).items() if on is True
+        ]
+
+        due_days = (
+            filter_due_days(
+                open_days,
+                now=now,
+                due_hhmm=close_due,
+                enabled_at=close_task.get("enabled_at"),
+            )
+            if (open_days is not None and cal_ok)
+            else None
+        )
+        expected = due_days[-days:] if due_days is not None else None
+        natural_days = [
+            (end_date - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)
+        ]
+
+        source_meta = {
+            code: {
+                "enabled": True,
+                "enabled_at": close_task.get("enabled_at"),
+                "due_time": close_due,
+                "calendar": "trading_days",
+            }
+            for code in ("stocks", "zt_pool", "dt_pool", "zb_pool", "yesterday_zt")
+        }
+        source_meta["live_opinion"] = {
+            "enabled": bool(opinion_task.get("enabled")),
+            "enabled_at": opinion_task.get("enabled_at"),
+            "due_time": opinion_due,
+            "calendar": "natural_days",
+        }
 
         records = {}
         last_success = None
         known_days = set(store.dates()) | set(store.archive.dates("close"))
+        # Read REAL persisted live opinion records (P1-1).
+        from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+
+        live_store = LiveOpinionStore(store)
+        live_days = set()
+        for ch_name in ("vote", "forum", "snowball"):
+            ch_dir = store.root.parent / "market-opinion-live-v1" / ch_name
+            if ch_dir.exists():
+                for p in ch_dir.glob("????-??-??.parquet"):
+                    live_days.add(p.stem)
+        known_days |= live_days
+
         failures_by_day: dict[str, list[str]] = {}
         all_failures = store.archive.read_failures()
         for item in all_failures:
@@ -192,6 +243,20 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         for d in sorted(known_days):
             arch_meta = store.archive.read_meta(d, "close")
             day_errs = failures_by_day.get(d, [])
+            # Real live opinion status for day `d`.
+            live_status = None
+            if d in live_days:
+                try:
+                    live_rec = live_store.read(d)
+                    check_chs = opinion_channels or ["vote", "forum", "snowball"]
+                    statuses = [(live_rec.get(ch) or {}).get("status") for ch in check_chs]
+                    if all(st == "ready" for st in statuses):
+                        live_status = "ready"
+                    elif any(st in ("ready", "partial") for st in statuses):
+                        live_status = "partial"
+                except Exception:
+                    live_status = "partial"
+
             if arch_meta:
                 records[d] = dict(
                     status=arch_meta.get("status", "partial"),
@@ -208,6 +273,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     conflicts=arch_meta.get("conflicts") or [],
                     errors=list(arch_meta.get("warnings") or []) + day_errs,
                     backfillable="实时榜不可回补，其余可按来源保留期补采",
+                    live_opinion_status=live_status,
                 )
             elif store.path(d).exists():
                 v1_meta, _ = store.rows(d)
@@ -226,16 +292,31 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     required_missing=missing,
                     errors=list(v1_meta.get("warnings") or []) + day_errs,
                     backfillable="旧版快照保持不变，可使用缺项修复生成独立归档版本",
+                    live_opinion_status=live_status,
+                )
+            elif d in live_days:
+                records[d] = dict(
+                    status="missing",
+                    missing_fields=["全部必需收盘数据"],
+                    required_missing=["全部必需收盘数据"],
+                    live_opinion_status=live_status,
                 )
             obs = records.get(d, {}).get("observed")
             if obs and (last_success is None or obs > last_success):
                 last_success = obs
 
-        summary = compute_quality(expected, records, source_enabled=source_enabled, now=now)
+        summary = compute_quality(
+            expected,
+            records,
+            source_meta=source_meta,
+            natural_days=natural_days,
+            now=now,
+        )
         return dict(
             demo=False,
             last_success_at=last_success,
             archive_failures=all_failures[-20:],
+            backups=store.archive.list_backups()[:10],
             field_dictionary=FIELD_DICTIONARY,
             schedule_templates=tasks,
             candidate_sources=CANDIDATE_SOURCES,
@@ -243,10 +324,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         )
 
     @router.post("/api/v1/market-heat/quality/restore-drill")
-    def restore_drill(body: ConfirmBody, demo: bool = False):
+    def restore_drill(body: RestoreDrillBody, demo: bool = False):
         if demo or not body.confirm:
             raise HTTPException(422, "请在正式页面确认隔离恢复校验")
-        return store.archive.restore_drill()
+        return store.archive.restore_drill(backup_id=body.backup_id)
 
     @router.post("/api/v1/market-heat/quality/backup")
     def backup_archive(body: ConfirmBody, demo: bool = False):
@@ -281,7 +362,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             getattr(request.app.state, "database", None), today, today
         )
         is_trading = (today in open_days) if (open_days is not None and cal_ok) else None
-        live = LiveOpinionStore(store.root.parent, store.forum_sample, store.sample_forum)
+        live = LiveOpinionStore(store)
         results = store.schedules.tick(
             now=now,
             is_trading_day=is_trading,
@@ -305,6 +386,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 run_time=body.time,
                 max_retries=body.max_retries,
                 timeout_seconds=body.timeout_seconds,
+                channels=body.channels,
             )
             return {"task": task}
         except KeyError as exc:

@@ -599,6 +599,7 @@
   async function load(day="",key="market") {
     const ticket=++revision;
     detailRevision++;
+    sumRevision++;
     $("error").textContent="";
     $("date").disabled=true;
     $("data").inert=true;
@@ -637,6 +638,7 @@
       loadBoards();
     } catch(e) {
       if(ticket===revision) {
+        sumRevision++;
         $("error").textContent=e.message;
         clearResearchSummary("不可用（请求失败）");
         if ($("strip")) $("strip").replaceChildren();

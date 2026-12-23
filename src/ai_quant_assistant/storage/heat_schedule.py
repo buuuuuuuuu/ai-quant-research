@@ -265,3 +265,79 @@ class HeatScheduleStore:
                 )
             results.append(rec)
         return results
+
+
+def build_schedule_handlers(store, *, live_opinion=None) -> dict[str, Callable[[str], dict]]:
+    """Build real bounded task handlers for all 5 Phase-06 archive schedule templates."""
+
+    def _run_close(day: str) -> dict:
+        messages: list[str] = []
+        store.refresh(lambda msg: messages.append(msg))
+        arch = store.last_archive_result or {}
+        status = arch.get("status") or "done"
+        if status == "complete":
+            status = "done"
+        return {
+            "status": status,
+            "message": f"{day} 收盘归档状态：{status}",
+            "error": arch.get("error"),
+        }
+
+    def _run_retry_missing(day: str) -> dict:
+        res = store.repair_archive(day, allow_network_missing=True)
+        status = "done" if res.get("status") == "complete" else res.get("status", "failed")
+        return {
+            "status": status,
+            "message": f"{day} 缺项重试版本 {res.get('version') or '—'}",
+            "error": res.get("error"),
+        }
+
+    def _run_after_hours_supplement(day: str) -> dict:
+        if not store.path(day).exists() and not store.archive.latest_path(day, "close"):
+            return {"status": "skipped", "message": f"{day} 无收盘快照，跳过盘后补充"}
+        res = store.repair_archive(day, allow_network_missing=False)
+        status = "done" if res.get("status") == "complete" else res.get("status", "partial")
+        return {
+            "status": status,
+            "message": f"{day} 盘后本地归档核验完成（{res.get('version') or '—'}）",
+            "error": res.get("error"),
+        }
+
+    def _run_live_opinion(day: str) -> dict:
+        if live_opinion is None:
+            return {"status": "skipped", "message": "未配置独立舆情存储，跳过"}
+        stages = live_opinion.collect(day, ["vote", "forum", "snowball"], lambda _m: None)
+        if not stages:
+            return {"status": "skipped", "message": "无待采集独立舆情"}
+        vals = list(stages.values())
+        if all(v == "failed" for v in vals):
+            return {"status": "failed", "error": str(stages), "message": "独立舆情全部失败"}
+        if any(v in ("failed", "partial") for v in vals):
+            return {
+                "status": "partial",
+                "error": str(stages),
+                "message": f"独立舆情部分完成：{stages}",
+            }
+        return {"status": "done", "message": f"{day} 独立舆情已完成"}
+
+    def _run_verify_backup(_day: str) -> dict:
+        bkp = store.archive.backup_archive()
+        if bkp["status"] == "empty":
+            return {"status": "skipped", "message": bkp["note"]}
+        if bkp["status"] != "verified":
+            return {"status": "failed", "error": bkp["note"], "message": bkp["note"]}
+        drill = store.archive.restore_drill()
+        if drill["status"] != "verified":
+            return {"status": "failed", "error": drill["note"], "message": drill["note"]}
+        return {
+            "status": "done",
+            "message": f"备份 {bkp['backup_id']} 与隔离恢复校验均通过（{drill['verified_files']} 个文件）",
+        }
+
+    return {
+        "archive_close": _run_close,
+        "archive_retry_missing": _run_retry_missing,
+        "after_hours_supplement": _run_after_hours_supplement,
+        "live_opinion": _run_live_opinion,
+        "archive_verify_backup": _run_verify_backup,
+    }

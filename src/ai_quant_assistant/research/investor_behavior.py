@@ -3,6 +3,7 @@
 from datetime import datetime
 
 from ai_quant_assistant.providers.market_heat import SHANGHAI
+from ai_quant_assistant.research import investor_topics
 from ai_quant_assistant.research.market_sentiment import weighted_score
 
 WINDOW = 60
@@ -66,8 +67,36 @@ def _composite(parts, minimum):
     return dict(score=score, weight=weight, parts=breakdown)
 
 
-def behavior_series(archive):
+def topic_history(forums, *, close):
+    rows = []
+    for day, forum in sorted(forums.items()):
+        reason = _check(day, "forum", forum)
+        observed = _observed(forum) if not reason else None
+        if close and observed and observed[11:16] < "15:00":
+            reason = "不属于收盘时段"
+        if isinstance(forum, dict) and (forum.get("demo") or forum.get("source") == "模拟数据"):
+            reason = "模拟记录无法用于真实分析"
+        row = investor_topics.observation(forum, reason)
+        if isinstance(forum, dict):
+            if forum.get("status") == "failed":
+                row["reason"] = "股吧采集失败，请到市场热度查看原因"
+            if not close and not reason:
+                method = forum.get("method")
+                if method in ("人气榜及热门概念", "成交额前 10（备用）"):
+                    row["method"] = method
+            if forum.get("last_error") and not reason:
+                row["retained"] = True
+        rows.append(dict(day=day, observed=observed, **row))
+    investor_topics.add_divergence(rows)
+    return {row["day"]: row for row in rows}
+
+
+def behavior_series(archive, *, close=False):
     """Take only the previous 60 snapshots. Ties occupy the middle of their range."""
+    topics = topic_history(
+        {d: r.get("forum") if isinstance(r, dict) else None for d, r in archive.items()},
+        close=close,
+    )
     past = {"snowball": [], "vote": []}
     output = []
     for day, sources in sorted(archive.items()):
@@ -141,6 +170,7 @@ def behavior_series(archive):
         output.append(
             dict(
                 date=day,
+                topics=topics[day],
                 activity=_composite(activity, 60),
                 split=_composite(split, 50),
                 warnings=warnings,

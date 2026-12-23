@@ -14,7 +14,8 @@ from ai_quant_assistant.providers import market_opinion
 from ai_quant_assistant.providers.investor_sources import Source, validate_code
 from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
 from ai_quant_assistant.providers.market_opinion import vote_counts
-from ai_quant_assistant.research.investor_behavior import behavior_series
+from ai_quant_assistant.research.investor_behavior import behavior_series, topic_history
+from ai_quant_assistant.research.investor_topics import PAIRS, TOPICS, VERSION
 from ai_quant_assistant.research.market_attention import calculate_attention
 from ai_quant_assistant.research.market_heat import compute
 from ai_quant_assistant.research.market_sentiment import (
@@ -271,6 +272,18 @@ def _demo_bundle():
                     count=18,
                     target=18,
                     posts=240 + i,
+                    topics=dict(
+                        version=VERSION,
+                        titles=240 + i,
+                        bars=18,
+                        hits=dict(
+                            family=round(6 + 5 * sin(i / 6)),
+                            novice=round(15 + 12 * sin(i / 4)),
+                            veteran=round(17 - 11 * sin(i / 4) + 3 * sin(i / 2)),
+                            frenzy=round(20 + 17 * sin(i / 7)),
+                            panic=round(18 - 15 * sin(i / 7) + 3 * sin(i / 3)),
+                        ),
+                    ),
                     reads=78450 + i * 149,
                     comments=742 + i,
                     bullish=84 + i,
@@ -409,7 +422,14 @@ def heat_router(cache, templates, version, actor, store=None):
         return templates.TemplateResponse(
             request=request,
             name="investor-behavior.html",
-            context={"username": actor, "asset_version": version, "demo": demo, "code": code},
+            context={
+                "username": actor,
+                "asset_version": version,
+                "demo": demo,
+                "code": code,
+                "topics": TOPICS,
+                "rules": VERSION,
+            },
         )
 
     @router.get("/api/v1/market-heat/behavior")
@@ -427,7 +447,7 @@ def heat_router(cache, templates, version, actor, store=None):
                         discussions=round(58000 + 21000 * sin(len(archive) / 5)),
                     ),
                 )
-            return dict(mode="close", demo=True, rows=behavior_series(archive))
+            return dict(mode="close", demo=True, rows=behavior_series(archive, close=True))
         return market_behavior(store, live, mode, market_opinion.now().date().isoformat())
 
     @router.get("/market/heat/sources", include_in_schema=False)
@@ -464,11 +484,17 @@ def heat_router(cache, templates, version, actor, store=None):
             raise HTTPException(503, "本地检查记录无法写入，请检查存储空间和权限") from exc
 
     @router.get("/research/market-sentiment", include_in_schema=False)
-    def study_page(request: Request, demo: bool = False):
+    def study_page(request: Request, demo: bool = False, dimension: Dimension = "money"):
         return templates.TemplateResponse(
             request=request,
             name="sentiment-study.html",
-            context={"username": actor, "asset_version": version, "demo": demo},
+            context={
+                "username": actor,
+                "asset_version": version,
+                "demo": demo,
+                "dimension": dimension,
+                "topics": TOPICS,
+            },
         )
 
     @router.get("/api/v1/research/market-sentiment")
@@ -483,12 +509,14 @@ def heat_router(cache, templates, version, actor, store=None):
         if demo:
             heat, _, sentiment = _demo_bundle()
             days = sorted(heat)
+            topics = topic_history({d: sentiment[d][1]["forum"] for d in days}, close=True)
             latest = days[-1]
             points = {
                 d: Snapshot(
                     heat[d][0]["benchmark"],
                     sentiment[d][1]["score"],
                     sentiment[d][1]["enthusiasm"]["score"],
+                    topics[d],
                 )
                 for d in days
             }
@@ -503,7 +531,12 @@ def heat_router(cache, templates, version, actor, store=None):
             latest = (now.date() - timedelta(days=int(now.hour < 15))).isoformat()
         cutoff = min(as_of.isoformat(), latest) if as_of else latest
         if not demo:
-            points, sessions = read_archive(store, request.app.state.database, cutoff)
+            points, sessions = read_archive(
+                store,
+                request.app.state.database,
+                cutoff,
+                include_topics=dimension in TOPICS or dimension in PAIRS,
+            )
         return dict(
             demo=demo,
             latest=latest,

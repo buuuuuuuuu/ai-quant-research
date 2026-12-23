@@ -16,7 +16,7 @@
     {% else %}<a href="?demo=true">查看模拟示例 →</a>{% endif %}
   </nav>
   <h1>投资者行为 {% if demo %}<small>模拟数据 · 未联网</small>{% endif %}</h1>
-  <p>个股看粉丝结构，市场看参与热度和多空分歧。两组数据独立更新，时间均为北京时间。</p>
+  <p>个股看粉丝结构，市场看讨论话题、参与热度和多空分歧。两组数据独立更新，时间均为北京时间。</p>
 
   <section class="zt-box" aria-labelledby="fan-title">
     <header>
@@ -49,7 +49,7 @@
 
   <section class="zt-box" aria-labelledby="market-title">
     <header>
-      <div><h2 id="market-title">市场参与和分歧</h2><p>仅反映平台样本。选择个股不会改变这里的分数。</p></div>
+      <div><h2 id="market-title">市场情绪与话题</h2><p>仅反映平台样本。选择个股不会改变这里的分数。</p></div>
       <div class="actions">
         <label for="channel">样本</label>
         <select id="channel" {% if demo %}disabled{% endif %}><option value="live">独立舆情</option><option value="close">收盘快照</option></select>
@@ -57,6 +57,7 @@
       </div>
     </header>
     <p id="market-state" role="status"></p>
+    <p id="topic-empty" hidden>勾选「股吧抽样」可记录宝妈、小白、老鸟、狂热和恐慌五类话题。首次抽样需要至少一份可用的收盘行情。{% if not demo %}<a href="?demo=true#market-title">用模拟数据看对比 →</a>{% endif %}</p>
     <div id="market-data" hidden>
       <div class="track">
         <label>观察日期 <select id="market-day"></select></label>
@@ -64,6 +65,55 @@
           {% for n in [7,30,90] %}<button data-days="{{ n }}" aria-pressed="{{ 'true' if n == 30 else 'false' }}">近{{ n }}次</button>{% endfor %}
         </div>
       </div>
+      <p id="market-warning" role="status"></p>
+      <section class="topic-panel" aria-labelledby="topic-heading">
+        <header>
+          <div>
+            <h3 id="topic-heading">五类话题指数</h3>
+            <p>按股吧标题中的话题命名，无法识别发帖人的性别、家庭情况或投资经验。</p>
+          </div>
+          <div class="period" id="comparisons" role="group" aria-label="对比组合">
+            <button type="button" data-show="novice,veteran" aria-pressed="true">小白与老鸟</button>
+            <button type="button" data-show="frenzy,panic" aria-pressed="false">狂热与恐慌</button>
+            <button type="button" data-show="all" aria-pressed="false">全部</button>
+          </div>
+        </header>
+        <p role="status" id="topic-state"></p>
+        <div id="topic-cards" role="group" aria-label="选择一条或多条对比曲线">
+          {% for key, info in topics.items() %}
+          <button type="button" data-topic="{{ key }}" data-name="{{ info[0] }}" aria-pressed="{{ 'true' if key in ['novice','veteran'] else 'false' }}">
+            <b><i></i>{{ info[0] }}指数</b>
+            <span>{{ info[1] }}</span>
+            <strong>—</strong>
+            <span class="hits"></span>
+            <span class="delta"></span>
+          </button>
+          {% endfor %}
+        </div>
+        <p id="topic-tip">点上方卡片可增减曲线。分数为每百条标题的命中数，变化值对比前五次均分。</p>
+        <div id="topic-chart" class="behavior-plot"></div>
+        <h3>情绪背离</h3>
+        <p id="base-info"></p>
+        <div class="pair" id="signals">
+          {% for key, label in [('experience','小白与老鸟'),('emotion','狂热与恐慌')] %}
+          <article id="signal-{{ key }}">
+            <h4>{{ label }}</h4>
+            <strong>—</strong><p></p>
+            <a href="/research/market-sentiment?dimension={{ key }}{% if demo %}&amp;demo=true{% endif %}">查看收盘历史统计 →</a>
+          </article>
+          {% endfor %}
+        </div>
+        <details>
+          <summary>查看关键词、分数和背离规则 · {{ rules }}</summary>
+          <p>东方财富股吧首页的当日非置顶普通帖，按股吧内的帖子编号去重。须完成抽样，至少 30 条非空标题且覆盖至少 3 个有帖股吧。每类分数 = 命中标题数 ÷ 全部非空标题数 × 100。每条在同类中只算一次，可同时命中不同类。</p>
+          {% for key, info in topics.items() %}
+          <p><b>{{ info[0] }}</b> · {{ info[2].replace(" ", "、") }}</p>
+          {% endfor %}
+          <p>狂热和恐慌同时命中、或出现“不要”“别再”“能否”“吗”等否定和疑问表达时，两类都不计。关键词可能误判玩笑、反讽和引用。样本量达到 100 条且覆盖 5 个股吧标为中等，300 条且覆盖 10 个标为较多，其余有效样本标为较少。覆盖程度无法保证代表性。</p>
+          <p>同一渠道前五次快照都有效时，各自与前五次均分比较，一项上升至少 1 分、另一项下降至少 1 分才标记背离。独立舆情和收盘快照分开计算。历史统计只使用收盘快照。背离只描述讨论变化，不能推断后市涨跌。</p>
+        </details>
+      </section>
+      <h3 class="evidence">市场参与和分歧</h3>
       <div class="pair">
         {% for key, label in [('activity','散户热情指数'),('split','多空分歧指数')] %}
         <article>
@@ -73,7 +123,6 @@
         </article>
         {% endfor %}
       </div>
-      <p id="market-warning" role="status"></p>
       <div id="market-chart" class="behavior-plot"></div>
       <h3 class="evidence">当日评分明细</h3>
       <div class="grid" id="parts"></div>

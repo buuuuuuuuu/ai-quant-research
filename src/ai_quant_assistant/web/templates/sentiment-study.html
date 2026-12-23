@@ -24,10 +24,19 @@
   <section class="zt-box study-tools" aria-label="研究设置">
     <form id="study-form">
       <label>分组依据
-        <select id="dimension">
+        <select id="dimension" data-start="{{ dimension }}">
           <option value="money">赚钱效应</option>
           <option value="attention">热情度</option>
           <option value="quadrant">情绪四象限</option>
+          <optgroup label="情绪背离">
+            <option value="experience">小白与老鸟背离</option>
+            <option value="emotion">狂热与恐慌背离</option>
+          </optgroup>
+          <optgroup label="股吧话题">
+            {% for key, info in topics.items() %}
+            <option value="{{ key }}">{{ info[0] }}指数 · {{ info[1] }}</option>
+            {% endfor %}
+          </optgroup>
         </select>
       </label>
       <label>数据截至<input id="cutoff" type="date"></label>
@@ -44,6 +53,7 @@
       <progress max="60" value="0" aria-label="达到研究门槛的有效交易日"></progress>
       <span id="range"></span>
     </div>
+    <p id="topic-note" hidden></p>
     <p role="status" id="feedback"></p>
     <p role="alert" id="error"></p>
     <button type="button" id="reload" hidden>重新检查</button>
@@ -71,7 +81,7 @@
       <p id="reasons"></p>
       <div class="table-wrap" tabindex="0" role="region" aria-label="逐日明细，可横向滚动">
         <table>
-          <thead><tr><th>快照日期</th><th>赚钱效应</th><th>热情度</th><th>分组</th><th>结束日期</th><th>涨跌幅</th><th>样本状态</th></tr></thead>
+          <thead><tr><th>快照日期</th><th id="first-field">赚钱效应</th><th id="second-field">热情度</th><th>分组</th><th>结束日期</th><th>涨跌幅</th><th>样本状态</th></tr></thead>
           <tbody id="daily"></tbody>
         </table>
       </div>
@@ -85,7 +95,8 @@
   <aside>
     <h2>统计口径</h2>
     <p>每个分组维度至少需要 60 个有评分且与日历匹配的交易日。四象限按赚钱效应和热情度是否达到 50 分划分。</p>
-    <p>仅使用逐日留存的收盘快照，不用今天的榜单补历史。关注与讨论数据受采集时刻、人群和来源覆盖影响。投票及股吧观点不计分。</p>
+    <p>仅使用逐日留存的收盘快照，不用今天的榜单补历史。关注与讨论数据受采集时刻、人群和来源覆盖影响。股吧话题和背离只在对应维度中统计。</p>
+    <p>股吧指数按各类关键词在当日样本中的命中率计分。背离要求前五次收盘快照样本都有效，同组两项相对各自前五次均分一升一降且变化均至少 1 分。独立舆情不参加研究。<a href="/market/heat/behavior?mode=close{% if demo %}&amp;demo=true{% endif %}#market-title">查看话题定义和走势 →</a></p>
     <p>从快照日的下一交易日起，按上交所日历复合计算沪深 300 每日涨跌幅，行情精度会影响结果。缺一天就排除该窗口。上涨比例只计涨幅大于零的样本。</p>
     <p>收盘后才能取得情绪分，观察窗口可能重叠。统计仅描述历史，不能视为实际可交易收益或买卖建议。</p>
   </aside>

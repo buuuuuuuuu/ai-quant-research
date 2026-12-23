@@ -2,13 +2,16 @@
 
 import json
 import logging
+from dataclasses import replace
 from datetime import date, datetime
 from math import isfinite
 
 import pyarrow.parquet as pq
 
 from ai_quant_assistant.providers.market_heat import SHANGHAI
+from ai_quant_assistant.research.investor_behavior import topic_history
 from ai_quant_assistant.research.sentiment_study import Session, Snapshot
+from ai_quant_assistant.storage.investor_behavior import closing_opinion
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +57,7 @@ def _field(path, key, day):
     return None
 
 
-def read_archive(store, database, cutoff):
+def read_archive(store, database, cutoff, *, include_topics=False):
     points = {}
     for day in store.dates():
         if day > cutoff:
@@ -68,6 +71,11 @@ def read_archive(store, database, cutoff):
             _field(store.sentiment.path(day), b"sentiment", day),
             _field(store.attention.path(day), b"attention", day),
         )
+    if include_topics:
+        topics = topic_history(
+            {day: closing_opinion(store, day, "forum") for day in points}, close=True
+        )
+        points = {d: replace(point, topics=topics[d]) for d, point in points.items()}
     if not points or not database.path.exists():
         return points, []
     with database.connect(read_only=True) as conn:

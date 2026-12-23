@@ -57,3 +57,30 @@
   .behavior .pair strong { margin-right:2px }
   .behavior h3 { font-size:13px }
 }
+.behavior .topic-panel { border-bottom:1px solid var(--line-soft); padding:4px 0 20px; margin-top:14px }
+.behavior #topic-heading { font-size:17px }
+.behavior #topic-cards { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; margin:14px 0 8px }
+.behavior #topic-cards button { display:flex; flex-direction:column; align-items:flex-start; padding:14px; height:auto; text-align:left; color:var(--ink); border:1px solid var(--line); border-radius:12px; background:var(--paper) }
+.behavior #topic-cards button[aria-pressed=true] { border-color:var(--topic); background:color-mix(in srgb,var(--topic) 6%,var(--paper)); opacity:1 }
+.behavior #topic-cards i { background:var(--topic) }
+.behavior #topic-cards button:not([aria-pressed=true]) i { background:transparent; box-shadow:inset 0 0 0 2px var(--topic) }
+.behavior #topic-cards strong { margin:5px 0 1px }
+.behavior #topic-cards span { font-weight:400; font-size:12px }
+.behavior #topic-cards button:disabled { cursor:default }
+.behavior #signals { margin-top:12px }
+.behavior #signals h4 { font-size:13px; color:var(--muted); margin:0 0 5px }
+.behavior #signals strong { display:block; font-size:17px; font-weight:600 }
+.behavior #signals a { display:inline-block; margin-top:12px; font-size:13px }
+.behavior #market-title { scroll-margin-top:86px }
+@media(max-width:1050px) {
+  .behavior #topic-cards { gap:7px }
+  .behavior #topic-cards button { padding:10px 8px }
+}
+@media(max-width:700px) {
+  .behavior #topic-cards { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .behavior #topic-cards button { padding:11px }
+  .behavior #topic-cards button:first-child { grid-column:1/-1; display:grid; grid-template-columns:1fr auto; align-items:center }
+  .behavior #topic-cards button:first-child strong { grid-column:2; grid-row:1/3; margin:0 }
+  .behavior #signals { grid-template-columns:1fr }
+  .behavior #comparisons button { font-size:12px; padding:0 7px }
+}

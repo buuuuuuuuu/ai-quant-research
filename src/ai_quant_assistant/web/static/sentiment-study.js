@@ -19,6 +19,9 @@
     return node;
   }
 
+  const pairs = {experience:["小白","老鸟"], emotion:["狂热","恐慌"]};
+  const isTopic = key => !["quadrant","money","attention"].includes(key);
+  $("dimension").value = $("dimension").dataset.start || "money";
   let active, rows = [], page = 0;
   function coverage(data) {
     const {scored, verified, snapshots, minimum, status, start, end, calendar_end} = data;
@@ -30,6 +33,15 @@
       snapshots + " 份快照　·　" + scored + " 份有评分";
     $("guide").hidden = status === "ready";
     $("guide-link").hidden = demo;
+    const pair = pairs[data.dimension];
+    const topic = isTopic(data.dimension);
+    $("topic-note").hidden = !topic;
+    $("topic-note").textContent = pair ?
+      "对比前五次收盘均分，两项反向变化且各达 1 分才计为背离。其余有效样本作为对照。" :
+      "股吧标题命中占比按 1、3、5 分分组。名称只指话题，不代表发帖人身份。";
+    $("first-field").textContent = pair ? pair[0]+"变化（分）" : topic ? "话题分" : "赚钱效应";
+    $("second-field").textContent = pair ? pair[1]+"变化（分）" : topic ? "命中 / 标题" : "热情度";
+    if (!demo) $("guide-link").href = "?demo=true&dimension="+data.dimension;
     if (status === "calendar_required") {
       $("guide-title").textContent = "需要补齐上交所交易日历";
       $("guide-note").textContent = "请在「系统管理」查看核心增量同步和交易日历覆盖情况。只统计能与日历匹配的收盘评分。";
@@ -37,7 +49,8 @@
       $("guide-title").textContent = "还需 " + (minimum - scored) + " 份有效评分";
       $("guide-note").textContent = (demo ? "请将截至日期调后。" :
         "请在交易日收盘后采集市场热度，或在系统管理中启用每日采集。") +
-        "每个交易日只计一次。热情度需要先积累历史，四象限要求两项评分都有效。";
+        (topic ? "只算收盘快照中完成的股吧抽样，请勾选「股吧抽样」。旧版快照无法补算，独立舆情不计入研究。" :
+          "每个交易日只计一次。热情度需要先积累历史，四象限要求两项评分都有效。");
     }
     const notes = [];
     if (scored > verified) notes.push("有 " + (scored - verified) + " 份评分未匹配交易日历。");
@@ -98,8 +111,12 @@
     const pages = Math.max(1, Math.ceil(subset.length / size));
     $("daily").replaceChildren(...subset.slice(page * size, (page + 1) * size).map(r => {
       const tr = element("tr", "");
-      const status = reasons[r.status] + (r.gap ? " · " + r.gap : "");
-      tr.append(...[r.day, fixed(r.money), fixed(r.attention), r.group, r.end, pct(r.change), status]
+      const status = reasons[r.status] + (r.gap ? " · " + r.gap : "") +
+        (r.reason ? " · " + r.reason : "");
+      const fields = r.changes ? r.changes.map(n => n == null ? "—" : signed(n)) :
+        "score" in r ? [fixed(r.score), r.titles == null ? "—" : r.hits+" / "+r.titles] :
+        [fixed(r.money), fixed(r.attention)];
+      tr.append(...[r.day, ...fields, r.group, r.end, pct(r.change), status]
         .map((v, i) => element("td", v ?? "—", i === 5 ? color(r.change) : "")));
       return tr;
     }));
@@ -123,7 +140,7 @@
   async function load(run) {
     active?.abort();
     const controller = active = new AbortController();
-    $("guide").hidden = $("report").hidden = $("reload").hidden = true;
+    $("topic-note").hidden = $("guide").hidden = $("report").hidden = $("reload").hidden = true;
     $("analyze").disabled = true;
     $("error").textContent = "";
     $("feedback").textContent = run ? "正在计算后续表现…" : "正在核对本地快照…";

@@ -8,6 +8,7 @@ from time import monotonic, sleep
 from curl_cffi import requests
 
 from ai_quant_assistant.providers.market_heat import FEED_ERRORS, SHANGHAI, FeedError, _reason
+from ai_quant_assistant.research import investor_topics
 
 VOTE = "https://finance.pae.baidu.com/vapi/v1/stockvoterecords"
 FORUM = "https://guba.eastmoney.com/list,{}.html"
@@ -54,7 +55,7 @@ def classify(title):
     return "bullish" if up else "bearish"
 
 
-def parse_forum(text, code, day):
+def parse_forum(text, code, day, *, include_topics=False):
     marker = re.search(r"\bvar\s+article_list\s*=\s*", text)
     if not marker:
         raise FeedError("列表结构已变化")
@@ -67,6 +68,8 @@ def parse_forum(text, code, day):
     if not any(row.get("stockbar_code") == code for row in data["re"]):
         raise FeedError("没有可核对的本股记录")
     totals = dict(posts=0, reads=0, comments=0, bullish=0, bearish=0, neutral=0)
+    if include_topics:
+        totals["topics"] = investor_topics.empty_counts()
     seen = set()
     for item in data["re"]:
         if (
@@ -86,6 +89,8 @@ def parse_forum(text, code, day):
         seen.add(key)
         totals["posts"] += 1
         totals[classify(item["post_title"])] += 1
+        if include_topics:
+            investor_topics.count_title(totals["topics"], item["post_title"])
         totals["reads"] += number(item["post_click_count"])
         totals["comments"] += number(item["post_comment_count"])
     return totals
@@ -155,7 +160,9 @@ def collect_forum(day, codes, saved, report):
             error = "已达到抽样时限"
             break
         try:
-            row = parse_forum(fetch(FORUM.format(code), min(12, remaining)).text, code, day)
+            row = parse_forum(
+                fetch(FORUM.format(code), min(12, remaining)).text, code, day, include_topics=True
+            )
             samples[code] = dict(**row, observed=now().isoformat(timespec="seconds"))
         except FEED_ERRORS as exc:
             error = _reason(exc)
@@ -165,4 +172,11 @@ def collect_forum(day, codes, saved, report):
         k: sum(r[k] for r in samples.values()) if samples else None
         for k in ("posts", "reads", "comments", "bullish", "bearish", "neutral")
     }
-    return dict(**totals, samples=samples, count=len(samples), target=len(codes), error=error)
+    return dict(
+        **totals,
+        topics=investor_topics.combine(samples) if set(samples) == set(codes) else None,
+        samples=samples,
+        count=len(samples),
+        target=len(codes),
+        error=error,
+    )

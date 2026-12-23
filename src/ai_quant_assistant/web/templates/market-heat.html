@@ -16,12 +16,41 @@
     {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat">返回本地行情</a>{% endif %}
     <div>
       <select id="heat-date" aria-label="收盘快照日期" hidden></select>
-      {% if not demo %}<button type="button" class="primary-button" id="heat-refresh">↻　更新数据</button>{% endif %}
+      {% if not demo %}<button type="button" id="heat-live-toggle" aria-expanded="false" aria-controls="heat-live">更新舆情</button>
+      <button type="button" class="primary-button" id="heat-refresh">↻　更新数据</button>{% endif %}
     </div>
   </div>
   {% if not demo %}
+  <section class="zt-box heat-opinion live-panel" id="heat-live" hidden aria-labelledby="heat-live-title">
+    <header>
+      <h2 id="heat-live-title">独立舆情</h2>
+      <span class="heat-badge">周末可采集 · 不计分</span>
+      <label>舆情日期 <select id="heat-live-day" aria-label="独立舆情日期" hidden></select></label>
+    </header>
+    <div class="live-controls">
+      <div class="live-picks">
+        <label><input type="checkbox" autocomplete="off" id="heat-live-vote-enable"> 百度投票</label>
+        <label><input type="checkbox" autocomplete="off" id="heat-live-forum-enable"> 股吧抽样</label>
+        <label><input type="checkbox" autocomplete="off" id="heat-live-snowball-enable"> 雪球讨论</label>
+        <button type="button" class="primary-button" id="heat-live-run">采集今天的舆情</button>
+      </div>
+      <p>勾选本次来源，确认后联网。按北京时间保存，与上方收盘日期分开，不修改历史评分或定时设置。</p>
+      <p id="heat-live-message" role="status"></p>
+      <p id="heat-live-error" role="alert"></p>
+    </div>
+    <div class="heat-opinion-grid">
+      <article><h3>上证指数 · 百度投票</h3><div id="heat-live-vote"></div></article>
+      <article><h3>股吧 · 当日标题倾向</h3><div id="heat-live-forum"></div></article>
+      <article><h3>雪球 · 近七日讨论</h3><div id="heat-live-snowball"></div></article>
+    </div>
+    <details><summary>采集和样本说明</summary>
+      <p>百度展示接口返回的日投票，采集时间不代表投票发生日期。雪球统计采集时近七日讨论榜前 200 只股票的讨论量合计。</p>
+      <p>股吧用最近收盘快照的人气榜及热门概念选股，最多 20 只。没有可用名单时改取成交额前 10 只。仅统计各股吧首页采集当天的非置顶普通帖，标题按关键词分类。每秒最多一次，只留汇总，不保存帖子、作者或个人信息。样本有限，仅供个人研究。</p>
+      <p>同一天可多次采集，按来源保留最近一次有效结果。失败或样本覆盖减少时保留较完整的记录，查看卡片上的实际采集时间。</p>
+    </details>
+  </section>
   <details class="heat-opt-in">
-    <summary>本次更新可选来源 · 默认关闭</summary>
+    <summary>随收盘行情采集的可选来源 · 默认关闭</summary>
     <label><input type="checkbox" autocomplete="off" id="heat-vote-enable"> 百度股市通 · 读取上证指数今日投票</label>
     <label><input type="checkbox" autocomplete="off" id="heat-forum-enable"> 东方财富 · 股吧公开列表抽样</label>
     <p>股吧最多抽样 20 只股票，每秒最多一次。仅保存计数，不存标题或用户信息。样本可能有偏，站点可能限制访问，商业授权未经核实，仅供个人研究。每日采集需在系统管理中单独勾选。</p>
@@ -141,9 +170,9 @@
         </section>
       </div>
       <section class="zt-box heat-opinion">
-        <header><h2>观点倾向</h2><span class="heat-badge">仅供参考 · 不计分</span></header>
+        <header><h2>观点倾向 · 收盘快照</h2>{% if not demo %}<button type="button" id="heat-live-link">查看或更新独立舆情 ↗</button>{% endif %}<span class="heat-badge">仅供参考 · 不计分</span></header>
         <div class="heat-opinion-grid">
-          <article><h3>上证指数 · 今日投票</h3><div id="heat-vote"></div></article>
+          <article><h3>上证指数 · 当日投票</h3><div id="heat-vote"></div></article>
           <article><h3>股吧抽样 · 标题倾向</h3><div id="heat-forum"></div></article>
         </div>
         <details><summary>样本范围和局限</summary>

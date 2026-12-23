@@ -10,6 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from ai_quant_assistant.providers import market_opinion
 from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
 from ai_quant_assistant.providers.market_opinion import vote_counts
 from ai_quant_assistant.research.market_attention import calculate_attention
@@ -21,6 +22,7 @@ from ai_quant_assistant.research.market_sentiment import (
     is_statistical_concept,
 )
 from ai_quant_assistant.research.sentiment_study import Dimension, Session, Snapshot, study
+from ai_quant_assistant.storage.live_opinion import LABELS, LiveOpinionStore
 from ai_quant_assistant.storage.market_heat import SUMMARY, HeatStore
 from ai_quant_assistant.storage.sentiment_study import read_archive
 
@@ -32,6 +34,10 @@ class Refresh(BaseModel):
     confirm: StrictBool
     vote: StrictBool = False
     forum: StrictBool = False
+
+
+class LiveRefresh(Refresh):
+    snowball: StrictBool = False
 
 
 @lru_cache(maxsize=1)
@@ -370,6 +376,7 @@ def _fallback_v1_boards(meta, rows, kind):
 def heat_router(cache, templates, version, actor, store=None):
     router = APIRouter(tags=["market-heat"])
     store = store or HeatStore(cache)
+    live = LiveOpinionStore(store)
     guard = Lock()
     job = {"state": "idle", "message": ""}
 
@@ -842,6 +849,51 @@ def heat_router(cache, templates, version, actor, store=None):
         finally:
             guard.release()
 
+    @router.get("/api/v1/market-heat/opinion")
+    def live_opinion(day: date | None = None):
+        try:
+            return live.read(day.isoformat() if day else None)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(503, "无法读取独立舆情记录，请检查缓存") from exc
+
+    def collect_live(day, selected):
+        try:
+            stages = live.collect(day, selected, lambda message: job.update(message=message))
+            names = {"ready": "成功", "partial": "部分完成", "failed": "失败"}
+            message = " · ".join(LABELS[k] + names[v] for k, v in stages.items())
+            job.update(
+                state="error" if all(v == "failed" for v in stages.values()) else "done",
+                message=f"{day} 独立舆情 · {message}",
+                opinions=stages,
+            )
+        except FeedError as exc:
+            job.update(state="error", message=str(exc))
+        except Exception:
+            log.exception("Live opinion update failed")
+            job.update(state="error", message="舆情采集未完成，请检查任务是否正在运行或查看日志。")
+        finally:
+            guard.release()
+
+    @router.post("/api/v1/market-heat/opinion/refresh", status_code=202)
+    def refresh_live(body: LiveRefresh, background: BackgroundTasks, demo: bool = False):
+        selected = [kind for kind in LABELS if getattr(body, kind)]
+        if demo or not body.confirm or not selected:
+            raise HTTPException(422, "请在真实数据页选择至少一个来源并确认联网采集")
+        day = market_opinion.now().date().isoformat()
+        if not guard.acquire(blocking=False):
+            raise HTTPException(409, "热度或舆情更新正在进行")
+        job.update(
+            mode="opinion",
+            state="running",
+            message="准备采集独立舆情",
+            day=day,
+            sources=[],
+            warnings=[],
+            opinions={},
+        )
+        background.add_task(collect_live, day, selected)
+        return job.copy()
+
     @router.get("/api/v1/market-heat/status")
     def status():
         return job.copy()
@@ -853,7 +905,13 @@ def heat_router(cache, templates, version, actor, store=None):
         if not guard.acquire(blocking=False):
             raise HTTPException(409, "热度更新正在进行")
         job.update(
-            state="running", message="准备采集", day=None, sources=[], warnings=[], opinions={}
+            mode="heat",
+            state="running",
+            message="准备采集",
+            day=None,
+            sources=[],
+            warnings=[],
+            opinions={},
         )
         background.add_task(collect, body)
         return job.copy()

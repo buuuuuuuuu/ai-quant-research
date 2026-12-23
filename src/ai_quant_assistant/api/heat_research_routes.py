@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -391,5 +392,263 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    def _load_relay_day(day: str, *, demo: bool, demo_heat, demo_sent) -> dict | None:
+        if demo:
+            if day not in demo_heat:
+                return None
+            _, rows_map = demo_heat[day]
+            _, srow = demo_sent[day]
+            stocks = {
+                k: dict(name=v["name"], change=v["change"], trade_status="trading")
+                for k, v in rows_map.items()
+                if v["kind"] == "stock"
+            }
+            up_meta = {}
+            for code, um in (srow.get("up_meta") or {}).items():
+                amt = rows_map.get(code, {}).get("amount") or 1e8
+                up_meta[code] = {
+                    **um,
+                    "open_count": um.get("zbc", 0),
+                    "seal_amount": round(amt * 0.08, 2),
+                    "seal_unit": "元",
+                }
+            up = {c: v["lbc"] for c, v in up_meta.items() if v.get("lbc")}
+            zb = {
+                c: {**v, "open_count": v.get("zbc", 1)} for c, v in (srow.get("zb") or {}).items()
+            }
+            down = set(srow.get("down_codes") or ())
+            return dict(stocks=stocks, up=up, up_meta=up_meta, zb=zb, down=down)
+
+        arch_path = store.archive.latest_path(day, "close")
+        if arch_path:
+            rows = store.archive.read_rows(
+                day,
+                channel="close",
+                columns=[
+                    "code",
+                    "name",
+                    "change",
+                    "trade_status",
+                    "limit_status",
+                    "pool_memberships",
+                    "conflict_flags",
+                    "lbc",
+                    "fbt",
+                    "lbt",
+                    "open_count",
+                    "seal_amount",
+                    "seal_unit",
+                ],
+                path=arch_path,
+            )
+            stocks = {}
+            up = {}
+            up_meta = {}
+            zb = {}
+            down = set()
+            conflicts = {}
+            for r in rows:
+                c = r["code"]
+                if r.get("change") is not None or r.get("trade_status") == "suspended":
+                    stocks[c] = dict(
+                        name=r.get("name") or c,
+                        change=r.get("change"),
+                        trade_status=r.get("trade_status") or "trading",
+                    )
+                ls = r.get("limit_status")
+                raw_pools = set((r.get("pool_memberships") or "").split(",")) - {""}
+                raw_flags = r.get("conflict_flags")
+                if raw_flags:
+                    try:
+                        parsed = (
+                            json.loads(raw_flags) if isinstance(raw_flags, str) else list(raw_flags)
+                        )
+                    except (TypeError, ValueError):
+                        parsed = ["pool_conflict"]
+                    if parsed:
+                        conflicts[c] = parsed
+                if ls == "limit_up" or "up" in raw_pools:
+                    if r.get("lbc"):
+                        up[c] = r["lbc"]
+                    up_meta[c] = dict(
+                        lbc=r.get("lbc"),
+                        fbt=r.get("fbt"),
+                        lbt=r.get("lbt"),
+                        open_count=r.get("open_count"),
+                        seal_amount=r.get("seal_amount"),
+                        seal_unit=r.get("seal_unit"),
+                    )
+                if ls == "broken" or "zb" in raw_pools:
+                    zb[c] = dict(fbt=r.get("fbt"), open_count=r.get("open_count"))
+                if ls == "limit_down" or "down" in raw_pools:
+                    down.add(c)
+            meta = store.archive.read_meta(day, "close", arch_path) or {}
+            req_missing = set(meta.get("required_missing") or ())
+            return dict(
+                stocks=stocks,
+                up=None if "涨停池" in req_missing else up,
+                up_meta=up_meta,
+                zb=None if "炸板池" in req_missing else zb,
+                down=None if "跌停池" in req_missing else down,
+                conflicts=conflicts,
+            )
+
+        if day not in store.dates():
+            return None
+        _, rows = store.rows(day)
+        stocks = {
+            r["key"]: dict(name=r["name"], change=r["change"], trade_status="trading")
+            for r in rows
+            if r["kind"] == "stock"
+        }
+        up = up_meta = zb = down = None
+        if day in store.sentiment.dates():
+            _, srow = store.sentiment.read(day)
+            raw_um = srow.get("up_meta")
+            if raw_um is not None:
+                up_meta = {
+                    c: {**v, "open_count": v.get("open_count", v.get("zbc"))}
+                    for c, v in raw_um.items()
+                }
+                up = {c: v["lbc"] for c, v in up_meta.items() if v.get("lbc")}
+            raw_zb = srow.get("zb")
+            if raw_zb is not None:
+                zb = {
+                    c: {**v, "open_count": v.get("open_count", v.get("zbc"))}
+                    for c, v in raw_zb.items()
+                }
+            raw_dn = srow.get("down_codes")
+            if raw_dn is not None:
+                down = set(raw_dn)
+        return dict(stocks=stocks, up=up, up_meta=up_meta or {}, zb=zb, down=down)
+
+    @router.get("/market/heat/relay", include_in_schema=False)
+    def relay_page(request: Request, demo: bool = False, day: str = ""):
+        return templates.TemplateResponse(
+            request=request,
+            name="heat-relay.html",
+            context={"username": actor, "asset_version": version, "demo": demo, "day": day},
+        )
+
+    @router.get("/api/v1/market-heat/relay")
+    def relay_api(
+        request: Request,
+        day: str | None = None,
+        days: int = Query(90, ge=7, le=180),
+        demo: bool = False,
+    ):
+        from ai_quant_assistant.research.heat_relay import compute_relay
+
+        demo_heat, _, demo_sent = demo_bundle() if demo else ({}, {}, {})
+        available = (
+            sorted(demo_heat)
+            if demo
+            else sorted(set(store.dates()) | set(store.archive.dates("close")))
+        )
+        if not available:
+            return dict(
+                demo=demo,
+                dates=[],
+                date=None,
+                prev_date=None,
+                note="暂无本地快照，交易日收盘更新后即可查看短线接力。",
+                promotions={},
+                ladder=[],
+                fates=[],
+                fate_counts={},
+                conflict_evidence=[],
+                groups=[],
+                yesterday_zt_summary={},
+                limit_down_continuation={},
+                seal_quality={},
+                history=[],
+            )
+        selected = day if day else available[-1]
+        if selected not in available:
+            raise HTTPException(404, "该日没有本地快照")
+
+        if demo:
+            open_days, cal_ok = available, True
+        else:
+            open_days, cal_ok = load_open_days_verified(
+                getattr(request.app.state, "database", None),
+                available[0],
+                selected,
+            )
+        cal_verified = bool(open_days and cal_ok and selected in open_days)
+
+        def prev_trading_day(target: str) -> str | None:
+            if not cal_verified or not open_days or target not in open_days:
+                return None
+            idx = open_days.index(target)
+            return open_days[idx - 1] if idx > 0 else None
+
+        # Strictly align window to trading calendar dates so missing sessions stay empty!
+        if cal_verified and open_days:
+            window = [d for d in open_days if d <= selected][-days:]
+        else:
+            window = [d for d in available if d <= selected][-days:]
+        if selected not in window:
+            window.append(selected)
+        loaded: dict[str, dict | None] = {}
+
+        def get_day(d: str | None) -> dict | None:
+            if not d:
+                return None
+            if d not in loaded:
+                loaded[d] = _load_relay_day(d, demo=demo, demo_heat=demo_heat, demo_sent=demo_sent)
+            return loaded[d]
+
+        history = []
+        current_result = None
+        for d in window:
+            day_data = get_day(d)
+            if day_data is None and d != selected:
+                history.append(
+                    dict(
+                        date=d,
+                        one_to_two=None,
+                        two_to_three=None,
+                        high_promotion=None,
+                        yzt_median=None,
+                        missing=True,
+                    )
+                )
+                continue
+            pd = prev_trading_day(d)
+            res = compute_relay(d, pd, day_data, get_day(pd))
+            history.append(
+                dict(
+                    date=d,
+                    one_to_two=res["promotions"]["one_to_two"]["rate"],
+                    two_to_three=res["promotions"]["two_to_three"]["rate"],
+                    high_promotion=res["promotions"]["high_promotion"]["rate"],
+                    yzt_median=res["yesterday_zt_summary"]["median"],
+                    missing=False,
+                )
+            )
+            if d == selected:
+                current_result = res
+
+        # Defensive guarantee: never unpack None even if selected fell outside calendar tail!
+        if current_result is None:
+            current_result = compute_relay(selected, None, get_day(selected), None)
+
+        note = None
+        if not demo and not cal_verified:
+            note = "本地交易日历缺失或存在断链，无法证明相邻交易日连续性，晋级率已暂停输出。"
+        elif current_result.get("conflict_evidence"):
+            note = f"检测到 {len(current_result['conflict_evidence'])} 条跨池冲突证据，受影响档位已暂停输出确定比例。"
+        elif not current_result["can_compare"]:
+            note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
+        return dict(
+            demo=demo,
+            dates=available,
+            calendar_verified=cal_verified,
+            note=note,
+            history=history,
+            **current_result,
+        )
 
     return router

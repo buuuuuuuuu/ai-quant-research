@@ -602,6 +602,7 @@
     $("error").textContent="";
     $("date").disabled=true;
     $("data").inert=true;
+    clearResearchSummary("读取中…");
     try {
       const result=await request("",day?{day}:{});
       if (ticket!==revision) return;
@@ -637,6 +638,8 @@
     } catch(e) {
       if(ticket===revision) {
         $("error").textContent=e.message;
+        clearResearchSummary("不可用（请求失败）");
+        if ($("strip")) $("strip").replaceChildren();
         if(data) $("date").value=data.meta.date;
       }
     } finally { if(ticket===revision) { $("date").disabled=false; $("data").inert=false; $("trend").removeAttribute("aria-busy"); } }
@@ -665,10 +668,20 @@
     }
   }
 
+  function clearResearchSummary(subText) {
+    for (const id of ["sum-relay","sum-breadth","sum-cycle","sum-quality"]) {
+      if ($(id)) $(id).textContent = "—";
+    }
+    for (const id of ["sum-relay-sub","sum-breadth-sub","sum-cycle-sub","sum-quality-sub"]) {
+      if ($(id)) $(id).textContent = subText;
+    }
+  }
+
   let sumRevision = 0;
   async function loadResearchSummary(day) {
     const ticket = ++sumRevision;
     if (!$("research-strip")) return;
+    clearResearchSummary("读取中…");
     try {
       const s = await request("/summary", day ? {day} : {});
       if (ticket !== sumRevision) return;
@@ -710,9 +723,7 @@
         : `待同步交易日历${qDate}`;
     } catch {
       if (ticket !== sumRevision) return;
-      for (const id of ["sum-relay-sub","sum-breadth-sub","sum-cycle-sub","sum-quality-sub"]) {
-        if ($(id)) $(id).textContent = "摘要暂不可用";
-      }
+      clearResearchSummary("不可用（请求失败）");
     }
   }
 

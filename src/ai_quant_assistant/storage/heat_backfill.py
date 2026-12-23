@@ -31,6 +31,7 @@ class HeatBackfillStore:
         return dict(
             status="idle",
             confirmed=False,
+            mode="incremental",
             price_basis="qfq",
             batch_size=50,
             target_days=252,
@@ -80,6 +81,7 @@ class HeatBackfillStore:
         return dict(
             status=state.get("status", "idle"),
             confirmed=bool(state.get("confirmed")),
+            mode=str(state.get("mode") or "incremental"),
             price_basis=state.get("price_basis", "qfq"),
             batch_size=batch_size,
             target_days=int(state.get("target_days") or 252),
@@ -93,6 +95,7 @@ class HeatBackfillStore:
             failed_partition_count=len(failed_parts),
             failed_partitions=failed_parts,
             remaining_batches=(pending + batch_size - 1) // batch_size if pending > 0 else 0,
+            retry_batches=(failed + batch_size - 1) // batch_size if failed > 0 else 0,
             completed_batches=len(state.get("batches") or []),
             last_batch=(state.get("batches") or [])[-1] if state.get("batches") else None,
             updated_at=state.get("updated_at"),
@@ -106,17 +109,23 @@ class HeatBackfillStore:
         end_date: str,
         batch_size: int = 50,
         target_days: int = 252,
+        mode: str = "incremental",
     ) -> dict[str, Any]:
         """Save an explicit, confirmed backfill checkpoint without initiating network calls."""
         if not (10 <= batch_size <= 200):
             raise ValueError("每批数量必须在 10 到 200 之间")
+        if mode not in ("incremental", "resync"):
+            raise ValueError("同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
         deduped = list(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
+        if not deduped:
+            raise ValueError("待补齐证券范围为空，未覆盖已有补齐计划")
         self.root.mkdir(parents=True, exist_ok=True)
         lock = InterProcessFileLock(self.lock_path, description="历史日线补齐计划锁忙")
         with lock.hold(timeout_seconds=0):
             state = dict(
-                status="planned" if deduped else "complete",
+                status="planned",
                 confirmed=True,
+                mode=mode,
                 price_basis="qfq",
                 batch_size=batch_size,
                 target_days=target_days,
@@ -142,9 +151,11 @@ class HeatBackfillStore:
     ) -> dict[str, Any]:
         """Execute up to `max_batches` bounded incremental batches, persisting after each.
 
-        Failed symbols and ALL failed partition records remain persisted until retried
-        successfully. `status` is NEVER `complete` while any symbol or partition remains
-        unresolved (P0-2).
+        Queue separation guarantee:
+        - Normal execution (`retry_only=False`) ALWAYS prioritizes unattempted `pending_symbols`.
+        - Failed symbols stay strictly inside the independent `failed_symbols` / `failed_partitions`
+          retry queue and are NEVER prepended back onto `pending_symbols`.
+        - `status` is NEVER `complete` while any symbol or partition remains unresolved.
         """
         if max_batches < 1 or max_batches > 10:
             raise ValueError("单次执行批次数必须在 1 到 10 之间")
@@ -182,12 +193,13 @@ class HeatBackfillStore:
                 else:
                     if not pending and not failed:
                         break
-                    if not pending and failed:
-                        chunk = list(failed.keys())[:batch_size]
-                        rest = []
-                    else:
+                    if pending:
                         chunk = pending[:batch_size]
                         rest = pending[batch_size:]
+                    else:
+                        chunk = list(failed.keys())[:batch_size]
+                        rest = []
+                    chunk_set = set(chunk)
 
                 batch_no = len(batches) + 1
                 started_at = _now_iso()
@@ -218,7 +230,6 @@ class HeatBackfillStore:
                                     info.get("error") or f"partition failed: {pk}"
                                 )
 
-                    chunk_set = set(chunk)
                     succeeded = [s for s in chunk if s not in batch_failed]
                     for sym in succeeded:
                         failed.pop(sym, None)
@@ -242,9 +253,8 @@ class HeatBackfillStore:
                         completed = [s for s in completed if s not in failed_set]
                         completed_set = set(completed)
 
-                    failed_list = list(batch_failed.keys())
-                    rest_dedup = [s for s in rest if s not in batch_failed and s not in chunk_set]
-                    pending = failed_list + rest_dedup
+                    # Keep failed symbols ONLY in the independent retry queue; never prepend to pending.
+                    pending = [s for s in rest if s not in batch_failed and s not in chunk_set]
 
                     b_status = "partial" if batch_failed else "ok"
                     batches.append(
@@ -273,9 +283,8 @@ class HeatBackfillStore:
                         }
                     failed_set = set(chunk)
                     completed = [s for s in completed if s not in failed_set]
-                    pending = list(
-                        dict.fromkeys(list(chunk) + [s for s in pending if s not in failed_set])
-                    )
+                    # Do NOT put failed chunk back into pending; keep unattempted symbols in order.
+                    pending = [s for s in rest if s not in failed_set]
                     batches.append(
                         dict(
                             batch_no=batch_no,

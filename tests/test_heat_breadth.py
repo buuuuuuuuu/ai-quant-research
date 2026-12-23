@@ -421,15 +421,19 @@ def test_breadth_backfill_batched_checkpoint_and_resume(tmp_path):
         raise RuntimeError("upstream timeout")
 
     st_err = bf.run_next_batch(executor=exec_fail, max_batches=1)
-    assert st_err["status"] == "partial" and st_err["pending_count"] == 15
+    # Failed batch moves to independent retry queue; unattempted 5 symbols stay in pending.
+    assert st_err["status"] == "partial" and st_err["pending_count"] == 5
+    assert st_err["failed_count"] == 10 and st_err["retry_batches"] == 1
     assert st_err["last_batch"]["status"] == "failed"
 
-    # Resume with fresh instance from persisted checkpoint!
+    # Resume with fresh instance from persisted checkpoint: pending [20..24] runs BEFORE failed [10..19].
     bf2 = HeatBackfillStore(tmp_path / "archive")
     st2 = bf2.run_next_batch(executor=exec_ok, max_batches=2)
     assert st2["status"] == "complete" and st2["completed_count"] == 25
-    assert st2["pending_count"] == 0
+    assert st2["pending_count"] == 0 and st2["failed_count"] == 0
     assert len(calls) == 3
+    assert calls[1] == symbols[20:25]
+    assert calls[2] == symbols[10:20]
 
     # Also test route integration with injected executor.
     settings = _settings(tmp_path / "app")
@@ -559,7 +563,8 @@ def test_backfill_partial_failure_retries_only_failed_symbols(tmp_path):
     assert st1["completed_count"] == 9
     assert st1["failed_count"] == 1
     assert st1["failed_symbols"] == ["600009"]
-    assert st1["pending_count"] == 1
+    assert st1["pending_count"] == 0
+    assert st1["retry_batches"] == 1
 
     # Next run retries ONLY the 1 failed symbol!
     st2 = bf.run_next_batch(executor=exec_partial, max_batches=1, retry_only=True)
@@ -784,3 +789,268 @@ def test_real_app_backfill_executor_and_partition_failures(tmp_path, monkeypatch
     assert st_all["status"] == "failed"
     assert st_all["failed_count"] == 10
     assert st_all["completed_count"] == 0
+
+
+def test_backfill_queue_separation_30_symbols_batch_12(tmp_path):
+    """Round-5 #1: 30 symbols, batch_size=12; if batch 1 (12) all fail, batch 2 MUST run next 12."""
+    from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+    bf = HeatBackfillStore(tmp_path / "bf30")
+    syms = [f"{600000 + i:06d}" for i in range(30)]
+    st0 = bf.confirm_plan(
+        symbols=syms, start_date="2025-01-01", end_date="2025-12-31", batch_size=12
+    )
+    assert st0["status"] == "planned" and st0["remaining_batches"] == 3
+
+    calls: list[list[str]] = []
+
+    def exec_first_batch_fails(chunk, sd, ed):
+        calls.append(list(chunk))
+        if len(calls) == 1:
+            return {
+                "rows_written": 0,
+                "failed": {s: "upstream 502" for s in chunk},
+                "failed_partitions": {
+                    f"{s}:qfq:2025": {"symbol": s, "status": "failed", "error": "upstream 502"}
+                    for s in chunk
+                },
+            }
+        return {"rows_written": len(chunk) * 20, "failed": {}, "failed_partitions": {}}
+
+    st1 = bf.run_next_batch(executor=exec_first_batch_fails, max_batches=1)
+    assert calls[0] == syms[0:12]
+    assert st1["status"] == "failed"
+    assert st1["failed_count"] == 12 and st1["retry_batches"] == 1
+    assert st1["pending_count"] == 18 and st1["remaining_batches"] == 2
+
+    # Batch 2 MUST advance to syms[12:24], NOT get stuck retrying syms[0:12]!
+    st2 = bf.run_next_batch(executor=exec_first_batch_fails, max_batches=1)
+    assert calls[1] == syms[12:24]
+    assert st2["status"] == "partial"
+    assert st2["completed_count"] == 12
+    assert st2["pending_count"] == 6 and st2["remaining_batches"] == 1
+    assert st2["failed_count"] == 12 and st2["retry_batches"] == 1
+
+    # Batch 3 drains remaining unattempted syms[24:30].
+    st3 = bf.run_next_batch(executor=exec_first_batch_fails, max_batches=1)
+    assert calls[2] == syms[24:30]
+    assert st3["completed_count"] == 18
+    assert st3["pending_count"] == 0 and st3["failed_count"] == 12
+
+    # Retry queue independently retries syms[0:12] -> complete!
+    st4 = bf.run_next_batch(executor=exec_first_batch_fails, max_batches=1, retry_only=True)
+    assert calls[3] == syms[0:12]
+    assert st4["status"] == "complete"
+    assert st4["completed_count"] == 30
+    assert st4["failed_count"] == 0 and st4["failed_partition_count"] == 0
+
+
+def test_backfill_plan_per_security_coverage_and_resync_mode(tmp_path):
+    """Round-5 #2: Market having 252 dates must NOT mark all symbols covered when only 1 has 252 bars."""
+    settings = _settings(tmp_path / "cov")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    days = _weekdays(date(2025, 1, 2), 252)
+    target = days[-1]
+    syms = [f"{600000 + i:06d}" for i in range(5)]
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{s}", s, f"S{s}") for s in syms],
+        )
+        # Only 600000 has all 252 valid qfq bars; 600001..600004 only have 100 bars!
+        rows = []
+        for idx, d in enumerate(days):
+            rows.append(
+                ("SSE.600000", d, "qfq", 10.0, 10.2, 9.8, 10.1, 1000.0, 10000.0, "b1", "published")
+            )
+            if idx >= 152:
+                for s in syms[1:]:
+                    rows.append(
+                        (
+                            f"SSE.{s}",
+                            d,
+                            "qfq",
+                            10.0,
+                            10.2,
+                            9.8,
+                            10.1,
+                            1000.0,
+                            10000.0,
+                            "b1",
+                            "published",
+                        )
+                    )
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+    exec_calls: list[list[str]] = []
+
+    def spy_exec(chunk, sd, ed):
+        exec_calls.append(list(chunk))
+        return {"rows_written": len(chunk) * 10, "failed": {}, "failed_partitions": {}}
+
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = spy_exec
+    with TestClient(app) as client:
+        # GET breadth plan sees 252 market dates BUT only 1/5 symbols covered!
+        g = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=30").json()
+        p = g["backfill_plan"]
+        assert p["available_days"] == 252
+        assert p["security_count"] == 5
+        assert p["covered_security_count"] == 1
+        assert p["uncovered_security_count"] == 4
+        assert p["status"] == "ready" and p["can_execute"] is True
+
+        # Incremental confirm selects ONLY the 4 uncovered symbols!
+        r_inc = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental"},
+        ).json()
+        assert r_inc["status"] == "planned"
+        assert r_inc["state"]["total_symbols"] == 4
+        assert r_inc["state"]["mode"] == "incremental"
+
+        # Now finish seeding the remaining 152 days for syms[1:] so ALL 5 have 252 valid qfq bars.
+        with db.connect() as conn:
+            extra = [
+                (f"SSE.{s}", d, "qfq", 10.0, 10.2, 9.8, 10.1, 1000.0, 10000.0, "b2", "published")
+                for d in days[:152]
+                for s in syms[1:]
+            ]
+            conn.executemany(
+                """INSERT INTO daily_bar
+                   (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                extra,
+            )
+
+        # Fresh plan says complete, can_execute=False!
+        g2 = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=30").json()
+        assert g2["backfill_plan"]["status"] == "complete"
+        assert g2["backfill_plan"]["can_execute"] is False
+        assert g2["backfill_plan"]["uncovered_security_count"] == 0
+
+        # Trying incremental confirm/execute when already complete MUST NOT download all stocks!
+        r_noop = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental"},
+        ).json()
+        assert r_noop["status"] == "complete" and r_noop["executed"] is False
+        assert exec_calls == []
+
+        # Fresh app state (clear old pending checkpoint) -> incremental execute refuses download!
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        (settings.cache_dir / "market-archive-v1" / "backfill_state.json").unlink(missing_ok=True)
+        r_exec_noop = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
+        ).json()
+        assert r_exec_noop["status"] == "complete" and r_exec_noop["executed"] is False
+        assert exec_calls == []
+        assert (
+            HeatBackfillStore(settings.cache_dir / "market-archive-v1").read()["status"] == "idle"
+        )
+
+        # Explicit mode="resync" selects ALL 5 symbols; mode mismatch returns HTTP 409!
+        r_rs = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "resync"},
+        ).json()
+        assert r_rs["status"] == "planned"
+        assert r_rs["state"]["mode"] == "resync" and r_rs["state"]["total_symbols"] == 5
+
+        mismatch = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
+        )
+        assert mismatch.status_code == 409
+
+        r_rs_run = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "resync", "execute": True},
+        ).json()
+        assert r_rs_run["executed"] is True and r_rs_run["status"] == "complete"
+        assert exec_calls == [syms]
+
+
+def test_backfill_db_error_preserves_checkpoint_and_never_complete(tmp_path):
+    """Round-5 #3: DB/security_master errors or empty universe MUST fail loudly and keep checkpoint."""
+    from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+    settings = _settings(tmp_path / "dberr")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+
+    # Seed valid initial checkpoint to prove errors NEVER overwrite it.
+    bf = HeatBackfillStore(settings.cache_dir / "market-archive-v1")
+    bf.confirm_plan(
+        symbols=[f"{600000 + i:06d}" for i in range(10)],
+        start_date="2025-01-01",
+        end_date="2025-12-31",
+        batch_size=10,
+    )
+    called = []
+
+    def spy_exec(chunk, sd, ed):
+        called.append(list(chunk))
+        return {"rows_written": 0, "failed": {}, "failed_partitions": {}}
+
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = spy_exec
+    with TestClient(app) as client:
+        # Case A: security_master is empty (0 rows) -> HTTP 409, checkpoint untouched, no download.
+        r_empty = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True, "allow_network": True},
+        )
+        assert r_empty.status_code == 409
+        assert called == []
+        assert bf.read()["status"] == "planned" and bf.read()["total_symbols"] == 10
+
+        # Case B: security_master query fails (table missing/broken) -> HTTP 503, checkpoint untouched!
+        with db.connect() as conn:
+            conn.execute("DROP VIEW IF EXISTS published_daily_bar")
+        r_err = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True, "allow_network": True},
+        )
+        assert r_err.status_code == 503
+        assert "未覆盖已有补齐计划" in r_err.json()["detail"]
+        assert called == []
+        st_after = bf.read()
+        assert st_after["status"] == "planned"
+        assert st_after["total_symbols"] == 10
+        assert st_after["pending_count"] == 10
+
+        # Case C: database unavailable (missing path) -> HTTP 503, checkpoint untouched!
+        app.state.database = None
+        r_nodb = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True, "allow_network": True},
+        )
+        assert r_nodb.status_code == 503
+        assert called == []
+        assert bf.read()["status"] == "planned" and bf.read()["total_symbols"] == 10
+
+    # Also verify HeatBackfillStore.confirm_plan refuses empty symbols directly.
+    import pytest
+
+    with pytest.raises(ValueError, match="证券范围为空"):
+        bf.confirm_plan(symbols=[], start_date="2025-01-01", end_date="2025-12-31", batch_size=10)

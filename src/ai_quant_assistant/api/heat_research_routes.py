@@ -899,6 +899,9 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 calendar_verified=cal_verified,
                 include_samples=True,
             )
+            from ai_quant_assistant.research.heat_breadth import inspect_backfill_coverage
+
+            cov = inspect_backfill_coverage(conn, target_days=252)
         missing_cal = (
             len([d for d in cal_days if d not in set(avail_days)])
             if (cal_verified and cal_days)
@@ -907,11 +910,15 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         plan = build_backfill_plan(
             price_basis="qfq",
             source="本地 published_daily_bar JOIN security_master",
-            available_days=len(avail_days),
-            security_count=sec_count,
-            earliest_date=avail_days[0],
-            latest_date=avail_days[-1],
+            available_days=cov["available_days"],
+            security_count=cov["security_count"],
+            covered_security_count=cov["covered_security_count"],
+            uncovered_security_count=cov["uncovered_security_count"],
+            total_missing_bars=cov["total_missing_bars"],
+            earliest_date=cov["earliest_date"] or avail_days[0],
+            latest_date=cov["latest_date"] or avail_days[-1],
             missing_calendar_days=missing_cal,
+            mode="incremental",
         )
         from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
 
@@ -946,6 +953,9 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         batch_size = int(body.get("batch_size") or 50)
         if not (10 <= batch_size <= 200):
             raise HTTPException(422, "每批数量必须在 10 到 200 之间")
+        mode = str(body.get("mode") or "incremental").strip()
+        if mode not in ("incremental", "resync"):
+            raise HTTPException(422, "同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
         execute = bool(body.get("execute") is True)
         allow_network = bool(body.get("allow_network") is True)
         retry_only = bool(body.get("retry_only") is True)
@@ -953,58 +963,123 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if not (1 <= max_batches <= 10):
             raise HTTPException(422, "单次执行批次数必须在 1 到 10 之间")
 
-        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+        from ai_quant_assistant.research.heat_breadth import (
+            build_backfill_plan,
+            inspect_backfill_coverage,
+        )
         from ai_quant_assistant.storage.heat_backfill import (
             HeatBackfillStore,
             build_market_sync_executor,
         )
 
         bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
+        cur_state = bf_store.read()
         db = getattr(request.app.state, "database", None)
-        avail_days = 0
-        sec_count = 0
-        symbols: list[str] = []
-        end_date = datetime.now(SHANGHAI).date().isoformat()
-        start_date = (datetime.now(SHANGHAI).date() - timedelta(days=400)).isoformat()
-        if db and getattr(db, "path", None) and db.path.exists():
-            try:
-                with db.connect(read_only=True) as conn:
-                    avail_days = int(
-                        conn.execute(
-                            "SELECT COUNT(DISTINCT trade_date) FROM published_daily_bar WHERE adjustment='qfq'"
-                        ).fetchone()[0]
-                    )
-                    sec_rows = conn.execute(
-                        "SELECT symbol FROM security_master ORDER BY symbol"
-                    ).fetchall()
-                    symbols = [str(r[0]) for r in sec_rows if r[0]]
-                    sec_count = len(symbols)
-            except Exception:
-                avail_days = 0
+        if db is None or not getattr(db, "path", None) or not db.path.exists():
+            raise HTTPException(
+                503,
+                "本地数据库不可用，无法确定证券范围；未覆盖已有补齐计划，未发起联网下载。",
+            )
+
+        end_date = str(body.get("end_date") or datetime.now(SHANGHAI).date().isoformat())
+        start_date = str(
+            body.get("start_date")
+            or (datetime.now(SHANGHAI).date() - timedelta(days=400)).isoformat()
+        )
+        target_days = int(body.get("target_days") or 252)
+        if not (1 <= target_days <= 2000):
+            raise HTTPException(422, "目标覆盖交易日数必须在 1 到 2000 之间")
+
+        # Never swallow DB or security_master query errors — surface HTTP 503 and preserve checkpoint.
+        try:
+            with db.connect(read_only=True) as conn:
+                cov = inspect_backfill_coverage(
+                    conn,
+                    target_days=target_days,
+                    start_date=body.get("start_date"),
+                    end_date=body.get("end_date"),
+                )
+        except Exception as exc:
+            raise HTTPException(
+                503,
+                f"读取本地证券主表或行情覆盖失败：{exc}；未覆盖已有补齐计划，未发起联网下载。",
+            ) from exc
+
+        if cov["security_count"] == 0:
+            raise HTTPException(
+                409,
+                "本地 security_master 为空，证券范围无法确定；请先同步证券主表。未覆盖已有补齐计划，未发起联网下载。",
+            )
+
         plan = build_backfill_plan(
             price_basis="qfq",
-            source="本地 published_daily_bar",
-            available_days=avail_days,
-            security_count=sec_count,
+            source="本地 published_daily_bar JOIN security_master",
+            available_days=cov["available_days"],
+            security_count=cov["security_count"],
+            covered_security_count=cov["covered_security_count"],
+            uncovered_security_count=cov["uncovered_security_count"],
+            total_missing_bars=cov["total_missing_bars"],
+            earliest_date=cov["earliest_date"],
+            latest_date=cov["latest_date"],
+            target_days=target_days,
             batch_size=batch_size,
+            mode=mode,
         )
+        target_symbols = cov["all_symbols"] if mode == "resync" else cov["uncovered_symbols"]
 
         # If caller explicitly requests executing the next bounded batch(es):
         if execute:
-            cur_state = bf_store.read()
             if not cur_state.get("confirmed"):
+                if mode == "incremental" and not target_symbols:
+                    return dict(
+                        status="complete",
+                        executed=False,
+                        message=(
+                            f"所有 {cov['security_count']} 只在库证券均已覆盖至少 {target_days} 个有效交易日，"
+                            "无需执行增量补齐；如需强制全量重新同步，请选择「重新同步」。"
+                        ),
+                        plan=plan,
+                        state=cur_state,
+                    )
                 bf_store.confirm_plan(
-                    symbols=symbols,
-                    start_date=str(body.get("start_date") or start_date),
-                    end_date=str(body.get("end_date") or end_date),
+                    symbols=target_symbols,
+                    start_date=start_date,
+                    end_date=end_date,
                     batch_size=batch_size,
+                    target_days=target_days,
+                    mode=mode,
                 )
-            elif "batch_size" in body and int(cur_state["batch_size"]) != batch_size:
-                raise HTTPException(
-                    409,
-                    f"已确认计划的每批数量为 {cur_state['batch_size']} 只，当前参数为 {batch_size} 只；"
-                    "请先重新点击「确认补齐计划」或保持原参数。",
-                )
+            else:
+                if "batch_size" in body and int(cur_state["batch_size"]) != batch_size:
+                    raise HTTPException(
+                        409,
+                        f"已确认计划的每批数量为 {cur_state['batch_size']} 只，当前参数为 {batch_size} 只；"
+                        "请先重新点击「确认补齐计划」或保持原参数。",
+                    )
+                if "mode" in body and str(cur_state.get("mode") or "incremental") != mode:
+                    raise HTTPException(
+                        409,
+                        f"已确认计划的同步模式为 {cur_state.get('mode') or 'incremental'}，当前参数为 {mode}；"
+                        "请先重新点击「确认补齐计划」或保持原模式。",
+                    )
+                # Guard: if incremental plan has nothing pending/failed and coverage is complete, do not execute.
+                if (
+                    not retry_only
+                    and mode == "incremental"
+                    and cur_state.get("pending_count", 0) == 0
+                    and cur_state.get("failed_count", 0) == 0
+                    and not target_symbols
+                ):
+                    return dict(
+                        status="complete",
+                        executed=False,
+                        message=(
+                            f"所有 {cov['security_count']} 只在库证券均已覆盖至少 {target_days} 个有效交易日，"
+                            "无需继续执行增量补齐；如需强制全量重新同步，请选择「重新同步」。"
+                        ),
+                        plan=plan,
+                        state=cur_state,
+                    )
             executor = getattr(request.app.state, "breadth_backfill_executor", None)
             if executor is None and allow_network and db is not None:
                 executor = build_market_sync_executor(
@@ -1015,6 +1090,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             if executor is None:
                 return dict(
                     status="needs_confirmation",
+                    executed=False,
                     message=(
                         "已保存确认后的分批补齐断点，未发起联网下载。"
                         "如需执行真实日线同步，请在页面明确勾选并确认允许联网。"
@@ -1032,6 +1108,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 raise HTTPException(409, str(exc)) from exc
             return dict(
                 status=state["status"],
+                executed=True,
                 message=(
                     f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
                     f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只"
@@ -1046,17 +1123,32 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             )
 
         # Plan confirmation only: save checkpoint without hitting network.
+        if mode == "incremental" and not target_symbols:
+            return dict(
+                status="complete",
+                executed=False,
+                message=(
+                    f"所有 {cov['security_count']} 只在库证券均已覆盖至少 {target_days} 个有效交易日，"
+                    "增量补齐计划无需执行（未覆盖已有断点）；如需强制全量重新同步，请选择「重新同步」。"
+                ),
+                plan=plan,
+                state=cur_state,
+            )
         state = bf_store.confirm_plan(
-            symbols=symbols,
-            start_date=str(body.get("start_date") or start_date),
-            end_date=str(body.get("end_date") or end_date),
+            symbols=target_symbols,
+            start_date=start_date,
+            end_date=end_date,
             batch_size=batch_size,
+            target_days=target_days,
+            mode=mode,
         )
+        mode_text = "重新同步（全量）" if mode == "resync" else "增量补齐（仅缺口）"
         return dict(
             status="planned",
+            executed=False,
             message=(
-                f"已确认并保存分批补齐断点（每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
-                "未立即发起联网下载；确认网络窗口后可按批次增量执行。"
+                f"已确认并保存{mode_text}断点（每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
+                "未立即发起联网下载；确认网络窗口后可按批次执行。"
             ),
             plan=plan,
             state=state,

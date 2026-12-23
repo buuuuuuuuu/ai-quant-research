@@ -470,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     operation_schedule_set.add_argument(
         "--targets",
         nargs="*",
-        choices=["incremental_sync", "market_heat", "gold_price", "security_master"],
+        choices=["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master"],
         default=["incremental_sync"],
         help="纳入定时更新的数据项（空格分隔）",
     )

@@ -498,10 +498,28 @@
   }
 
   // ---- Sentiment Thermometer tab ----
+  function renderOpinion({vote,forum}) {
+    const stamp = r => demo ? "模拟数据" : "北京时间 "+esc(r.observed?.slice(11,19));
+    const missing = r => empty(r?.error || "该日未采集。可在更新数据前勾选本次来源。");
+    const bar = (up,down,total) => total ? `<div class="opinion-bar" aria-hidden="true"><i style="width:${100*up/total}%"></i><i style="width:${100*down/total}%"></i></div>` : "";
+    $("vote").innerHTML = vote?.status==="ready" ?
+      `<div class="opinion-line"><b class="up">看涨 ${count(vote.up)} 票</b><b class="down">看跌 ${count(vote.down)} 票</b></div>
+      ${bar(vote.up,vote.down,vote.total)}
+      <p>${vote.total ? "看涨占比 "+fmt(vote.up_pct)+"% · 共 "+count(vote.total)+" 票" : "今日暂无投票，占比暂缺"}</p>
+      <small>百度股市通 · ${stamp(vote)}</small>` : missing(vote);
+    $("forum").innerHTML = forum?.count ?
+      `<div class="opinion-line"><b class="up">看多 ${count(forum.bullish)}</b><b>中性 ${count(forum.neutral)}</b><b class="down">看空 ${count(forum.bearish)}</b></div>
+      ${bar(forum.bullish,forum.bearish,forum.posts)}
+      <p>${count(forum.posts)} 篇 · 阅读 ${count(forum.reads)} · 评论 ${count(forum.comments)}</p>
+      <small>东财股吧 · 覆盖 ${count(forum.count)}/${count(forum.target)} 只 · ${stamp(forum)}</small>
+      ${forum.error ? empty("部分未采集 · "+forum.error) : ""}` : missing(forum);
+  }
+
   function renderSentimentTab() {
     if (!sentData) return;
     const s = sentData;
     renderAttention(s.enthusiasm);
+    renderOpinion(s);
     $("sent-badge").textContent = s.weight != null ? `有效权重 ${s.weight}%` : "数据不足";
     $("sent-score").innerHTML = `<strong>${fmt(s.score)}</strong><span class="heat-muted">/ 100</span>`;
     $("sent-summary").textContent = s.summary || "暂无摘要";
@@ -596,7 +614,7 @@
       showAllAttention=false;
       $("sentiment-line").hidden=true;
       window.WorkbenchCharts.clear($("sent-chart"));
-      for(const id of ["sent-summary","sent-score","sent-badge","sent-metrics","sent-reasons","sent-warn","att-score","att-summary","att-badge","att-parts","att-warning","att-boards","att-sources"]) $(id).replaceChildren();
+      for(const id of ["vote","forum","sent-summary","sent-score","sent-badge","sent-metrics","sent-reasons","sent-warn","att-score","att-summary","att-badge","att-parts","att-warning","att-boards","att-sources"]) $(id).replaceChildren();
       $("att-more").hidden=true;
       $("sent-warn").hidden=$("att-warning").hidden=true;
       attentionRows=[];
@@ -713,11 +731,14 @@
   }
   if(!demo) {
     $("refresh").onclick=async()=>{
-      if (!confirm("确认联网读取东方财富当日收盘、全部行业与概念板块、涨跌停/炸板/昨日涨停池、人气榜、飙升榜、千股千评，以及雪球讨论和关注榜、百度热搜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，保留已采集数据，可在当天重试失败的关注来源。")) return;
+      const vote=$("vote-enable").checked, forum=$("forum-enable").checked;
+      const extra=(vote?" 本次还将读取上证指数今日投票。":"")+(forum?" 本次还将抽样最多 20 只股票的股吧列表，仅保存计数。":"");
+      if (!confirm("确认联网读取东方财富当日收盘、全部行业与概念板块、涨跌停/炸板/昨日涨停池、人气榜、飙升榜、千股千评，以及雪球讨论和关注榜、百度热搜？若主接口失败，将尝试腾讯沪深300行情和东方财富数据中心。仅在交易日 15 点后采集，保留已采集数据，可在当天重试失败的关注来源。"+extra)) return;
       $("refresh").disabled=true;
       $("status").textContent="正在提交…";
       try {
-        await request("/refresh",{},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:true})});
+        await request("/refresh",{},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:true,vote,forum})});
+        $("vote-enable").checked=$("forum-enable").checked=false;
         await status(true);
       } catch(e) {
         $("status").textContent=e.message;

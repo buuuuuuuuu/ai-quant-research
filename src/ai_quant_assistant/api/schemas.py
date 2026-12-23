@@ -529,7 +529,7 @@ class DailySyncScheduleUpdateRequest(BaseModel):
     enabled: StrictBool
     run_time: str = Field(pattern=r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
     cadence: Literal["weekdays", "every_day", "trading_days"] = "weekdays"
-    targets: list[Literal["incremental_sync", "market_heat", "gold_price", "security_master"]] = (
+    targets: list[Literal["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master"]] = (
         Field(default_factory=lambda: ["incremental_sync"], max_length=10)
     )
     confirm: StrictBool

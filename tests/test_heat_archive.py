@@ -271,6 +271,20 @@ def test_heat_schedule_engine_defaults_retry_and_recovery(tmp_path):
     # Second tick on same day does NOT re-run completed task.
     assert restarted.due_tasks(now=now, is_trading_day=True) == []
 
+    # Verify real handler registry covers all 5 template codes.
+    from ai_quant_assistant.storage.heat_schedule import build_schedule_handlers
+    from ai_quant_assistant.storage.market_heat import HeatStore
+
+    handlers = build_schedule_handlers(HeatStore(tmp_path))
+    assert set(handlers.keys()) == {
+        "archive_close",
+        "archive_retry_missing",
+        "after_hours_supplement",
+        "live_opinion",
+        "archive_verify_backup",
+    }
+    assert handlers["archive_verify_backup"]("2026-12-10")["status"] == "skipped"
+
 
 def test_quality_api_demo_readonly_and_auth(tmp_path, monkeypatch):
     settings = _settings(tmp_path)

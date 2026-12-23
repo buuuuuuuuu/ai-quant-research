@@ -22,6 +22,10 @@ class ConfirmBody(BaseModel):
     confirm: StrictBool
 
 
+class RestoreDrillBody(ConfirmBody):
+    backup_id: str | None = None
+
+
 class RetryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
@@ -35,7 +39,8 @@ class ScheduleUpdateBody(BaseModel):
     enabled: StrictBool | None = None
     time: str | None = None
     max_retries: int | None = Field(default=None, ge=0, le=5)
-    timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=1800)
+    channels: dict[str, StrictBool] | None = None
 
 
 def load_open_days_verified(
@@ -167,21 +172,67 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         now = datetime.now(SHANGHAI)
         end_date = now.date()
         start_date = end_date - timedelta(days=max(days * 2, 30))
-        open_days = load_open_days(
+        open_days, cal_ok = load_open_days_verified(
             getattr(request.app.state, "database", None),
             start_date.isoformat(),
             end_date.isoformat(),
         )
-        due_days = filter_due_days(open_days, now=now, due_hhmm="15:30")
-        expected = due_days[-days:] if due_days is not None else None
-
         tasks = store.schedules.list_tasks()
-        live_enabled = any(t["code"] == "live_opinion" and t["enabled"] for t in tasks)
-        source_enabled = {"live_opinion": live_enabled}
+        task_map = {t["code"]: t for t in tasks}
+        close_task = task_map.get("archive_close") or {}
+        opinion_task = task_map.get("live_opinion") or {}
+        close_due = close_task.get("time") or "15:30"
+        opinion_due = opinion_task.get("time") or "22:00"
+        opinion_channels = [
+            ch for ch, on in (opinion_task.get("channels") or {}).items() if on is True
+        ]
+
+        due_days = (
+            filter_due_days(
+                open_days,
+                now=now,
+                due_hhmm=close_due,
+                enabled_at=close_task.get("enabled_at"),
+            )
+            if (open_days is not None and cal_ok)
+            else None
+        )
+        expected = due_days[-days:] if due_days is not None else None
+        natural_days = [
+            (end_date - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)
+        ]
+
+        source_meta = {
+            code: {
+                "enabled": True,
+                "enabled_at": close_task.get("enabled_at"),
+                "due_time": close_due,
+                "calendar": "trading_days",
+            }
+            for code in ("stocks", "zt_pool", "dt_pool", "zb_pool", "yesterday_zt")
+        }
+        source_meta["live_opinion"] = {
+            "enabled": bool(opinion_task.get("enabled")),
+            "enabled_at": opinion_task.get("enabled_at"),
+            "due_time": opinion_due,
+            "calendar": "natural_days",
+        }
 
         records = {}
         last_success = None
         known_days = set(store.dates()) | set(store.archive.dates("close"))
+        # Read REAL persisted live opinion records (P1-1).
+        from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+
+        live_store = LiveOpinionStore(store)
+        live_days = set()
+        for ch_name in ("vote", "forum", "snowball"):
+            ch_dir = store.root.parent / "market-opinion-live-v1" / ch_name
+            if ch_dir.exists():
+                for p in ch_dir.glob("????-??-??.parquet"):
+                    live_days.add(p.stem)
+        known_days |= live_days
+
         failures_by_day: dict[str, list[str]] = {}
         all_failures = store.archive.read_failures()
         for item in all_failures:
@@ -192,6 +243,20 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         for d in sorted(known_days):
             arch_meta = store.archive.read_meta(d, "close")
             day_errs = failures_by_day.get(d, [])
+            # Real live opinion status for day `d`.
+            live_status = None
+            if d in live_days:
+                try:
+                    live_rec = live_store.read(d)
+                    check_chs = opinion_channels or ["vote", "forum", "snowball"]
+                    statuses = [(live_rec.get(ch) or {}).get("status") for ch in check_chs]
+                    if all(st == "ready" for st in statuses):
+                        live_status = "ready"
+                    elif any(st in ("ready", "partial") for st in statuses):
+                        live_status = "partial"
+                except Exception:
+                    live_status = "partial"
+
             if arch_meta:
                 records[d] = dict(
                     status=arch_meta.get("status", "partial"),
@@ -208,6 +273,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     conflicts=arch_meta.get("conflicts") or [],
                     errors=list(arch_meta.get("warnings") or []) + day_errs,
                     backfillable="实时榜不可回补，其余可按来源保留期补采",
+                    live_opinion_status=live_status,
                 )
             elif store.path(d).exists():
                 v1_meta, _ = store.rows(d)
@@ -226,16 +292,31 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     required_missing=missing,
                     errors=list(v1_meta.get("warnings") or []) + day_errs,
                     backfillable="旧版快照保持不变，可使用缺项修复生成独立归档版本",
+                    live_opinion_status=live_status,
+                )
+            elif d in live_days:
+                records[d] = dict(
+                    status="missing",
+                    missing_fields=["全部必需收盘数据"],
+                    required_missing=["全部必需收盘数据"],
+                    live_opinion_status=live_status,
                 )
             obs = records.get(d, {}).get("observed")
             if obs and (last_success is None or obs > last_success):
                 last_success = obs
 
-        summary = compute_quality(expected, records, source_enabled=source_enabled, now=now)
+        summary = compute_quality(
+            expected,
+            records,
+            source_meta=source_meta,
+            natural_days=natural_days,
+            now=now,
+        )
         return dict(
             demo=False,
             last_success_at=last_success,
             archive_failures=all_failures[-20:],
+            backups=store.archive.list_backups()[:10],
             field_dictionary=FIELD_DICTIONARY,
             schedule_templates=tasks,
             candidate_sources=CANDIDATE_SOURCES,
@@ -243,10 +324,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         )
 
     @router.post("/api/v1/market-heat/quality/restore-drill")
-    def restore_drill(body: ConfirmBody, demo: bool = False):
+    def restore_drill(body: RestoreDrillBody, demo: bool = False):
         if demo or not body.confirm:
             raise HTTPException(422, "请在正式页面确认隔离恢复校验")
-        return store.archive.restore_drill()
+        return store.archive.restore_drill(backup_id=body.backup_id)
 
     @router.post("/api/v1/market-heat/quality/backup")
     def backup_archive(body: ConfirmBody, demo: bool = False):
@@ -281,7 +362,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             getattr(request.app.state, "database", None), today, today
         )
         is_trading = (today in open_days) if (open_days is not None and cal_ok) else None
-        live = LiveOpinionStore(store.root.parent, store.forum_sample, store.sample_forum)
+        live = LiveOpinionStore(store)
         results = store.schedules.tick(
             now=now,
             is_trading_day=is_trading,
@@ -305,6 +386,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 run_time=body.time,
                 max_retries=body.max_retries,
                 timeout_seconds=body.timeout_seconds,
+                channels=body.channels,
             )
             return {"task": task}
         except KeyError as exc:
@@ -488,25 +570,28 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             raise HTTPException(404, "该日没有本地快照")
 
         if demo:
-            open_days = available
+            open_days, cal_ok = available, True
         else:
-            open_days = load_open_days(
+            open_days, cal_ok = load_open_days_verified(
                 getattr(request.app.state, "database", None),
                 available[0],
                 selected,
             )
+        cal_verified = bool(open_days and cal_ok and selected in open_days)
 
         def prev_trading_day(target: str) -> str | None:
-            if open_days and target in open_days:
-                idx = open_days.index(target)
-                return open_days[idx - 1] if idx > 0 else None
-            return None
+            if not cal_verified or not open_days or target not in open_days:
+                return None
+            idx = open_days.index(target)
+            return open_days[idx - 1] if idx > 0 else None
 
         # Strictly align window to trading calendar dates so missing sessions stay empty!
-        if open_days:
+        if cal_verified and open_days:
             window = [d for d in open_days if d <= selected][-days:]
         else:
             window = [d for d in available if d <= selected][-days:]
+        if selected not in window:
+            window.append(selected)
         loaded: dict[str, dict | None] = {}
 
         def get_day(d: str | None) -> dict | None:
@@ -547,14 +632,25 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             if d == selected:
                 current_result = res
 
+        # Defensive guarantee: never unpack None even if selected fell outside calendar tail!
+        if current_result is None:
+            current_result = compute_relay(selected, None, get_day(selected), None)
+
         note = None
-        if not demo and open_days is None:
-            note = "本地交易日历未覆盖，无法确认相邻上一交易日，晋级率已留空。"
-        elif current_result and current_result.get("conflict_evidence"):
+        if not demo and not cal_verified:
+            note = "本地交易日历缺失或存在断链，无法证明相邻交易日连续性，晋级率已暂停输出。"
+        elif current_result.get("conflict_evidence"):
             note = f"检测到 {len(current_result['conflict_evidence'])} 条跨池冲突证据，受影响档位已暂停输出确定比例。"
-        elif current_result and not current_result["can_compare"]:
+        elif not current_result["can_compare"]:
             note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
-        return dict(demo=demo, dates=available, note=note, history=history, **current_result)
+        return dict(
+            demo=demo,
+            dates=available,
+            calendar_verified=cal_verified,
+            note=note,
+            history=history,
+            **current_result,
+        )
 
     def _breadth_demo_panel():
         from datetime import date as _date
@@ -782,20 +878,18 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         selected = day if day else avail_days[-1]
         if selected not in avail_days:
             raise HTTPException(404, "该日没有本地 qfq 日线")
-        full_cal = load_open_days(db, avail_days[0], selected)
-        if full_cal:
+        full_cal, cal_ok = load_open_days_verified(db, avail_days[0], selected)
+        cal_verified = bool(full_cal and cal_ok and selected in full_cal)
+        if cal_verified and full_cal:
             cal_days = [d for d in full_cal if d <= selected][-days:]
             eval_start = cal_days[0]
-            # Look back 255 available sessions before eval_start for MA60/252d high warm-up.
-            prior_avail = [d for d in avail_days if d < eval_start]
-            window_start = prior_avail[-255:][0] if prior_avail else eval_start
+            # Look back 255 calendar open sessions before eval_start for MA60/252d high warm-up.
+            prior_cal = [d for d in full_cal if d < eval_start]
+            window_start = prior_cal[-255:][0] if prior_cal else eval_start
         else:
-            end_idx = avail_days.index(selected)
-            eval_start_idx = max(0, end_idx - days + 1)
-            need_start_idx = max(0, eval_start_idx - 255)
-            window_start = avail_days[need_start_idx]
-            eval_start = avail_days[eval_start_idx]
-            cal_days = None
+            eval_start = selected
+            window_start = selected
+            cal_days = [d for d in (full_cal or []) if d <= selected][-days:] or [selected]
         with db.connect(read_only=True) as conn:
             history, current = compute_breadth_from_duckdb(
                 conn,
@@ -803,9 +897,14 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 window_start,
                 eval_start,
                 calendar_days=cal_days,
+                calendar_verified=cal_verified,
                 include_samples=True,
             )
-        missing_cal = len([d for d in cal_days if d not in set(avail_days)]) if cal_days else None
+        missing_cal = (
+            len([d for d in cal_days if d not in set(avail_days)])
+            if (cal_verified and cal_days)
+            else None
+        )
         plan = build_backfill_plan(
             price_basis="qfq",
             source="本地 published_daily_bar JOIN security_master",
@@ -815,15 +914,31 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             latest_date=avail_days[-1],
             missing_calendar_days=missing_cal,
         )
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        backfill_state = HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+        if not cal_verified:
+            note = "本地交易日历缺失、存在断链或缺少所选交易日，MA20/MA60/新高/新低及涨跌对比已暂停输出。"
+        else:
+            note = (
+                f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
+                + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else "")
+            )
         return dict(
             demo=False,
             dates=avail_days[-180:],
-            note=f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
-            + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else ""),
+            note=note,
             backfill_plan=plan,
+            backfill_state=backfill_state,
             history=history,
             **current,
         )
+
+    @router.get("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill_status():
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        return HeatBackfillStore(store.root.parent / "market-archive-v1").read()
 
     @router.post("/api/v1/market-heat/breadth/backfill")
     def breadth_backfill(request: Request, body: dict, demo: bool = False):
@@ -832,11 +947,21 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         batch_size = int(body.get("batch_size") or 50)
         if not (10 <= batch_size <= 200):
             raise HTTPException(422, "每批数量必须在 10 到 200 之间")
-        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+        execute = bool(body.get("execute") is True)
+        max_batches = int(body.get("max_batches") or 1)
+        if not (1 <= max_batches <= 10):
+            raise HTTPException(422, "单次执行批次数必须在 1 到 10 之间")
 
+        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
         db = getattr(request.app.state, "database", None)
         avail_days = 0
         sec_count = 0
+        symbols: list[str] = []
+        end_date = datetime.now(SHANGHAI).date().isoformat()
+        start_date = (datetime.now(SHANGHAI).date() - timedelta(days=400)).isoformat()
         if db and getattr(db, "path", None) and db.path.exists():
             try:
                 with db.connect(read_only=True) as conn:
@@ -845,9 +970,11 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                             "SELECT COUNT(DISTINCT trade_date) FROM published_daily_bar WHERE adjustment='qfq'"
                         ).fetchone()[0]
                     )
-                    sec_count = int(
-                        conn.execute("SELECT COUNT(*) FROM security_master").fetchone()[0]
-                    )
+                    sec_rows = conn.execute(
+                        "SELECT symbol FROM security_master ORDER BY symbol"
+                    ).fetchall()
+                    symbols = [str(r[0]) for r in sec_rows if r[0]]
+                    sec_count = len(symbols)
             except Exception:
                 avail_days = 0
         plan = build_backfill_plan(
@@ -857,13 +984,54 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             security_count=sec_count,
             batch_size=batch_size,
         )
+
+        # If caller explicitly requests executing the next bounded batch(es):
+        if execute:
+            cur_state = bf_store.read()
+            if not cur_state.get("confirmed"):
+                bf_store.confirm_plan(
+                    symbols=symbols,
+                    start_date=str(body.get("start_date") or start_date),
+                    end_date=str(body.get("end_date") or end_date),
+                    batch_size=batch_size,
+                )
+            executor = getattr(request.app.state, "breadth_backfill_executor", None)
+            if executor is None:
+                return dict(
+                    status="needs_executor",
+                    message=(
+                        "已保存确认后的分批补齐断点，但当前进程未注入日线同步执行器，未发起联网下载。"
+                        "请在「工作台 · 数据同步」或配置同步执行器后分批执行。"
+                    ),
+                    plan=plan,
+                    state=bf_store.read(),
+                )
+            try:
+                state = bf_store.run_next_batch(executor=executor, max_batches=max_batches)
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return dict(
+                status=state["status"],
+                message=f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），剩余 {state['pending_count']} 只。",
+                plan=plan,
+                state=state,
+            )
+
+        # Plan confirmation only: save checkpoint without hitting network.
+        state = bf_store.confirm_plan(
+            symbols=symbols,
+            start_date=str(body.get("start_date") or start_date),
+            end_date=str(body.get("end_date") or end_date),
+            batch_size=batch_size,
+        )
         return dict(
             status="planned",
             message=(
-                f"已确认分批补齐计划（每批 {batch_size} 只，预计 {plan['estimated_batches']} 批）。"
-                "请在「工作台 · 数据同步」中执行实际增量下载，避免与收盘任务并发争用 2 GB 内存。"
+                f"已确认并保存分批补齐断点（每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
+                "未立即发起联网下载；确认网络窗口后可按批次增量执行。"
             ),
             plan=plan,
+            state=state,
         )
 
     def _cycle_demo_series() -> list[dict]:

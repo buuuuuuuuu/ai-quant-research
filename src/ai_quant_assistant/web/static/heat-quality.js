@@ -215,20 +215,25 @@
     if (!btn) return;
     const enable = btn.dataset.next === "1";
     const code = btn.dataset.toggleSched;
+    const payloadBody = {confirm: true, enabled: enable};
     if (code === "live_opinion" && enable) {
       const boxes = [...$("templates").querySelectorAll("[data-op-ch]")];
-      const anyOn = boxes.some(b => b.checked);
+      const channels = {};
+      for (const b of boxes) channels[b.dataset.opCh] = b.checked;
+      const anyOn = Object.values(channels).some(Boolean);
       if (!anyOn) {
         $("error").textContent = "请先勾选至少一个独立舆情渠道（百度投票 / 股吧抽样 / 雪球讨论）后再开启任务。";
         return;
       }
+      // Atomically persist selected channels together with enabled=true (P1-4).
+      payloadBody.channels = channels;
     }
     if (!confirm(`确认${enable ? "开启" : "关闭"}归档调度任务「${code}」？不会改动现有每日同步计划。`)) return;
     try {
       await api(`/api/v1/market-heat/quality/schedules/${encodeURIComponent(code)}`, {}, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({confirm: true, enabled: enable}),
+        body: JSON.stringify(payloadBody),
       });
       await load();
     } catch (err) {

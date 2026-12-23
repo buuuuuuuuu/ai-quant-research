@@ -38,14 +38,16 @@ class ScheduleUpdateBody(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
 
 
-def load_open_days(database, start_day: str, end_day: str) -> list[str] | None:
-    """Return SSE open trading dates from local DuckDB, or None when calendar is unavailable."""
+def load_open_days_verified(
+    database, start_day: str, end_day: str
+) -> tuple[list[str] | None, bool]:
+    """Return (open_days, is_contiguous) verifying `previous_open_date` and `session_no` chains."""
     if not database or not getattr(database, "path", None) or not database.path.exists():
-        return None
+        return None, False
     try:
         with database.connect(read_only=True) as conn:
             rows = conn.execute(
-                """SELECT trade_date FROM trading_calendar
+                """SELECT trade_date, previous_open_date, session_no FROM trading_calendar
                    WHERE exchange='SSE' AND is_open
                    AND source NOT LIKE 'fixture%'
                    AND trade_date BETWEEN ? AND ?
@@ -53,10 +55,27 @@ def load_open_days(database, start_day: str, end_day: str) -> list[str] | None:
                 [start_day, end_day],
             ).fetchall()
     except Exception:
-        return None
+        return None, False
     if not rows:
-        return None
-    return [r[0].isoformat() for r in rows]
+        return None, False
+    days: list[str] = []
+    contiguous = True
+    for idx, (tdate, prev_open, sess_no) in enumerate(rows):
+        dstr = tdate.isoformat()
+        if idx > 0:
+            prev_tdate, _, prev_sess = rows[idx - 1]
+            if prev_open is not None and prev_open != prev_tdate:
+                contiguous = False
+            if sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
+                contiguous = False
+        days.append(dstr)
+    return days, contiguous
+
+
+def load_open_days(database, start_day: str, end_day: str) -> list[str] | None:
+    """Return SSE open trading dates from local DuckDB, or None when calendar is unavailable."""
+    days, _ = load_open_days_verified(database, start_day, end_day)
+    return days
 
 
 def heat_research_router(store, templates, version, actor, demo_bundle):
@@ -248,6 +267,32 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
     @router.get("/api/v1/market-heat/quality/schedules")
     def list_schedules():
         return {"tasks": store.schedules.list_tasks()}
+
+    @router.post("/api/v1/market-heat/quality/schedules/run-due")
+    def run_due_schedules(request: Request, body: ConfirmBody, demo: bool = False):
+        if demo or not body.confirm:
+            raise HTTPException(422, "请在正式页面确认执行当前到期的归档调度任务")
+        from ai_quant_assistant.storage.heat_schedule import build_schedule_handlers
+        from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+
+        now = datetime.now(SHANGHAI)
+        today = now.date().isoformat()
+        open_days, cal_ok = load_open_days_verified(
+            getattr(request.app.state, "database", None), today, today
+        )
+        is_trading = (today in open_days) if (open_days is not None and cal_ok) else None
+        live = LiveOpinionStore(store.root.parent, store.forum_sample, store.sample_forum)
+        results = store.schedules.tick(
+            now=now,
+            is_trading_day=is_trading,
+            handlers=build_schedule_handlers(store, live_opinion=live),
+        )
+        return {
+            "date": today,
+            "is_trading_day": is_trading,
+            "executed_count": len(results),
+            "results": results,
+        }
 
     @router.post("/api/v1/market-heat/quality/schedules/{code}")
     def update_schedule(code: str, body: ScheduleUpdateBody, demo: bool = False):

@@ -231,32 +231,149 @@ def compute_breadth(
     )
 
 
+def inspect_backfill_coverage(
+    conn,
+    *,
+    target_days: int = 252,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict:
+    """Measure real per-security valid qfq coverage from DuckDB (`security_master` + `published_daily_bar`).
+
+    Does NOT swallow database exceptions — callers must surface errors explicitly rather than
+    reporting fake `complete` or overwriting existing checkpoints.
+    """
+    date_filter = ""
+    params: list = []
+    if start_date and end_date:
+        date_filter = "AND b.trade_date >= ? AND b.trade_date <= ?"
+        params = [start_date, end_date]
+    elif end_date:
+        date_filter = "AND b.trade_date <= ?"
+        params = [end_date]
+
+    rows = conn.execute(
+        f"""
+        SELECT s.symbol, COUNT(DISTINCT b.trade_date) AS bar_days
+        FROM security_master s
+        LEFT JOIN published_daily_bar b
+          ON b.security_id = s.security_id
+         AND b.adjustment = 'qfq'
+         AND b.close IS NOT NULL
+         {date_filter}
+        GROUP BY s.symbol
+        ORDER BY s.symbol
+        """,
+        params,
+    ).fetchall()
+    all_symbols = [str(r[0]) for r in rows if r[0]]
+    uncovered_symbols = [str(r[0]) for r in rows if r[0] and int(r[1] or 0) < target_days]
+    covered_count = len(all_symbols) - len(uncovered_symbols)
+    total_missing_bars = sum(max(0, target_days - int(r[1] or 0)) for r in rows if r[0])
+
+    mkt = conn.execute(
+        "SELECT COUNT(DISTINCT trade_date), MIN(trade_date), MAX(trade_date) "
+        "FROM published_daily_bar WHERE adjustment = 'qfq' AND close IS NOT NULL"
+    ).fetchone()
+    avail_days = int(mkt[0] or 0) if mkt else 0
+    earliest = mkt[1].isoformat() if (mkt and mkt[1] is not None) else None
+    latest = mkt[2].isoformat() if (mkt and mkt[2] is not None) else None
+
+    return dict(
+        all_symbols=all_symbols,
+        uncovered_symbols=uncovered_symbols,
+        security_count=len(all_symbols),
+        covered_security_count=covered_count,
+        uncovered_security_count=len(uncovered_symbols),
+        available_days=avail_days,
+        earliest_date=earliest,
+        latest_date=latest,
+        total_missing_bars=total_missing_bars,
+    )
+
+
 def build_backfill_plan(
     *,
     price_basis: str,
     source: str,
     available_days: int,
     security_count: int = 0,
+    covered_security_count: int | None = None,
+    uncovered_security_count: int | None = None,
+    total_missing_bars: int | None = None,
     earliest_date: str | None = None,
     latest_date: str | None = None,
     missing_calendar_days: int | None = None,
     target_days: int = 252,
     batch_size: int = 50,
+    mode: str = "incremental",
     note: str = "",
 ) -> dict:
-    """Build a transparent, read-only historical backfill plan with scale estimates."""
+    """Build a transparent, read-only historical backfill plan aligned with per-security coverage."""
     missing_to_target = max(0, target_days - available_days)
-    est_securities = security_count if security_count > 0 else 5000
-    est_rows = missing_to_target * est_securities
-    # ~45 bytes compressed per bar in Parquet/DuckDB (empirical conservative estimate).
+    if mode not in ("incremental", "resync"):
+        mode = "incremental"
+
+    if uncovered_security_count is not None:
+        scope_count = security_count if mode == "resync" else uncovered_security_count
+        needs_work = (security_count > 0) if mode == "resync" else (uncovered_security_count > 0)
+        est_rows = (
+            (security_count * target_days)
+            if mode == "resync"
+            else (
+                int(total_missing_bars)
+                if total_missing_bars is not None
+                else uncovered_security_count * max(1, missing_to_target)
+            )
+        )
+    else:
+        scope_count = security_count if security_count > 0 else 5000
+        needs_work = (security_count > 0) if mode == "resync" else (missing_to_target > 0)
+        est_rows = (
+            scope_count * target_days if mode == "resync" else missing_to_target * scope_count
+        )
+
     est_disk_mb = round(est_rows * 64 / (1024 * 1024), 1)
-    est_batches = (est_securities + batch_size - 1) // batch_size if missing_to_target > 0 else 0
+    est_batches = (
+        (scope_count + batch_size - 1) // batch_size if needs_work and scope_count > 0 else 0
+    )
+
+    if note:
+        plan_note = note
+    elif mode == "resync":
+        plan_note = (
+            f"重新同步模式：将按每批 {batch_size} 只重新拉取全部 {scope_count} 只证券（约 {est_batches} 批，{est_disk_mb} MB）。"
+            if needs_work
+            else "本地 security_master 为空，无法执行重新同步。"
+        )
+    elif uncovered_security_count is not None:
+        if uncovered_security_count > 0:
+            plan_note = (
+                f"增量补齐模式：共 {security_count} 只证券，已达 {target_days} 日 {covered_security_count} 只，"
+                f"待补 {uncovered_security_count} 只（按每批 {batch_size} 只约 {est_batches} 批、新增 {est_disk_mb} MB）。"
+            )
+        else:
+            plan_note = (
+                f"增量补齐模式：全部 {security_count} 只在库证券均已覆盖至少 {target_days} 个有效交易日，无需执行增量补齐；"
+                "如需强制全量刷新，请选择「重新同步」。"
+            )
+    else:
+        plan_note = (
+            f"距离 {target_days} 日窗口尚缺 {missing_to_target} 个交易日，按每批 {batch_size} 只估算约 {est_batches} 批、新增 {est_disk_mb} MB。"
+            if needs_work
+            else f"已覆盖 {available_days} 个交易日，满足 {target_days} 日新高窗口。"
+        )
+
     return dict(
+        mode=mode,
         price_basis=price_basis,
         source=source,
         available_days=available_days,
         target_days=target_days,
         security_count=security_count,
+        covered_security_count=covered_security_count,
+        uncovered_security_count=uncovered_security_count,
+        scope_security_count=scope_count if needs_work else 0,
         earliest_date=earliest_date,
         latest_date=latest_date,
         missing_calendar_days=missing_calendar_days,
@@ -265,15 +382,10 @@ def build_backfill_plan(
         estimated_batches=est_batches,
         estimated_rows=est_rows,
         estimated_disk_mb=est_disk_mb,
-        estimated_peak_ram_mb=256 if est_securities >= 4000 else 128,
-        can_execute=bool(missing_to_target > 0),
-        status="ready" if missing_to_target > 0 else "complete",
-        note=note
-        or (
-            f"距离 {target_days} 日窗口尚缺 {missing_to_target} 个交易日，按每批 {batch_size} 只估算约 {est_batches} 批、新增 {est_disk_mb} MB。"
-            if missing_to_target > 0
-            else f"已覆盖 {available_days} 个交易日，满足 {target_days} 日新高窗口。"
-        ),
+        estimated_peak_ram_mb=256 if scope_count >= 4000 else 128,
+        can_execute=bool(needs_work),
+        status="ready" if needs_work else "complete",
+        note=plan_note,
     )
 
 

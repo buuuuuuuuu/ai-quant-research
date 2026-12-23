@@ -60,6 +60,7 @@
       <div id="hb-plan" class="hb-plan-body"></div>
       {% if not demo %}
       <div class="hb-plan-actions" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <label>模式 <select id="hb-sync-mode"><option value="incremental">增量补齐（仅缺口）</option><option value="resync">重新同步（全量）</option></select></label>
         <label>每批 <input type="number" id="hb-batch-size" min="10" max="200" step="10" value="50"> 只</label>
         <label><input type="checkbox" id="hb-allow-net"> 允许联网同步</label>
         <button type="button" id="hb-backfill-btn">确认补齐计划</button>

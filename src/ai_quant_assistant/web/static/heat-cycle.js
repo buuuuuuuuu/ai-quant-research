@@ -104,15 +104,17 @@
 
     const ev = d.evidence || {};
     if ($("ev-date")) $("ev-date").textContent = ev.date ? `截至 ${ev.date} · 仅供参考` : "仅供参考";
-    const relayText = ev.one_to_two_rate != null
-      ? `一进二 ${ev.one_to_two_rate.toFixed(1)}% (${ev.one_to_two_num}/${ev.one_to_two_den})${ev.max_height != null ? ` · 最高 ${ev.max_height} 板` : ""} · ${ev.relay_note || ""}`
-      : (ev.relay_note || "请前往短线接力页核对");
-    const breadthText = ev.ma20_rate != null
-      ? `站上 MA20 ${ev.ma20_rate.toFixed(1)}% (${ev.ma20_num}/${ev.ma20_den})${ev.median_change != null ? ` · 中位 ${sfmt(ev.median_change)}%` : ""} · 不参与温度 H 加权`
-      : (ev.breadth_note || "请前往市场广度页核对");
-    const opinionText = ev.opinion_channels_ready > 0
-      ? `已就绪 ${ev.opinion_channels_ready}/${ev.opinion_channels_total || 3} 渠道 · ${ev.opinion_note || ""}`
-      : (ev.opinion_note || "独立留存，不参与温度 H 加权");
+    const relayText = ev.relay_note
+      ? ev.relay_note
+      : (ev.one_to_two_rate != null
+        ? `一进二 ${ev.one_to_two_rate.toFixed(1)}% (${ev.one_to_two_num}/${ev.one_to_two_den})${ev.max_height != null ? ` · 最高 ${ev.max_height} 板` : ""} · 独立参考，不参与温度 H 加权`
+        : "请前往短线接力页核对");
+    const breadthText = ev.breadth_note
+      ? ev.breadth_note
+      : (ev.ma20_rate != null
+        ? `站上 MA20 ${ev.ma20_rate.toFixed(1)}% (${ev.ma20_num}/${ev.ma20_den})${ev.median_change != null ? ` · 中位 ${sfmt(ev.median_change)}%` : ""} · 不参与温度 H 加权`
+        : "请前往市场广度页核对");
+    const opinionText = ev.opinion_note || "独立留存，不参与温度 H 加权";
     $("evidence").innerHTML = `<dl>
       <div><dt>短线接力（一进二）</dt><dd>${esc(relayText)}</dd></div>
       <div><dt>市场广度（MA20 占比）</dt><dd>${esc(breadthText)}</dd></div>

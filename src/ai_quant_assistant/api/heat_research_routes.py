@@ -1412,7 +1412,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             breadth=breadth_summary,
             cycle=cycle_summary,
             quality=dict(
-                date=q.get("end_date") or (q.get("days")[-1]["date"] if q.get("days") else None),
+                date=max((r["date"] for r in (q.get("rows") or []) if r.get("date")), default=None),
                 calendar_known=q.get("calendar_known", False),
                 completeness_rate=q.get("completeness_rate"),
                 complete_count=q.get("complete_count"),

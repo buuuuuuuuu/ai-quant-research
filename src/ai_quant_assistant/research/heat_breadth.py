@@ -231,59 +231,153 @@ def compute_breadth(
     )
 
 
+def resolve_backfill_window(
+    conn,
+    *,
+    target_days: int = 252,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    today: str | None = None,
+) -> tuple[str, str]:
+    """Resolve one canonical `(window_start, window_end)` shared by preview, confirm, and execute.
+
+    - When `end_date` is omitted, anchor on the latest open SSE trading day `<= today`
+      (falling back to the latest `published_daily_bar` qfq date, then `today`).
+    - When `start_date` is omitted, take the exact `target_days`-th most recent open SSE
+      trading day `<= window_end` (falling back to `window_end - 400 days`).
+    """
+    from datetime import date as _date
+    from datetime import timedelta as _td
+
+    today_str = today or _date.today().isoformat()
+    if end_date:
+        win_end = str(end_date)
+    else:
+        cal_end = conn.execute(
+            "SELECT MAX(trade_date) FROM trading_calendar "
+            "WHERE exchange = 'SSE' AND is_open = TRUE AND trade_date <= ?",
+            [today_str],
+        ).fetchone()
+        if cal_end and cal_end[0] is not None:
+            win_end = (
+                cal_end[0].isoformat() if hasattr(cal_end[0], "isoformat") else str(cal_end[0])
+            )
+        else:
+            bar_end = conn.execute(
+                "SELECT MAX(trade_date) FROM published_daily_bar "
+                "WHERE adjustment = 'qfq' AND close IS NOT NULL AND trade_date <= ?",
+                [today_str],
+            ).fetchone()
+            if bar_end and bar_end[0] is not None:
+                win_end = (
+                    bar_end[0].isoformat() if hasattr(bar_end[0], "isoformat") else str(bar_end[0])
+                )
+            else:
+                win_end = today_str
+
+    if start_date:
+        win_start = str(start_date)
+    else:
+        cal_rows = conn.execute(
+            "SELECT trade_date FROM trading_calendar "
+            "WHERE exchange = 'SSE' AND is_open = TRUE AND trade_date <= ? "
+            "ORDER BY trade_date DESC LIMIT ?",
+            [win_end, int(target_days)],
+        ).fetchall()
+        if cal_rows:
+            oldest = cal_rows[-1][0]
+            win_start = oldest.isoformat() if hasattr(oldest, "isoformat") else str(oldest)
+        else:
+            win_start = (_date.fromisoformat(win_end) - _td(days=400)).isoformat()
+
+    if win_start > win_end:
+        win_start = win_end
+    return win_start, win_end
+
+
 def inspect_backfill_coverage(
     conn,
     *,
     target_days: int = 252,
     start_date: str | None = None,
     end_date: str | None = None,
+    today: str | None = None,
 ) -> dict:
-    """Measure real per-security valid qfq coverage from DuckDB (`security_master` + `published_daily_bar`).
+    """Measure real per-security valid qfq coverage strictly inside the target trading window.
 
-    Does NOT swallow database exceptions — callers must surface errors explicitly rather than
-    reporting fake `complete` or overwriting existing checkpoints.
+    Stale bars outside `[window_start, window_end]` are excluded so old history can never mask
+    recent gaps. Does NOT swallow database exceptions — callers must surface errors explicitly.
     """
-    date_filter = ""
-    params: list = []
-    if start_date and end_date:
-        date_filter = "AND b.trade_date >= ? AND b.trade_date <= ?"
-        params = [start_date, end_date]
-    elif end_date:
-        date_filter = "AND b.trade_date <= ?"
-        params = [end_date]
+    win_start, win_end = resolve_backfill_window(
+        conn,
+        target_days=target_days,
+        start_date=start_date,
+        end_date=end_date,
+        today=today,
+    )
+
+    # When calendar open days exist in [win_start, win_end], restrict strictly to the latest
+    # `target_days` open days ending at `win_end` so even an explicit wider range cannot let
+    # older bars offset recent missing sessions.
+    cal_window = conn.execute(
+        "SELECT trade_date FROM trading_calendar "
+        "WHERE exchange = 'SSE' AND is_open = TRUE AND trade_date >= ? AND trade_date <= ? "
+        "ORDER BY trade_date DESC LIMIT ?",
+        [win_start, win_end, int(target_days)],
+    ).fetchall()
+    if cal_window:
+        eval_start = (
+            cal_window[-1][0].isoformat()
+            if hasattr(cal_window[-1][0], "isoformat")
+            else str(cal_window[-1][0])
+        )
+        eval_end = (
+            cal_window[0][0].isoformat()
+            if hasattr(cal_window[0][0], "isoformat")
+            else str(cal_window[0][0])
+        )
+    else:
+        eval_start, eval_end = win_start, win_end
 
     rows = conn.execute(
-        f"""
+        """
         SELECT s.symbol, COUNT(DISTINCT b.trade_date) AS bar_days
         FROM security_master s
         LEFT JOIN published_daily_bar b
           ON b.security_id = s.security_id
          AND b.adjustment = 'qfq'
          AND b.close IS NOT NULL
-         {date_filter}
+         AND b.trade_date >= ? AND b.trade_date <= ?
         GROUP BY s.symbol
         ORDER BY s.symbol
         """,
-        params,
+        [eval_start, eval_end],
     ).fetchall()
     all_symbols = [str(r[0]) for r in rows if r[0]]
+    covered_symbols = [str(r[0]) for r in rows if r[0] and int(r[1] or 0) >= target_days]
     uncovered_symbols = [str(r[0]) for r in rows if r[0] and int(r[1] or 0) < target_days]
-    covered_count = len(all_symbols) - len(uncovered_symbols)
     total_missing_bars = sum(max(0, target_days - int(r[1] or 0)) for r in rows if r[0])
 
     mkt = conn.execute(
         "SELECT COUNT(DISTINCT trade_date), MIN(trade_date), MAX(trade_date) "
-        "FROM published_daily_bar WHERE adjustment = 'qfq' AND close IS NOT NULL"
+        "FROM published_daily_bar "
+        "WHERE adjustment = 'qfq' AND close IS NOT NULL AND trade_date >= ? AND trade_date <= ?",
+        [eval_start, eval_end],
     ).fetchone()
     avail_days = int(mkt[0] or 0) if mkt else 0
     earliest = mkt[1].isoformat() if (mkt and mkt[1] is not None) else None
     latest = mkt[2].isoformat() if (mkt and mkt[2] is not None) else None
 
     return dict(
+        window_start=win_start,
+        window_end=win_end,
+        eval_start=eval_start,
+        eval_end=eval_end,
         all_symbols=all_symbols,
+        covered_symbols=covered_symbols,
         uncovered_symbols=uncovered_symbols,
         security_count=len(all_symbols),
-        covered_security_count=covered_count,
+        covered_security_count=len(covered_symbols),
         uncovered_security_count=len(uncovered_symbols),
         available_days=avail_days,
         earliest_date=earliest,
@@ -303,6 +397,8 @@ def build_backfill_plan(
     total_missing_bars: int | None = None,
     earliest_date: str | None = None,
     latest_date: str | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
     missing_calendar_days: int | None = None,
     target_days: int = 252,
     batch_size: int = 50,
@@ -354,7 +450,7 @@ def build_backfill_plan(
             )
         else:
             plan_note = (
-                f"增量补齐模式：全部 {security_count} 只在库证券均已覆盖至少 {target_days} 个有效交易日，无需执行增量补齐；"
+                f"增量补齐模式：全部 {security_count} 只在库证券均已覆盖目标窗口内 {target_days} 个有效交易日，无需执行增量补齐；"
                 "如需强制全量刷新，请选择「重新同步」。"
             )
     else:
@@ -374,6 +470,8 @@ def build_backfill_plan(
         covered_security_count=covered_security_count,
         uncovered_security_count=uncovered_security_count,
         scope_security_count=scope_count if needs_work else 0,
+        window_start=window_start,
+        window_end=window_end,
         earliest_date=earliest_date,
         latest_date=latest_date,
         missing_calendar_days=missing_calendar_days,

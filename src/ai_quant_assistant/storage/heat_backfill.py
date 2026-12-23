@@ -322,6 +322,68 @@ class HeatBackfillStore:
 
             return self._public_view(state)
 
+    def reconcile_covered(self, covered_symbols: set[str]) -> tuple[dict[str, Any], int]:
+        """Reconcile an incremental checkpoint against fresh DB coverage before execution.
+
+        Moves symbols already covered in the target window out of `pending_symbols` and
+        `failed_symbols`/`failed_partitions` into `completed_symbols`. Leaves `resync` plans
+        untouched. Returns `(public_state, skipped_count)`.
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        lock = InterProcessFileLock(
+            self.lock_path, description="历史日线补齐任务正在运行，请勿并发触发"
+        )
+        with lock.hold(timeout_seconds=0):
+            state = self._read_unlocked()
+            if (
+                not state.get("confirmed")
+                or str(state.get("mode") or "incremental") != "incremental"
+            ):
+                return self._public_view(state), 0
+            covered = {str(s).strip() for s in covered_symbols if str(s).strip()}
+            if not covered:
+                return self._public_view(state), 0
+
+            pending = list(state.get("pending_symbols") or [])
+            completed = list(state.get("completed_symbols") or [])
+            completed_set = set(completed)
+            failed = dict(state.get("failed_symbols") or {})
+            failed_parts = dict(state.get("failed_partitions") or {})
+
+            skipped: set[str] = set()
+            new_pending = []
+            for sym in pending:
+                if sym in covered:
+                    skipped.add(sym)
+                else:
+                    new_pending.append(sym)
+            for sym in list(failed.keys()):
+                if sym in covered:
+                    skipped.add(sym)
+                    failed.pop(sym, None)
+                    for pk in [
+                        k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
+                    ]:
+                        failed_parts.pop(pk, None)
+
+            if not skipped:
+                return self._public_view(state), 0
+
+            for sym in sorted(skipped):
+                if sym not in completed_set:
+                    completed.append(sym)
+                    completed_set.add(sym)
+            state["pending_symbols"] = new_pending
+            state["completed_symbols"] = completed
+            state["failed_symbols"] = failed
+            state["failed_partitions"] = failed_parts
+            if not new_pending and not failed and not failed_parts:
+                state["status"] = "complete"
+            elif completed:
+                state["status"] = "partial"
+            self._write_unlocked(state)
+            return self._public_view(state), len(skipped)
+
 
 def build_market_sync_executor(
     database,
@@ -329,17 +391,23 @@ def build_market_sync_executor(
     settings=None,
     cache_dir: Path | None = None,
     provider_factory=None,
+    mode: str = "incremental",
 ) -> BatchExecutor:
     """Wrap `MarketDataSyncService` using the repository's real `AkShareProvider` config.
 
-    Evaluates per-symbol completion strictly from ALL rows of `sync_partition` for the
-    executed `batch_id` (NEVER from truncated `errors[:20]` or `row_count`) (P0-1, P0-2).
+    - `mode="incremental"`: preserves `resume=True` checkpoint recovery.
+    - `mode="resync"`: passes `resume=False` so a brand-new `sync_batch` genuinely re-fetches
+      every partition instead of reusing an already published historical batch.
+    - Never counts rows from a resumed published batch as newly written rows.
     """
     from datetime import date as _date
 
     from ai_quant_assistant.config import Settings
     from ai_quant_assistant.domain.models import DataSyncSpec
     from ai_quant_assistant.storage.sync_service import MarketDataSyncService
+
+    if mode not in ("incremental", "resync"):
+        raise ValueError("同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
 
     resolved_settings = settings or Settings(data_dir=database.layout.root)
     resolved_cache = (
@@ -370,10 +438,14 @@ def build_market_sync_executor(
             end_date=ed,
             symbols=tuple(symbols),
             adjustments=("qfq",),
-            resume=True,
+            resume=(mode != "resync"),
         )
         res = svc.run(spec)
         batch_id = res.get("batch_id")
+        resumed = bool(res.get("resumed"))
+        if mode == "resync" and resumed:
+            raise RuntimeError("重新同步意外复用了历史批次，已中止以避免误计新增写入")
+        reused_published = resumed and res.get("status") == "published"
         failed: dict[str, str] = {}
         failed_partitions: dict[str, dict[str, Any]] = {}
         rows_written = 0
@@ -397,7 +469,8 @@ def build_market_sync_executor(
                 sym_str = str(sym)
                 seen_symbols.add(sym_str)
                 if pstatus == "published":
-                    rows_written += int(prow_cnt or 0)
+                    if not reused_published:
+                        rows_written += int(prow_cnt or 0)
                 else:
                     msg = str(perr or f"partition status={pstatus}")
                     failed_partitions[str(pkey)] = {
@@ -439,6 +512,7 @@ def build_market_sync_executor(
 
         return {
             "batch_id": batch_id,
+            "resumed": resumed,
             "rows_written": rows_written,
             "failed": failed,
             "failed_partitions": failed_partitions,

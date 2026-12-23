@@ -145,3 +145,80 @@ def test_relay_api_demo_readonly_and_auth(tmp_path, monkeypatch):
     with TestClient(create_app(sec)) as c:
         assert c.get("/market/heat/relay", follow_redirects=False).status_code == 303
         assert c.get("/api/v1/market-heat/relay").status_code == 401
+
+
+def test_relay_calendar_gap_and_tail_missing(tmp_path):
+    """P0-2: 12-11 首板, 12-14 日历缺失, 12-15 二板 -> MUST NOT output 一进二 100%!"""
+    from datetime import date
+
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.heat_archive import HeatArchiveStore
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    arch = HeatArchiveStore(settings.cache_dir)
+
+    def _snap(day, lbc):
+        return dict(
+            date=day,
+            source="test",
+            benchmark=0.5,
+            stocks={
+                "600001": dict(
+                    name="甲",
+                    industry="电子",
+                    price=10.0,
+                    change=10.0,
+                    amount=1e7,
+                    float_cap=1e8,
+                    turnover=2.0,
+                    trade_status="trading",
+                    is_st=False,
+                )
+            },
+            up={"600001": lbc},
+            up_meta={
+                "600001": dict(
+                    lbc=lbc, fbt="09:30:00", open_count=0, seal_amount=1e6, seal_unit="元"
+                )
+            },
+            down={},
+            dt_meta={},
+            zb={},
+            yesterday_zt={},
+        )
+
+    arch.save_close(_snap("2026-12-11", 1))
+    arch.save_close(_snap("2026-12-15", 2))
+
+    # Case 1: 12-14 missing in middle (session_no jumps 1 -> 3) -> MUST pause promotion rate!
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO trading_calendar
+               (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+            [
+                (date(2026, 12, 11), date(2026, 12, 10), 1),
+                (date(2026, 12, 15), date(2026, 12, 14), 3),
+            ],
+        )
+    with TestClient(create_app(settings)) as client:
+        r = client.get("/api/v1/market-heat/relay?day=2026-12-15")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["calendar_verified"] is False
+        assert body["can_compare"] is False
+        assert body["promotions"]["one_to_two"]["rate"] is None
+
+    # Case 2: selected date 2026-12-15 missing at TAIL of calendar -> NO TypeError!
+    with db.connect() as conn:
+        conn.execute("DELETE FROM trading_calendar WHERE trade_date = DATE '2026-12-15'")
+    with TestClient(create_app(settings)) as client:
+        r2 = client.get("/api/v1/market-heat/relay?day=2026-12-15")
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["date"] == "2026-12-15"
+        assert b2["calendar_verified"] is False
+        assert b2["promotions"]["one_to_two"]["rate"] is None

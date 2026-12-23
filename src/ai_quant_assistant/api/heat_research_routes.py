@@ -570,25 +570,28 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             raise HTTPException(404, "该日没有本地快照")
 
         if demo:
-            open_days = available
+            open_days, cal_ok = available, True
         else:
-            open_days = load_open_days(
+            open_days, cal_ok = load_open_days_verified(
                 getattr(request.app.state, "database", None),
                 available[0],
                 selected,
             )
+        cal_verified = bool(open_days and cal_ok and selected in open_days)
 
         def prev_trading_day(target: str) -> str | None:
-            if open_days and target in open_days:
-                idx = open_days.index(target)
-                return open_days[idx - 1] if idx > 0 else None
-            return None
+            if not cal_verified or not open_days or target not in open_days:
+                return None
+            idx = open_days.index(target)
+            return open_days[idx - 1] if idx > 0 else None
 
         # Strictly align window to trading calendar dates so missing sessions stay empty!
-        if open_days:
+        if cal_verified and open_days:
             window = [d for d in open_days if d <= selected][-days:]
         else:
             window = [d for d in available if d <= selected][-days:]
+        if selected not in window:
+            window.append(selected)
         loaded: dict[str, dict | None] = {}
 
         def get_day(d: str | None) -> dict | None:
@@ -629,13 +632,24 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             if d == selected:
                 current_result = res
 
+        # Defensive guarantee: never unpack None even if selected fell outside calendar tail!
+        if current_result is None:
+            current_result = compute_relay(selected, None, get_day(selected), None)
+
         note = None
-        if not demo and open_days is None:
-            note = "本地交易日历未覆盖，无法确认相邻上一交易日，晋级率已留空。"
-        elif current_result and current_result.get("conflict_evidence"):
+        if not demo and not cal_verified:
+            note = "本地交易日历缺失或存在断链，无法证明相邻交易日连续性，晋级率已暂停输出。"
+        elif current_result.get("conflict_evidence"):
             note = f"检测到 {len(current_result['conflict_evidence'])} 条跨池冲突证据，受影响档位已暂停输出确定比例。"
-        elif current_result and not current_result["can_compare"]:
+        elif not current_result["can_compare"]:
             note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
-        return dict(demo=demo, dates=available, note=note, history=history, **current_result)
+        return dict(
+            demo=demo,
+            dates=available,
+            calendar_verified=cal_verified,
+            note=note,
+            history=history,
+            **current_result,
+        )
 
     return router

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>情绪周期 · 市场热度 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/market-heat.css?v={{ asset_version }}">
+  <link rel="stylesheet" href="/assets/heat-cycle.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<main class="heat hc" data-demo="{{ '1' if demo else '0' }}" data-day="{{ day or '' }}">
+  <div class="heat-heading">
+    <h1>六阶段情绪周期</h1>
+    <a id="hc-back" href="/market/heat{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">← 返回市场热度</a>
+    <a id="hc-relay-link" href="/market/heat/relay{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">短线接力 →</a>
+    <a id="hc-breadth-link" href="/market/heat/breadth{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">市场广度 →</a>
+    <a id="hc-quality-link" href="/market/heat/quality{% if demo or day %}?{% if demo %}demo=true{% endif %}{% if demo and day %}&amp;{% endif %}{% if day %}day={{ day }}{% endif %}{% endif %}">数据质量 →</a>
+    {% if demo %}<span class="heat-badge">模拟数据</span><a href="/market/heat/cycle{% if day %}?day={{ day }}{% endif %}">返回本地数据</a>{% endif %}
+    <div>
+      <select id="hc-date" aria-label="交易日" hidden></select>
+      <div id="hc-range" class="heat-tabs">
+        <button type="button" data-range="7">近7日</button>
+        <button type="button" data-range="30" aria-pressed="true">近30日</button>
+        <button type="button" data-range="90">近90日</button>
+      </div>
+    </div>
+  </div>
+  <p id="hc-status" role="status"></p>
+  <p id="hc-error" role="alert"></p>
+
+  <section class="zt-box hc-kpis" id="hc-kpis" aria-label="情绪周期状态"></section>
+  <p id="hc-note" class="heat-summary-line" hidden></p>
+
+  <section class="zt-box hc-chart-card">
+    <header>
+      <h2>温度 H 与赚钱效应 S（规则 <span id="hc-ver">cycle-v1</span>）</h2>
+      <span class="heat-muted">切换历史日期同步截断走势与转移矩阵 · Esc 退出</span>
+    </header>
+    <div id="hc-chart" class="workbench-time-chart"></div>
+    <div id="hc-band" class="hc-band" aria-label="近期阶段色带"></div>
+  </section>
+
+  <div class="hc-grid">
+    <section class="zt-box">
+      <header><h2>当日判定依据与输入</h2><span id="hc-day-badge" class="heat-badge"></span></header>
+      <div id="hc-detail" class="hc-detail"></div>
+    </section>
+    <section class="zt-box">
+      <header><h2>同期独立证据（不参与温度加权）</h2><span id="hc-ev-date" class="heat-muted">仅供参考</span></header>
+      <div id="hc-evidence" class="hc-detail"></div>
+    </section>
+  </div>
+
+  <section class="zt-box hc-section">
+    <header><h2>相邻已确认交易日转移频数</h2><span id="hc-trans-meta" class="heat-muted"></span></header>
+    <p id="hc-trans-note" class="heat-note"></p>
+    <div id="hc-matrix" class="heat-scroll"></div>
+  </section>
+
+  <details class="zt-box heat-method hc-section">
+    <summary>规则阈值与确认机制 · cycle-v1（首版待验证参数）</summary>
+    <div id="hc-rules" class="heat-scroll"></div>
+  </details>
+</main>
+{% include "workbench-chart-assets.html" %}
+<script src="/assets/heat-cycle.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

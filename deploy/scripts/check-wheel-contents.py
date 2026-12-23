@@ -4,6 +4,10 @@ from zipfile import ZipFile
 
 gold_library = "ai_quant_assistant/web/static/vendor/lightweight-charts-5.3.0"
 required = {
+    "ai_quant_assistant/research/heat_cycle.py",
+    "ai_quant_assistant/web/templates/heat-cycle.html",
+    "ai_quant_assistant/web/static/heat-cycle.css",
+    "ai_quant_assistant/web/static/heat-cycle.js",
     "ai_quant_assistant/research/heat_breadth.py",
     "ai_quant_assistant/storage/heat_backfill.py",
     "ai_quant_assistant/web/templates/heat-breadth.html",

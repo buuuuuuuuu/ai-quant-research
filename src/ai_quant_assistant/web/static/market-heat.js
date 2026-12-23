@@ -599,9 +599,11 @@
   async function load(day="",key="market") {
     const ticket=++revision;
     detailRevision++;
+    sumRevision++;
     $("error").textContent="";
     $("date").disabled=true;
     $("data").inert=true;
+    clearResearchSummary("读取中…");
     try {
       const result=await request("",day?{day}:{});
       if (ticket!==revision) return;
@@ -629,15 +631,102 @@
       $("date").value=data.meta.date;
       if(!boards().length) mode=mode==="concept"?"industry":"concept";
       summary();map();rank();
+      syncResearchLinks(data.meta.date);
+      loadResearchSummary(data.meta.date);
       await inspect(key);
       loadSentiment();
       loadBoards();
     } catch(e) {
       if(ticket===revision) {
+        sumRevision++;
         $("error").textContent=e.message;
+        clearResearchSummary("不可用（请求失败）");
+        if ($("strip")) $("strip").replaceChildren();
         if(data) $("date").value=data.meta.date;
       }
     } finally { if(ticket===revision) { $("date").disabled=false; $("data").inert=false; $("trend").removeAttribute("aria-busy"); } }
+  }
+
+  function linkWithState(path, day) {
+    const q = new URLSearchParams();
+    if (demo) q.set("demo", "true");
+    if (day) q.set("day", day);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  }
+
+  function syncResearchLinks(day) {
+    const map = [
+      ["card-relay", "/market/heat/relay"],
+      ["card-breadth", "/market/heat/breadth"],
+      ["card-cycle", "/market/heat/cycle"],
+      ["card-quality", "/market/heat/quality"],
+      ["behavior-link", "/market/heat/behavior"],
+      ["study-link", "/research/market-sentiment"],
+      ["sources-link", "/market/heat/sources"],
+    ];
+    for (const [id, path] of map) {
+      if ($(id)) $(id).href = linkWithState(path, day);
+    }
+  }
+
+  function clearResearchSummary(subText) {
+    for (const id of ["sum-relay","sum-breadth","sum-cycle","sum-quality"]) {
+      if ($(id)) $(id).textContent = "—";
+    }
+    for (const id of ["sum-relay-sub","sum-breadth-sub","sum-cycle-sub","sum-quality-sub"]) {
+      if ($(id)) $(id).textContent = subText;
+    }
+  }
+
+  let sumRevision = 0;
+  async function loadResearchSummary(day) {
+    const ticket = ++sumRevision;
+    if (!$("research-strip")) return;
+    clearResearchSummary("读取中…");
+    try {
+      const s = await request("/summary", day ? {day} : {});
+      if (ticket !== sumRevision) return;
+      const r = s.relay || {}, b = s.breadth || {}, c = s.cycle || {}, q = s.quality || {};
+      if (r.status === "unavailable") {
+        $("sum-relay").textContent = "—";
+        $("sum-relay-sub").textContent = `所选日期无数据 · ${r.requested_date || day || "—"}`;
+      } else {
+        $("sum-relay").textContent = r.one_to_two_rate != null ? `一进二 ${r.one_to_two_rate.toFixed(1)}%` : (r.max_height != null ? `最高 ${r.max_height} 板` : "—");
+        const rDate = `实际日期 ${r.date || "—"}`;
+        $("sum-relay-sub").textContent = r.conflicts
+          ? `冲突 ${r.conflicts} 条 · ${rDate}`
+          : (r.one_to_two_den != null ? `${r.one_to_two_num}/${r.one_to_two_den} · ${rDate}` : `待相邻交易日 · ${rDate}`);
+      }
+      if (b.status === "unavailable") {
+        $("sum-breadth").textContent = "—";
+        $("sum-breadth-sub").textContent = `所选日期无数据 · ${b.requested_date || day || "—"}`;
+      } else {
+        $("sum-breadth").textContent = b.ma20_rate != null ? `MA20 ${b.ma20_rate.toFixed(1)}%` : "—";
+        const bDate = `实际日期 ${b.date || "—"}`;
+        $("sum-breadth-sub").textContent = b.ma20_den != null && b.ma20_den > 0
+          ? `${b.ma20_num}/${b.ma20_den} · ${bDate}`
+          : `${b.reason ? "暂不可用" : "待本地 qfq 日线"} · ${bDate}`;
+      }
+      if (c.status === "unavailable") {
+        $("sum-cycle").textContent = "—";
+        $("sum-cycle-sub").textContent = `所选日期无数据 · ${c.requested_date || day || "—"}`;
+      } else {
+        $("sum-cycle").textContent = c.stage || "观察中";
+        const cDate = `实际日期 ${c.date || "—"}`;
+        $("sum-cycle-sub").textContent = c.temp_h != null
+          ? `H=${c.temp_h.toFixed(1)} · ${cDate}`
+          : `${c.calendar_verified ? "预热/缺口" : "日历缺失·暂停"} · ${cDate}`;
+      }
+      $("sum-quality").textContent = q.completeness_rate != null ? `完整率 ${q.completeness_rate.toFixed(1)}%` : "日历未知";
+      const qDate = q.date ? ` · 截至 ${q.date}` : "";
+      $("sum-quality-sub").textContent = q.calendar_known
+        ? `${q.complete_count}/${q.expected_count} · 缺 ${q.missing_count}${qDate}`
+        : `待同步交易日历${qDate}`;
+    } catch {
+      if (ticket !== sumRevision) return;
+      clearResearchSummary("不可用（请求失败）");
+    }
   }
 
   async function members(key=selected, day=current, name=series.name) {
@@ -848,5 +937,6 @@
     };
     status();
   }
-  load();
+  const initialDay = new URLSearchParams(location.search).get("day") || "";
+  load(initialDay);
 })();

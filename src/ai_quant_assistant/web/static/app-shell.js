@@ -180,7 +180,7 @@
   function highlight() {
     const group = path === "/" && location.hash === "#watch" ? "watch"
       : path === "/backtests/factors" ? "lab"
-      : ["/market/heat", "/market/heat/sources", "/market/heat/behavior"].includes(path) ? "heat"
+      : (path === "/market/heat" || path.startsWith("/market/heat/")) ? "heat"
       : path.startsWith("/market/") ? (path === "/market/national-team" ? "national-team" : path === "/market/gold" ? "gold" : "market")
       : path.startsWith("/backtests") ? "backtests"
       : path.startsWith("/data") ? "data"

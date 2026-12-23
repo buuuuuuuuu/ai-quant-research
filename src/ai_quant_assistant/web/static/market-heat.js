@@ -673,14 +673,41 @@
       const s = await request("/summary", day ? {day} : {});
       if (ticket !== sumRevision) return;
       const r = s.relay || {}, b = s.breadth || {}, c = s.cycle || {}, q = s.quality || {};
-      $("sum-relay").textContent = r.one_to_two_rate != null ? `一进二 ${r.one_to_two_rate.toFixed(1)}%` : (r.max_height != null ? `最高 ${r.max_height} 板` : "—");
-      $("sum-relay-sub").textContent = r.conflicts ? `冲突 ${r.conflicts} 条 · 暂停比例` : (r.one_to_two_den != null ? `${r.one_to_two_num}/${r.one_to_two_den} · ${r.date || "—"}` : "待相邻交易日");
-      $("sum-breadth").textContent = b.ma20_rate != null ? `MA20 ${b.ma20_rate.toFixed(1)}%` : "—";
-      $("sum-breadth-sub").textContent = b.ma20_den != null && b.ma20_den > 0 ? `${b.ma20_num}/${b.ma20_den} · 中位 ${b.median_change != null ? b.median_change.toFixed(2) + "%" : "—"}` : "待本地 qfq 日线";
-      $("sum-cycle").textContent = c.stage || "观察中";
-      $("sum-cycle-sub").textContent = c.temp_h != null ? `温度 H=${c.temp_h.toFixed(1)} · ${c.date || "—"}` : (c.calendar_verified ? "预热/缺口" : "日历缺失 · 暂停判定");
+      if (r.status === "unavailable") {
+        $("sum-relay").textContent = "—";
+        $("sum-relay-sub").textContent = `所选日期无数据 · ${r.requested_date || day || "—"}`;
+      } else {
+        $("sum-relay").textContent = r.one_to_two_rate != null ? `一进二 ${r.one_to_two_rate.toFixed(1)}%` : (r.max_height != null ? `最高 ${r.max_height} 板` : "—");
+        const rDate = `实际日期 ${r.date || "—"}`;
+        $("sum-relay-sub").textContent = r.conflicts
+          ? `冲突 ${r.conflicts} 条 · ${rDate}`
+          : (r.one_to_two_den != null ? `${r.one_to_two_num}/${r.one_to_two_den} · ${rDate}` : `待相邻交易日 · ${rDate}`);
+      }
+      if (b.status === "unavailable") {
+        $("sum-breadth").textContent = "—";
+        $("sum-breadth-sub").textContent = `所选日期无数据 · ${b.requested_date || day || "—"}`;
+      } else {
+        $("sum-breadth").textContent = b.ma20_rate != null ? `MA20 ${b.ma20_rate.toFixed(1)}%` : "—";
+        const bDate = `实际日期 ${b.date || "—"}`;
+        $("sum-breadth-sub").textContent = b.ma20_den != null && b.ma20_den > 0
+          ? `${b.ma20_num}/${b.ma20_den} · ${bDate}`
+          : `${b.reason ? "暂不可用" : "待本地 qfq 日线"} · ${bDate}`;
+      }
+      if (c.status === "unavailable") {
+        $("sum-cycle").textContent = "—";
+        $("sum-cycle-sub").textContent = `所选日期无数据 · ${c.requested_date || day || "—"}`;
+      } else {
+        $("sum-cycle").textContent = c.stage || "观察中";
+        const cDate = `实际日期 ${c.date || "—"}`;
+        $("sum-cycle-sub").textContent = c.temp_h != null
+          ? `H=${c.temp_h.toFixed(1)} · ${cDate}`
+          : `${c.calendar_verified ? "预热/缺口" : "日历缺失·暂停"} · ${cDate}`;
+      }
       $("sum-quality").textContent = q.completeness_rate != null ? `完整率 ${q.completeness_rate.toFixed(1)}%` : "日历未知";
-      $("sum-quality-sub").textContent = q.calendar_known ? `${q.complete_count}/${q.expected_count} · 部分 ${q.partial_count} · 缺 ${q.missing_count}` : "待同步交易日历";
+      const qDate = q.date ? ` · 截至 ${q.date}` : "";
+      $("sum-quality-sub").textContent = q.calendar_known
+        ? `${q.complete_count}/${q.expected_count} · 缺 ${q.missing_count}${qDate}`
+        : `待同步交易日历${qDate}`;
     } catch {
       if (ticket !== sumRevision) return;
       for (const id of ["sum-relay-sub","sum-breadth-sub","sum-cycle-sub","sum-quality-sub"]) {

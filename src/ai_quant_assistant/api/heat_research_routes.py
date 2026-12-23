@@ -782,12 +782,20 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         selected = day if day else avail_days[-1]
         if selected not in avail_days:
             raise HTTPException(404, "该日没有本地 qfq 日线")
-        end_idx = avail_days.index(selected)
-        eval_start_idx = max(0, end_idx - days + 1)
-        need_start_idx = max(0, eval_start_idx - 255)
-        window_start = avail_days[need_start_idx]
-        eval_start = avail_days[eval_start_idx]
-        cal_days = load_open_days(db, eval_start, selected)
+        full_cal = load_open_days(db, avail_days[0], selected)
+        if full_cal:
+            cal_days = [d for d in full_cal if d <= selected][-days:]
+            eval_start = cal_days[0]
+            # Look back 255 available sessions before eval_start for MA60/252d high warm-up.
+            prior_avail = [d for d in avail_days if d < eval_start]
+            window_start = prior_avail[-255:][0] if prior_avail else eval_start
+        else:
+            end_idx = avail_days.index(selected)
+            eval_start_idx = max(0, end_idx - days + 1)
+            need_start_idx = max(0, eval_start_idx - 255)
+            window_start = avail_days[need_start_idx]
+            eval_start = avail_days[eval_start_idx]
+            cal_days = None
         with db.connect(read_only=True) as conn:
             history, current = compute_breadth_from_duckdb(
                 conn,

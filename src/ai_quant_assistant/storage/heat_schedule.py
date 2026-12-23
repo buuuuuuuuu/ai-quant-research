@@ -338,23 +338,44 @@ class HeatScheduleStore:
             return dict(task)
 
     def _acquire_exec_fd(self, code: str) -> int | None:
-        """Acquire a non-blocking OS-level exclusive flock fd kept open until worker finishes."""
+        """Acquire a non-blocking OS-level exclusive lock fd kept open until worker finishes.
+
+        Uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows. Refuses lockless execution
+        if neither cross-process locking mechanism is available (P1-5).
+        """
         self.root.mkdir(parents=True, exist_ok=True)
         lock_file = self.root / f".task-{code}.lock"
         fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
         except ImportError:
-            return fd
-        except BlockingIOError:
-            os.close(fd)
-            return None
-        except OSError:
-            os.close(fd)
-            return None
+            fcntl = None
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+                return None
+            except OSError:
+                os.close(fd)
+                return None
+        try:
+            import msvcrt
+        except ImportError:
+            msvcrt = None
+        if msvcrt is not None:
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return fd
+            except OSError:
+                os.close(fd)
+                return None
+        os.close(fd)
+        raise RuntimeError("当前平台不支持跨进程文件锁（缺少 fcntl 和 msvcrt），拒绝无锁运行")
 
     @staticmethod
     def _release_exec_fd(fd: int | None) -> None:
@@ -362,10 +383,24 @@ class HeatScheduleStore:
             return
         try:
             import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except Exception:
-            pass
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        else:
+            try:
+                import msvcrt
+            except ImportError:
+                msvcrt = None
+            if msvcrt is not None:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except Exception:
+                    pass
         try:
             os.close(fd)
         except OSError:
@@ -380,9 +415,11 @@ class HeatScheduleStore:
     ) -> list[dict]:
         """Atomically claim and execute due enabled tasks serially with OS flock & lease protection.
 
-        If a worker exceeds `timeout_seconds`, the OS flock and active-worker entry stay HELD
+        If a worker exceeds `timeout_seconds`, the OS lock and active-worker entry stay HELD
         until the worker actually exits its `finally` block — preventing any second concurrent
         instance of the same task from starting on a subsequent `tick()` (P0-3).
+        A single actual execution records strictly ONE terminal status and increments
+        `attempts_today` strictly ONCE (P1-2).
         """
         self.recover_stale()
         current = now or datetime.now(SHANGHAI)
@@ -423,7 +460,8 @@ class HeatScheduleStore:
 
                 timeout = max(1, int(claimed.get("timeout_seconds") or 300))
                 done = threading.Event()
-                timed_out = threading.Event()
+                finalize_lock = threading.Lock()
+                flag = {"timed_out": False, "finalized": False}
                 outcome_box: dict = {}
 
                 def _worker(
@@ -433,44 +471,52 @@ class HeatScheduleStore:
                     _fd=exec_fd,
                     _wkey=worker_key,
                     _done=done,
-                    _timed_out=timed_out,
+                    _flock=finalize_lock,
+                    _flag=flag,
                     _timeout=timeout,
                     _box=outcome_box,
                 ) -> None:
+                    final_status = "failed"
+                    final_msg = "执行失败"
+                    final_err: str | None = None
                     try:
                         raw = _fn(_today)
-                        status = (raw or {}).get("status", "done")
-                        if status in ("verified", "ok", "complete"):
-                            status = "done"
-                        elif status not in ("done", "partial", "failed", "skipped"):
-                            status = "done"
-                        msg = (raw or {}).get("message") or (raw or {}).get("note") or status
-                        err = (raw or {}).get("error") if status in ("failed", "partial") else None
-                        _box["rec"] = self.record_run(
-                            _code, day=_today, status=status, message=msg, error=err
+                        st = (raw or {}).get("status", "done")
+                        if st in ("verified", "ok", "complete"):
+                            st = "done"
+                        elif st not in ("done", "partial", "failed", "skipped"):
+                            st = "done"
+                        final_status = st
+                        final_msg = (raw or {}).get("message") or (raw or {}).get("note") or st
+                        final_err = (
+                            (raw or {}).get("error") if st in ("failed", "partial") else None
                         )
                     except Exception as exc:
                         logger.exception("Heat schedule task %s failed", _code)
-                        _box["rec"] = self.record_run(
-                            _code,
-                            day=_today,
-                            status="failed",
-                            error=str(exc),
-                            message=f"执行失败：{exc}",
-                        )
+                        final_status = "failed"
+                        final_msg = f"执行失败：{exc}"
+                        final_err = str(exc)
                     finally:
-                        if _timed_out.is_set():
-                            # Worker finally ended after timeout; record final failed status cleanly.
-                            try:
-                                self.record_run(
-                                    _code,
-                                    day=_today,
-                                    status="failed",
-                                    error=f"执行超时（超过 {_timeout} 秒）后已退出",
-                                    message="超时任务已退出，释放执行锁",
-                                )
-                            except Exception:
-                                logger.exception("Failed finalizing timed-out task %s", _code)
+                        with _flock:
+                            if _flag["timed_out"]:
+                                rec_status = "failed"
+                                rec_msg = "超时任务已退出，释放执行锁"
+                                rec_err = f"执行超时（超过 {_timeout} 秒）后已退出"
+                            else:
+                                _flag["finalized"] = True
+                                rec_status = final_status
+                                rec_msg = final_msg
+                                rec_err = final_err
+                        try:
+                            _box["rec"] = self.record_run(
+                                _code,
+                                day=_today,
+                                status=rec_status,
+                                message=rec_msg,
+                                error=rec_err,
+                            )
+                        except Exception:
+                            logger.exception("Failed finalizing task %s", _code)
                         with _ACTIVE_GUARD:
                             _ACTIVE_WORKERS.pop(_wkey, None)
                         self._release_exec_fd(_fd)
@@ -484,7 +530,15 @@ class HeatScheduleStore:
                 if "rec" in outcome_box:
                     results.append(outcome_box["rec"])
             else:
-                timed_out.set()
+                with finalize_lock:
+                    already_finalized = flag["finalized"]
+                    if not already_finalized:
+                        flag["timed_out"] = True
+                if already_finalized:
+                    done.wait(timeout=2.0)
+                    if "rec" in outcome_box:
+                        results.append(outcome_box["rec"])
+                    continue
                 err_msg = f"执行超时（超过 {timeout} 秒），旧任务仍在运行中，已锁定防止并发重入"
                 with self.lock.hold(timeout_seconds=5):
                     state = self._read_raw()

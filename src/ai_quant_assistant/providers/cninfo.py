@@ -101,6 +101,35 @@ class CninfoAnnouncements:
             if response is not None:
                 response.close()
 
+    @staticmethod
+    def _session():
+        # Use a fresh cookie-free session for CNINFO's public endpoints.
+        return requests.Session(
+            impersonate="chrome",
+            headers={"Accept": "application/json", "Referer": BASE + "/"},
+        )
+
+    def _stock_list(self, session):
+        catalog = self._request(session, "GET", "/new/data/szse_stock.json", "股票目录")
+        rows = catalog.get("stockList")
+        if not isinstance(rows, list) or not rows or any(
+            not isinstance(row, dict) or not row.get("code") or not row.get("orgId")
+            for row in rows
+        ):
+            raise AnnouncementResponseError("股票目录", "schema")
+        return rows
+
+    def lookup_org_id(self, symbol: str) -> str:
+        """One directory request only. Never pick an ambiguous company for IRM."""
+        with self._session() as session:
+            rows = self._stock_list(session)
+        matches = [row["orgId"] for row in rows if row["code"] == symbol]
+        if not matches:
+            raise AnnouncementResponseError("股票目录", "symbol")
+        if len(matches) != 1 or type(matches[0]) not in (str, int):
+            raise AnnouncementResponseError("股票目录", "schema")
+        return str(matches[0])
+
     def fetch(self, *, symbol, market, category, start_date, end_date, keyword=""):
         if market != "沪深京" or category not in CATEGORIES or keyword:
             raise ValueError("unsupported announcement query")
@@ -166,21 +195,9 @@ class CninfoAnnouncements:
             raise ValueError("unsupported announcement symbol")
         start = datetime.strptime(start_date, "%Y%m%d").date()
         end = datetime.strptime(end_date, "%Y%m%d").date()
-        # CNINFO currently rejects ordinary requests/curl TLS clients with 403 while
-        # accepting a browser-compatible TLS/HTTP fingerprint from the same host.
-        # Use a fresh cookie-free session; do not import browser profiles or credentials.
-        with requests.Session(
-            impersonate="chrome",
-            headers={"Accept": "application/json", "Referer": BASE + "/"},
-        ) as session:
+        with self._session() as session:
             if self._organizations is None:
-                catalog = self._request(session, "GET", "/new/data/szse_stock.json", "股票目录")
-                rows = catalog.get("stockList")
-                if not isinstance(rows, list) or not rows or any(
-                    not isinstance(row, dict) or not row.get("code") or not row.get("orgId")
-                    for row in rows
-                ):
-                    raise AnnouncementResponseError("股票目录", "schema")
+                rows = self._stock_list(session)
                 self._organizations = {str(row["code"]): str(row["orgId"]) for row in rows}
             if symbol not in self._organizations:
                 raise AnnouncementResponseError("股票目录", "symbol")

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>数据源检查 · 涨停</title>
+  <link rel="stylesheet" href="/assets/workbench.css?v={{ asset_version }}">
+</head>
+<body>
+{% include "app-nav.html" %}
+<link rel="stylesheet" href="/assets/investor-sources.css?v={{ asset_version }}">
+<main class="sources" data-demo="{{ '1' if demo else '0' }}">
+  <a href="/market/heat{% if demo %}?demo=true{% endif %}">← 市场热度中心</a>
+  <header>
+    <div>
+      <h1>数据源检查</h1>
+      <p>查看投资者关注与提问样本。各来源独立检查，时间均为北京时间。</p>
+    </div>
+    {% if demo %}<a href="/market/heat/sources">退出模拟 →</a>
+    {% else %}<button class="primary-button" id="check-all">检查全部来源</button>{% endif %}
+  </header>
+  <div class="source-summary">
+    <strong id="summary" role="status"></strong>
+    {% if demo %}<b>模拟数据 · 未联网</b>
+    {% else %}<span>仅在确认后联网，周末也可检查</span><a href="?demo=true">查看模拟示例 →</a>{% endif %}
+  </div>
+  {% for key, name, scope, note in [
+    ('fans', '东方财富', '粉丝结构', '沪深个股 · 各条历史占比的简单平均。新晋和铁杆是平台标签，无法据此推断股龄或身份。'),
+    ('irm', '深交所互动易', '公司问答', '深市个股 · 直连时取首页最多 20 条提问。接口暂时不可用时，尝试读取东方财富「问董秘」转载的互动易答复。'),
+    ('sse', '上证 e 互动', '近 90 天公司榜', '沪市公司 · 分别汇总首页提问榜和回复榜。两榜的公司可能不同，不能相除计算回复率。')
+  ] %}
+  <section class="zt-box" data-source="{{ key }}" aria-labelledby="name-{{ key }}">
+    <div class="row">
+      <h2 id="name-{{ key }}">{{ name }}</h2>
+      <span>{{ scope }}</span>
+      <strong class="badge">未检查</strong>
+    </div>
+    <p>{{ note }}</p>
+    {% if not demo or key != "sse" %}<div class="row controls">
+      {% if key != 'sse' %}
+      <label for="code-{{ key }}">股票代码</label>
+      <input id="code-{{ key }}" type="text" autocomplete="off" required inputmode="numeric"
+        pattern="{{ '(00|30|60|68)' if key == 'fans' else '(00|30)' }}[0-9]{4}"
+        value="002594" aria-describedby="result-{{ key }}" {% if demo %}disabled{% endif %}>
+      {% endif %}
+      {% if not demo %}<button aria-label="检查{{ name }}">单独检查</button>{% endif %}
+    </div>
+    {% endif %}
+    <div class="result" id="result-{{ key }}" role="status" aria-atomic="true"></div>
+  </section>
+  {% endfor %}
+  <p>仅保存汇总和检查状态，不保存提问正文或用户信息。检查结果不参与市场评分，也不修改收盘快照和定时任务。</p>
+</main>
+<script src="/assets/investor-sources.js?v={{ asset_version }}" defer></script>
+</body>
+</html>

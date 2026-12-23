@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from ai_quant_assistant.providers import market_opinion
+from ai_quant_assistant.providers.investor_sources import Source, validate_code
 from ai_quant_assistant.providers.market_heat import SHANGHAI, FeedError
 from ai_quant_assistant.providers.market_opinion import vote_counts
 from ai_quant_assistant.research.market_attention import calculate_attention
@@ -22,11 +23,18 @@ from ai_quant_assistant.research.market_sentiment import (
     is_statistical_concept,
 )
 from ai_quant_assistant.research.sentiment_study import Dimension, Session, Snapshot, study
+from ai_quant_assistant.storage.investor_sources import InvestorSources
 from ai_quant_assistant.storage.live_opinion import LABELS, LiveOpinionStore
 from ai_quant_assistant.storage.market_heat import SUMMARY, HeatStore
 from ai_quant_assistant.storage.sentiment_study import read_archive
 
 log = logging.getLogger(__name__)
+
+
+class SourceCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+    code: str = ""
 
 
 class Refresh(BaseModel):
@@ -377,6 +385,7 @@ def heat_router(cache, templates, version, actor, store=None):
     router = APIRouter(tags=["market-heat"])
     store = store or HeatStore(cache)
     live = LiveOpinionStore(store)
+    sources = InvestorSources(cache)
     guard = Lock()
     job = {"state": "idle", "message": ""}
 
@@ -391,6 +400,39 @@ def heat_router(cache, templates, version, actor, store=None):
                 "demo": demo,
             },
         )
+
+    @router.get("/market/heat/sources", include_in_schema=False)
+    def source_page(request: Request, demo: bool = False):
+        return templates.TemplateResponse(
+            request=request,
+            name="investor-sources.html",
+            context={"username": actor, "asset_version": version, "demo": demo},
+        )
+
+    def check_code(source, code):
+        try:
+            validate_code(source, code)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.get("/api/v1/market-heat/investor-sources/{source}")
+    def source_record(source: Source, code: str = ""):
+        check_code(source, code)
+        return sources.read(source, code)
+
+    @router.post("/api/v1/market-heat/investor-sources/{source}")
+    def check_source(source: Source, payload: SourceCheck, demo: bool = False):
+        if demo or not payload.confirm:
+            raise HTTPException(400, "请在正式页面确认本次联网检查")
+        check_code(source, payload.code)
+        try:
+            return sources.check(source, payload.code)
+        except FeedError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, "正在检查其他来源，请稍后重试") from exc
+        except OSError as exc:
+            raise HTTPException(503, "本地检查记录无法写入，请检查存储空间和权限") from exc
 
     @router.get("/research/market-sentiment", include_in_schema=False)
     def study_page(request: Request, demo: bool = False):

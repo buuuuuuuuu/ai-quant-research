@@ -241,11 +241,11 @@ def test_archive_row_completeness_and_persisted_backup_tamper(tmp_path, monkeypa
     drill = store.restore_drill(tmp_path / "isolated-restore", backup_id=bkp["backup_id"])
     assert drill["status"] == "verified" and drill["source_kind"] == "persisted_backup"
 
-    # Tamper one byte inside persisted backup -> restore MUST fail!
-    any_pq = next(bkp_dir.rglob("*.parquet"))
-    raw = bytearray(any_pq.read_bytes())
+    # Tamper one byte inside persisted incremental backup object -> restore MUST fail!
+    obj_file = next((bkp_dir.parent / "objects").iterdir())
+    raw = bytearray(obj_file.read_bytes())
     raw[-1] ^= 0xFF
-    any_pq.write_bytes(bytes(raw))
+    obj_file.write_bytes(bytes(raw))
     tampered = store.restore_from_backup(bkp["backup_id"], target_dir=tmp_path / "tampered-restore")
     assert tampered["status"] == "failed" and tampered["mismatches"]
 
@@ -365,9 +365,16 @@ def test_scheduler_concurrency_timeout_recovery_and_channel_switches(tmp_path):
     timeout_res = sched_b.tick(
         now=now,
         is_trading_day=True,
-        handlers={"archive_verify_backup": lambda d: (time.sleep(2.5), {"status": "done"})[1]},
+        handlers={"archive_verify_backup": lambda d: (time.sleep(1.5), {"status": "done"})[1]},
     )
-    assert timeout_res[0]["last_status"] == "failed"
+    assert timeout_res[0]["last_status"] == "running"
+    assert "仍在运行" in (timeout_res[0]["last_error"] or "")
+    for _ in range(40):
+        st = next(t for t in sched_b.list_tasks() if t["code"] == "archive_verify_backup")
+        if st["last_status"] != "running":
+            break
+        time.sleep(0.05)
+    assert st["last_status"] == "failed"
     assert "超时" in timeout_res[0]["last_error"]
 
     # P1-7: live_opinion handler respects per-channel enable switches!
@@ -495,3 +502,126 @@ def test_quality_reads_real_live_opinion_records(tmp_path):
         assert op["due_days"] >= 1
         assert op["complete_days"] == 1
         assert op["partial_days"] == 0
+
+
+def test_schedule_timeout_prevents_concurrent_duplicate_worker(tmp_path):
+    """P0-3: When a task exceeds timeout, immediate second tick MUST NOT start a second worker."""
+    import threading
+    import time
+
+    sched = HeatScheduleStore(tmp_path)
+    sched.update_task(
+        "archive_close", enabled=True, run_time="00:00", timeout_seconds=1, max_retries=3
+    )
+
+    release = threading.Event()
+    started = threading.Event()
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+    calls = 0
+
+    def slow_handler(_day):
+        nonlocal active, max_active, calls
+        with guard:
+            active += 1
+            calls += 1
+            max_active = max(max_active, active)
+        started.set()
+        release.wait(timeout=5.0)
+        with guard:
+            active -= 1
+        return {"status": "done"}
+
+    now = datetime(2026, 12, 10, 16, 0, tzinfo=SHANGHAI)
+    # First tick times out after 1s while slow_handler is still running.
+    res1 = sched.tick(now=now, is_trading_day=True, handlers={"archive_close": slow_handler})
+    assert started.is_set()
+    assert res1 and res1[0]["last_status"] == "running"
+    assert "仍在运行" in (res1[0]["last_error"] or "")
+
+    # Immediate second tick (even from a brand new instance!) MUST NOT launch a second worker!
+    sched2 = HeatScheduleStore(tmp_path)
+    res2 = sched2.tick(now=now, is_trading_day=True, handlers={"archive_close": slow_handler})
+    assert res2 == []
+    assert calls == 1
+    assert max_active == 1
+
+    # Release first worker -> lock releases and task transitions cleanly to failed.
+    release.set()
+    for _ in range(40):
+        st = next(t for t in sched2.list_tasks() if t["code"] == "archive_close")
+        if st["last_status"] != "running":
+            break
+        time.sleep(0.05)
+    st = next(t for t in sched2.list_tasks() if t["code"] == "archive_close")
+    assert st["last_status"] == "failed"
+    assert max_active == 1
+
+
+def test_calendar_null_aux_fields_unverified(tmp_path):
+    """P0-4: 12-11 & 12-15 with NULL previous_open_date and session_no MUST NOT be verified."""
+    from datetime import date
+
+    from ai_quant_assistant.api.heat_research_routes import load_open_days_verified
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO trading_calendar
+               (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', ?, true, NULL, NULL, 'akshare', 'b1')""",
+            [(date(2026, 12, 11),), (date(2026, 12, 15),)],
+        )
+    days, ok = load_open_days_verified(db, "2026-12-11", "2026-12-15")
+    assert days == ["2026-12-11", "2026-12-15"]
+    assert ok is False
+
+
+def test_archive_missing_trade_status_and_source_partial(tmp_path):
+    """P1-1: Missing trade_status MUST become 'unknown' (not 'trading'), and stocks source is partial."""
+    from ai_quant_assistant.research.heat_quality import compute_quality
+
+    store = HeatArchiveStore(tmp_path)
+    snap = _archive_snapshot("2026-12-10", partial=False)
+    first_code = next(iter(snap["stocks"]))
+    del snap["stocks"][first_code]["trade_status"]
+    meta = store.save_close(snap)
+    assert meta["status"] == "partial"
+    assert any("交易状态未知" in f for f in meta["required_missing"])
+    rows = store.read_rows("2026-12-10", channel="close", columns=["code", "trade_status"])
+    r1 = next(r for r in rows if r["code"] == first_code)
+    assert r1["trade_status"] == "unknown"
+
+    q = compute_quality(
+        ["2026-12-10"],
+        {"2026-12-10": meta},
+        now=datetime(2026, 12, 10, 16, 0, tzinfo=SHANGHAI),
+    )
+    stocks_src = next(s for s in q["by_source"] if s["code"] == "stocks")
+    assert stocks_src["partial_days"] == 1
+    assert stocks_src["complete_days"] == 0
+
+
+def test_incremental_backup_reuses_unchanged_objects(tmp_path):
+    """P1-5: Second backup copies ONLY newly added file and reuses unchanged historical objects."""
+    store = HeatArchiveStore(tmp_path)
+    store.save_close(_archive_snapshot("2026-12-10", partial=False))
+    b1 = store.backup_archive()
+    assert b1["status"] == "verified"
+    assert b1["backup_mode"] == "incremental"
+    assert b1["copied_files"] == 1 and b1["reused_files"] == 0
+
+    store.save_close(_archive_snapshot("2026-12-11", partial=False))
+    b2 = store.backup_archive()
+    assert b2["status"] == "verified"
+    assert b2["base_backup_id"] == b1["backup_id"]
+    assert b2["copied_files"] == 1 and b2["reused_files"] == 1
+
+    # Restoring from b2 reconstructs BOTH files cleanly.
+    drill = store.restore_from_backup(b2["backup_id"], target_dir=tmp_path / "restore-b2")
+    assert drill["status"] == "verified" and drill["verified_files"] == 2

@@ -59,10 +59,14 @@
       </header>
       <div id="hb-plan" class="hb-plan-body"></div>
       {% if not demo %}
-      <div class="hb-plan-actions">
+      <div class="hb-plan-actions" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
         <label>每批 <input type="number" id="hb-batch-size" min="10" max="200" step="10" value="50"> 只</label>
-        <button type="button" id="hb-backfill-btn">确认分批补齐计划</button>
+        <label><input type="checkbox" id="hb-allow-net"> 允许联网同步</label>
+        <button type="button" id="hb-backfill-btn">确认补齐计划</button>
+        <button type="button" id="hb-backfill-run">执行下一批</button>
+        <button type="button" id="hb-backfill-retry" hidden>仅重试失败</button>
       </div>
+      <p id="hb-backfill-progress" class="heat-note"></p>
       <p id="hb-backfill-msg" role="status" class="heat-note"></p>
       {% endif %}
     </section>

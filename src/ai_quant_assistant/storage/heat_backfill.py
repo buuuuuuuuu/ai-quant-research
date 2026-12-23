@@ -87,6 +87,7 @@ class HeatBackfillStore:
             completed_count=done,
             pending_count=pending,
             failed_count=failed,
+            failed_symbols=sorted((state.get("failed_symbols") or {}).keys())[:50],
             remaining_batches=(pending + batch_size - 1) // batch_size if pending > 0 else 0,
             completed_batches=len(state.get("batches") or []),
             last_batch=(state.get("batches") or [])[-1] if state.get("batches") else None,
@@ -132,8 +133,14 @@ class HeatBackfillStore:
         *,
         executor: BatchExecutor,
         max_batches: int = 1,
+        retry_only: bool = False,
     ) -> dict[str, Any]:
-        """Execute up to `max_batches` bounded incremental batches, persisting after each."""
+        """Execute up to `max_batches` bounded incremental batches, persisting after each.
+
+        Failed symbols ALWAYS remain in `failed_symbols` AND stay eligible in `pending_symbols`
+        (prioritized at the front) until retried successfully. `status` is NEVER `complete`
+        while any symbol remains in `failed_symbols` or `pending_symbols` (P0-2).
+        """
         if max_batches < 1 or max_batches > 10:
             raise ValueError("单次执行批次数必须在 1 到 10 之间")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -145,7 +152,12 @@ class HeatBackfillStore:
             if not state.get("confirmed"):
                 raise ValueError("补齐计划尚未确认，请先确认计划")
             pending: list[str] = list(state.get("pending_symbols") or [])
-            if not pending:
+            completed: list[str] = list(state.get("completed_symbols") or [])
+            completed_set = set(completed)
+            failed: dict[str, str] = dict(state.get("failed_symbols") or {})
+            batches: list[dict[str, Any]] = list(state.get("batches") or [])
+
+            if not pending and not failed:
                 state["status"] = "complete"
                 self._write_unlocked(state)
                 return self._public_view(state)
@@ -153,15 +165,24 @@ class HeatBackfillStore:
             batch_size = max(1, int(state.get("batch_size") or 50))
             start_date = str(state.get("start_date") or "")
             end_date = str(state.get("end_date") or "")
-            completed: list[str] = list(state.get("completed_symbols") or [])
-            failed: dict[str, str] = dict(state.get("failed_symbols") or {})
-            batches: list[dict[str, Any]] = list(state.get("batches") or [])
 
             for _ in range(max_batches):
-                if not pending:
-                    break
-                chunk = pending[:batch_size]
-                rest = pending[batch_size:]
+                if retry_only:
+                    if not failed:
+                        break
+                    chunk = list(failed.keys())[:batch_size]
+                    chunk_set = set(chunk)
+                    rest = [s for s in pending if s not in chunk_set]
+                else:
+                    if not pending and not failed:
+                        break
+                    if not pending and failed:
+                        chunk = list(failed.keys())[:batch_size]
+                        rest = []
+                    else:
+                        chunk = pending[:batch_size]
+                        rest = pending[batch_size:]
+
                 batch_no = len(batches) + 1
                 started_at = _now_iso()
                 state["status"] = "running"
@@ -173,16 +194,27 @@ class HeatBackfillStore:
                         batch_failed: dict[str, str] = {}
                     else:
                         rows_written = int((outcome or {}).get("rows_written") or 0)
-                        batch_failed = dict((outcome or {}).get("failed") or {})
+                        batch_failed = {
+                            str(k): str(v) for k, v in ((outcome or {}).get("failed") or {}).items()
+                        }
                     succeeded = [s for s in chunk if s not in batch_failed]
-                    completed.extend(succeeded)
+                    for sym in succeeded:
+                        failed.pop(sym, None)
+                        if sym not in completed_set:
+                            completed.append(sym)
+                            completed_set.add(sym)
                     for sym, err in batch_failed.items():
-                        failed[sym] = str(err)
-                    pending = rest
+                        failed[sym] = err
+                    # Keep failed symbols at the front of pending so the next run retries ONLY them!
+                    failed_list = list(batch_failed.keys())
+                    rest_dedup = [s for s in rest if s not in batch_failed]
+                    pending = failed_list + rest_dedup
+
                     b_status = "partial" if batch_failed else "ok"
                     batches.append(
                         dict(
                             batch_no=batch_no,
+                            retry_only=retry_only,
                             symbols_count=len(chunk),
                             succeeded_count=len(succeeded),
                             failed_count=len(batch_failed),
@@ -195,10 +227,13 @@ class HeatBackfillStore:
                         )
                     )
                 except Exception as exc:
-                    # Keep chunk in pending so the next run can retry cleanly!
+                    # Keep chunk in pending and failed so retries target it cleanly.
+                    for sym in chunk:
+                        failed[sym] = str(exc)
                     batches.append(
                         dict(
                             batch_no=batch_no,
+                            retry_only=retry_only,
                             symbols_count=len(chunk),
                             succeeded_count=0,
                             failed_count=len(chunk),
@@ -221,12 +256,54 @@ class HeatBackfillStore:
                 state["completed_symbols"] = completed
                 state["failed_symbols"] = failed
                 state["batches"] = batches
-                if pending:
-                    state["status"] = "partial"
-                elif failed:
-                    state["status"] = "partial"
+                if failed or pending:
+                    state["status"] = "partial" if (completed or not failed) else "failed"
                 else:
                     state["status"] = "complete"
                 self._write_unlocked(state)
 
             return self._public_view(state)
+
+
+def build_market_sync_executor(database, *, provider_factory=None) -> BatchExecutor:
+    """Wrap the repository's existing `MarketDataSyncService` as a bounded batch executor."""
+    from datetime import date as _date
+
+    from ai_quant_assistant.domain.models import DataSyncSpec
+    from ai_quant_assistant.storage.sync_service import MarketDataSyncService
+
+    def _run_batch(symbols: list[str], start_date: str, end_date: str) -> dict[str, Any]:
+        if provider_factory is not None:
+            provider = provider_factory()
+        else:
+            from ai_quant_assistant.providers.akshare_provider import AkShareProvider
+
+            provider = AkShareProvider()
+        svc = MarketDataSyncService(
+            database=database,
+            layout=database.layout,
+            provider=provider,
+        )
+        sd = _date.fromisoformat(start_date)
+        ed = _date.fromisoformat(end_date)
+        spec = DataSyncSpec(
+            start_date=sd,
+            end_date=ed,
+            symbols=tuple(symbols),
+            adjustments=("qfq",),
+            resume=True,
+        )
+        res = svc.run(spec)
+        errs = list(res.get("errors") or [])
+        failed: dict[str, str] = {}
+        for e in errs:
+            if isinstance(e, dict) and e.get("symbol"):
+                failed[str(e["symbol"])] = str(e.get("error") or e.get("message") or e)
+            elif isinstance(e, str):
+                for s in symbols:
+                    if s in e:
+                        failed[s] = e
+        rows_written = int(res.get("published_rows") or res.get("row_count") or 0)
+        return {"rows_written": rows_written, "failed": failed}
+
+    return _run_batch

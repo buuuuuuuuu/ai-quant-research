@@ -118,11 +118,22 @@
       <p><strong>覆盖进度</strong>：${esc(plan.available_days ?? "—")} / ${esc(plan.target_days ?? 252)} 天 · 证券 ${esc(plan.security_count ?? "—")} 只${plan.earliest_date ? `（${esc(plan.earliest_date)} ~ ${esc(plan.latest_date)}）` : ""}</p>
       <p><strong>预计规模</strong>：${plan.estimated_rows != null ? `约 ${plan.estimated_rows.toLocaleString("zh-CN")} 行 · ${plan.estimated_disk_mb ?? "—"} MB · ${plan.estimated_batches ?? "—"} 批（峰值内存约 ${plan.estimated_peak_ram_mb ?? 256} MB）` : "—"}</p>
       <p><strong>说明</strong>：${esc(plan.note || "补齐历史日线需明确确认后按批次增量执行，本页绝不自动下载。")}</p>`;
+    const st = d.backfill_state;
+    if ($("backfill-progress") && st) {
+      const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", partial:"部分完成/待重试", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
+      $("backfill-progress").textContent = st.status === "idle"
+        ? "断点状态：未确认补齐计划。"
+        : `断点状态：${label} · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只 · 剩余 ${st.remaining_batches ?? 0} 批`;
+    }
+    if ($("backfill-retry") && st) {
+      $("backfill-retry").hidden = !(st.failed_count > 0);
+    }
   }
 
   function renderSamples(d) {
     for (const b of $("sfilter").children) b.setAttribute("aria-pressed", String(b.dataset.sf === sampleFilter));
-    $("scope").textContent = `${d.scope_note || ""} · 复权口径：${d.price_basis || "qfq"} · 目标 ${d.target_count ?? 0} 只`;
+    const indCov = d.industry_breadth?.coverage != null ? ` · 历史行业覆盖 ${d.industry_breadth.coverage.toFixed(1)}%` : "";
+    $("scope").textContent = `${d.scope_note || ""} · 复权口径：${d.price_basis || "qfq"} · 目标 ${d.target_count ?? 0} 只${indCov}`;
     let rows = d.samples || [];
     if (sampleFilter === "excluded") rows = rows.filter(r => !r.included);
     else if (sampleFilter === "high252") rows = rows.filter(r => r.is_high252 === true);
@@ -136,7 +147,7 @@
     $("samples").innerHTML = `<table><thead><tr><th>股票</th><th>行业</th><th>涨跌</th><th>MA20</th><th>MA60</th><th>252高 / 60低</th><th>纳入 / 排除原因</th></tr></thead><tbody>` +
       vis.map(r => `<tr>
         <td>${esc(r.name)} <small class="heat-muted">${esc(r.code)}</small>${r.is_st?" ST":""}</td>
-        <td>${esc(r.industry || "—")}${r.industry_source && r.industry_source.includes("快照") ? ' <small class="heat-muted">快照</small>' : ""}</td>
+        <td>${esc(r.industry || "—")}${r.industry_in_history === false && r.industry ? ' <small class="heat-muted">参考</small>' : ""}</td>
         <td class="${tone(r.change)}">${pct(r.change)}</td>
         <td>${r.above_ma20 == null ? "—" : (r.above_ma20 ? "站上" : "未站上")}</td>
         <td>${r.above_ma60 == null ? "—" : (r.above_ma60 ? "站上" : "未站上")}</td>
@@ -211,20 +222,50 @@
     else indShown += IND_PAGE;
     renderIndustries(payload);
   };
-  if (!demo && $("backfill-btn")) {
-    $("backfill-btn").onclick = async () => {
-      const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
-      if (!confirm(`确认生成每批 ${size} 只的历史前复权日线补齐计划？不会立即发起联网下载。`)) return;
-      try {
-        const res = await api("/api/v1/market-heat/breadth/backfill", {}, {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({confirm: true, batch_size: size}),
-        });
-        $("backfill-msg").textContent = res.message || "已确认计划";
-      } catch (e) {
-        $("error").textContent = e.message;
+  async function callBackfill(body, confirmText) {
+    if (!confirm(confirmText)) return;
+    $("error").textContent = "";
+    try {
+      const res = await api("/api/v1/market-heat/breadth/backfill", {}, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      $("backfill-msg").textContent = res.message || "已更新补齐状态";
+      if (payload && res.state) {
+        payload.backfill_state = res.state;
+        renderPlan(payload);
       }
+    } catch (e) {
+      $("error").textContent = e.message;
+    }
+  }
+  if (!demo && $("backfill-btn")) {
+    $("backfill-btn").onclick = () => {
+      const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
+      callBackfill({confirm: true, batch_size: size}, `确认生成每批 ${size} 只的历史前复权日线补齐计划？不会立即发起联网下载。`);
+    };
+  }
+  if (!demo && $("backfill-run")) {
+    $("backfill-run").onclick = () => {
+      const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
+      const allowNet = Boolean($("allow-net")?.checked);
+      if (!allowNet) {
+        $("error").textContent = "请先勾选「允许联网同步」并确认后再执行下载。";
+        return;
+      }
+      callBackfill({confirm: true, batch_size: size, execute: true, allow_network: true, max_batches: 1}, `确认联网执行下一批（最多 ${size} 只）历史前复权日线同步？`);
+    };
+  }
+  if (!demo && $("backfill-retry")) {
+    $("backfill-retry").onclick = () => {
+      const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
+      const allowNet = Boolean($("allow-net")?.checked);
+      if (!allowNet) {
+        $("error").textContent = "请先勾选「允许联网同步」并确认后再重试失败股票。";
+        return;
+      }
+      callBackfill({confirm: true, batch_size: size, execute: true, allow_network: true, retry_only: true, max_batches: 1}, "确认仅重试失败股票？");
     };
   }
   load(root.dataset.day || "");

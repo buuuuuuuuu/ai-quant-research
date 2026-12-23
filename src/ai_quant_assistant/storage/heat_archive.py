@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 from datetime import date, datetime
 from pathlib import Path
@@ -381,7 +382,8 @@ class HeatArchiveStore:
                 turnover = s.get("turnover")
                 name = s.get("name")
                 industry = s.get("industry") or None
-                trade_status = s.get("trade_status", "trading")
+                raw_ts = s.get("trade_status")
+                trade_status = str(raw_ts).strip() if raw_ts not in (None, "") else "unknown"
                 is_st = bool(s.get("is_st", "ST" in str(name or "").upper()))
                 in_universe = True
             else:
@@ -623,7 +625,11 @@ class HeatArchiveStore:
         )
 
     def backup_archive(self, backup_root: Path | None = None) -> dict:
-        """Create a verified, checksum-locked backup snapshot of all archive directories."""
+        """Create a true content-addressed incremental backup of all archive directories (P1-5).
+
+        Unchanged files (matching SHA-256 already present and valid under `backup_root/objects/`)
+        are reused by reference without copying bytes again.
+        """
         source_manifest = self.archive_manifest()
         if source_manifest["errors"]:
             return dict(
@@ -632,6 +638,9 @@ class HeatArchiveStore:
                 backup_path=None,
                 checked_files=source_manifest["file_count"],
                 verified_files=0,
+                copied_files=0,
+                reused_files=0,
+                copied_bytes=0,
                 total_bytes=source_manifest["total_bytes"],
                 errors=source_manifest["errors"],
                 created_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
@@ -644,36 +653,99 @@ class HeatArchiveStore:
                 backup_path=None,
                 checked_files=0,
                 verified_files=0,
+                copied_files=0,
+                reused_files=0,
+                copied_bytes=0,
                 total_bytes=0,
                 errors=[],
                 created_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
                 note="归档为空，未生成空备份。",
             )
-        root = Path(backup_root) if backup_root else (self.cache.parent / "heat-archive-backups")
-        root.mkdir(parents=True, exist_ok=True)
+        root = Path(backup_root) if backup_root else self.default_backup_root()
+        objects_dir = root / "objects"
+        objects_dir.mkdir(parents=True, exist_ok=True)
+        prev_backups = self.list_backups(root)
+        base_backup_id = prev_backups[0]["backup_id"] if prev_backups else None
+
         stamp = datetime.now(SHANGHAI).strftime("%Y%m%dT%H%M%S")
         backup_id = f"heat-archive-{stamp}"
         staging = root / f".{backup_id}.staging"
         final_dir = root / backup_id
         if staging.exists():
             shutil.rmtree(staging)
+        staging.mkdir(parents=True, exist_ok=True)
         try:
-            drill = self._verify_copy(source_manifest, staging)
-            if drill["status"] != "verified":
+            copied_files = 0
+            reused_files = 0
+            copied_bytes = 0
+            verified = 0
+            mismatches: list[str] = []
+            errors: list[dict] = []
+            manifest_files: list[dict] = []
+
+            for item in source_manifest["files"]:
+                rel = item["path"]
+                digest = item["sha256"]
+                src = self.cache / rel
+                obj = objects_dir / digest
+                entry = dict(item)
+                try:
+                    if not src.is_file():
+                        raise FileNotFoundError("源文件缺失")
+                    if obj.is_file() and sha256_file(obj) == digest:
+                        entry["storage"] = "reused"
+                        reused_files += 1
+                    else:
+                        tmp_obj = objects_dir / f".{digest}.{os.getpid()}.tmp"
+                        shutil.copy2(src, tmp_obj)
+                        dst_rows = pq.read_metadata(tmp_obj).num_rows
+                        dst_hash = sha256_file(tmp_obj)
+                        if dst_rows != item["rows"] or dst_hash != digest:
+                            tmp_obj.unlink(missing_ok=True)
+                            mismatches.append(rel)
+                            manifest_files.append(entry)
+                            continue
+                        tmp_obj.replace(obj)
+                        entry["storage"] = "copied"
+                        copied_files += 1
+                        copied_bytes += int(item.get("bytes") or obj.stat().st_size)
+                    verified += 1
+                    manifest_files.append(entry)
+                except Exception as exc:
+                    mismatches.append(rel)
+                    errors.append(dict(path=rel, reason=str(exc)))
+                    manifest_files.append(entry)
+
+            if mismatches or errors:
                 shutil.rmtree(staging, ignore_errors=True)
                 return dict(
                     status="failed",
                     backup_id=backup_id,
                     backup_path=None,
-                    checked_files=drill["checked_files"],
-                    verified_files=drill["verified_files"],
-                    total_bytes=drill["total_bytes"],
-                    mismatches=drill["mismatches"],
+                    base_backup_id=base_backup_id,
+                    checked_files=len(source_manifest["files"]),
+                    verified_files=verified,
+                    copied_files=copied_files,
+                    reused_files=reused_files,
+                    copied_bytes=copied_bytes,
+                    total_bytes=source_manifest["total_bytes"],
+                    mismatches=mismatches,
+                    errors=errors,
                     created_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-                    note="备份副本校验未通过，已清理临时目录。",
+                    note="增量备份校验未通过，已清理临时目录。",
                 )
+
+            manifest = dict(
+                source_manifest,
+                backup_mode="incremental",
+                base_backup_id=base_backup_id,
+                copied_files=copied_files,
+                reused_files=reused_files,
+                copied_bytes=copied_bytes,
+                files=manifest_files,
+            )
             (staging / "manifest.json").write_text(
-                json.dumps(source_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             if final_dir.exists():
                 backup_id = f"{backup_id}-{datetime.now(SHANGHAI).strftime('%f')}"
@@ -683,12 +755,20 @@ class HeatArchiveStore:
                 status="verified",
                 backup_id=backup_id,
                 backup_path=str(final_dir),
-                checked_files=drill["checked_files"],
-                verified_files=drill["verified_files"],
-                total_bytes=drill["total_bytes"],
+                backup_mode="incremental",
+                base_backup_id=base_backup_id,
+                checked_files=len(manifest_files),
+                verified_files=verified,
+                copied_files=copied_files,
+                reused_files=reused_files,
+                copied_bytes=copied_bytes,
+                total_bytes=source_manifest["total_bytes"],
                 mismatches=[],
                 created_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-                note="归档增量备份已创建并通过行数与 SHA-256 校验。",
+                note=(
+                    f"增量备份已完成：新增复制 {copied_files} 个（{copied_bytes / 1024:.1f} KB），"
+                    f"复用历史未变更 {reused_files} 个文件。"
+                ),
             )
         except Exception as exc:
             shutil.rmtree(staging, ignore_errors=True)
@@ -698,6 +778,9 @@ class HeatArchiveStore:
                 backup_path=None,
                 checked_files=source_manifest["file_count"],
                 verified_files=0,
+                copied_files=0,
+                reused_files=0,
+                copied_bytes=0,
                 total_bytes=source_manifest["total_bytes"],
                 errors=[str(exc)],
                 created_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"),
@@ -810,7 +893,7 @@ class HeatArchiveStore:
             return []
         found = []
         for d in sorted(root.iterdir(), reverse=True):
-            if not d.is_dir() or d.name.startswith("."):
+            if not d.is_dir() or d.name.startswith(".") or d.name == "objects":
                 continue
             manifest_path = d / "manifest.json"
             if not manifest_path.is_file():
@@ -821,6 +904,11 @@ class HeatArchiveStore:
                     dict(
                         backup_id=d.name,
                         path=str(d),
+                        backup_mode=manifest.get("backup_mode", "full"),
+                        base_backup_id=manifest.get("base_backup_id"),
+                        copied_files=manifest.get("copied_files"),
+                        reused_files=manifest.get("reused_files"),
+                        copied_bytes=manifest.get("copied_bytes"),
                         generated_at=manifest.get("generated_at"),
                         file_count=manifest.get("file_count", 0),
                         total_bytes=manifest.get("total_bytes", 0),
@@ -922,9 +1010,19 @@ class HeatArchiveStore:
             )
 
         def _run(dest: Path) -> dict:
-            res = self._verify_copy_from(backup_dir, manifest, dest)
+            res = self._verify_copy_from(
+                backup_dir,
+                manifest,
+                dest,
+                objects_dir=(root / "objects")
+                if manifest.get("backup_mode") == "incremental"
+                else None,
+            )
             res["backup_id"] = backup_id
             res["source_kind"] = "persisted_backup"
+            res["backup_mode"] = manifest.get("backup_mode", "full")
+            res["copied_files"] = manifest.get("copied_files")
+            res["reused_files"] = manifest.get("reused_files")
             if res["status"] == "verified":
                 res["note"] = f"已从持久化备份 {backup_id} 隔离恢复并完成行数与 SHA-256 校验。"
             else:
@@ -987,13 +1085,23 @@ class HeatArchiveStore:
     def _verify_copy(self, source_manifest: dict, dest: Path) -> dict:
         return self._verify_copy_from(self.cache, source_manifest, dest)
 
-    def _verify_copy_from(self, src_root: Path, source_manifest: dict, dest: Path) -> dict:
+    def _verify_copy_from(
+        self,
+        src_root: Path,
+        source_manifest: dict,
+        dest: Path,
+        *,
+        objects_dir: Path | None = None,
+    ) -> dict:
         dest.mkdir(parents=True, exist_ok=True)
         mismatches = []
         errors = []
         verified = 0
         for item in source_manifest["files"]:
-            src = src_root / item["path"]
+            if objects_dir is not None:
+                src = objects_dir / item["sha256"]
+            else:
+                src = src_root / item["path"]
             dst = dest / item["path"]
             try:
                 if not src.is_file():

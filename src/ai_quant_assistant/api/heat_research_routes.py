@@ -69,9 +69,13 @@ def load_open_days_verified(
         dstr = tdate.isoformat()
         if idx > 0:
             prev_tdate, _, prev_sess = rows[idx - 1]
-            if prev_open is not None and prev_open != prev_tdate:
+            prev_ok = prev_open is not None and prev_open == prev_tdate
+            sess_ok = sess_no is not None and prev_sess is not None and sess_no == prev_sess + 1
+            if not (prev_ok or sess_ok):
                 contiguous = False
-            if sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
+            elif prev_open is not None and prev_open != prev_tdate:
+                contiguous = False
+            elif sess_no is not None and prev_sess is not None and sess_no != prev_sess + 1:
                 contiguous = False
         days.append(dstr)
     return days, contiguous
@@ -943,12 +947,17 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if not (10 <= batch_size <= 200):
             raise HTTPException(422, "每批数量必须在 10 到 200 之间")
         execute = bool(body.get("execute") is True)
+        allow_network = bool(body.get("allow_network") is True)
+        retry_only = bool(body.get("retry_only") is True)
         max_batches = int(body.get("max_batches") or 1)
         if not (1 <= max_batches <= 10):
             raise HTTPException(422, "单次执行批次数必须在 1 到 10 之间")
 
         from ai_quant_assistant.research.heat_breadth import build_backfill_plan
-        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+        from ai_quant_assistant.storage.heat_backfill import (
+            HeatBackfillStore,
+            build_market_sync_executor,
+        )
 
         bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
         db = getattr(request.app.state, "database", None)
@@ -991,23 +1000,32 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     batch_size=batch_size,
                 )
             executor = getattr(request.app.state, "breadth_backfill_executor", None)
+            if executor is None and allow_network and db is not None:
+                executor = build_market_sync_executor(db)
             if executor is None:
                 return dict(
-                    status="needs_executor",
+                    status="needs_confirmation",
                     message=(
-                        "已保存确认后的分批补齐断点，但当前进程未注入日线同步执行器，未发起联网下载。"
-                        "请在「工作台 · 数据同步」或配置同步执行器后分批执行。"
+                        "已保存确认后的分批补齐断点，未发起联网下载。"
+                        "如需执行真实日线同步，请在页面明确勾选并确认允许联网。"
                     ),
                     plan=plan,
                     state=bf_store.read(),
                 )
             try:
-                state = bf_store.run_next_batch(executor=executor, max_batches=max_batches)
+                state = bf_store.run_next_batch(
+                    executor=executor,
+                    max_batches=max_batches,
+                    retry_only=retry_only,
+                )
             except RuntimeError as exc:
                 raise HTTPException(409, str(exc)) from exc
             return dict(
                 status=state["status"],
-                message=f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），剩余 {state['pending_count']} 只。",
+                message=(
+                    f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
+                    f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只。"
+                ),
                 plan=plan,
                 state=state,
             )

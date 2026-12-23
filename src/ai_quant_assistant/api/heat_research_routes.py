@@ -921,6 +921,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 relay_note="暂无收盘快照",
                 breadth_note="暂无本地日线覆盖",
                 opinion_note="独立舆情不参与温度 H 加权",
+                one_to_two_rate=None,
+                ma20_rate=None,
             )
         if demo:
             return dict(
@@ -928,6 +930,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 relay_note=f"{target_day}（模拟）独立展示，不参与温度 H 加权。",
                 breadth_note=f"{target_day}（模拟）独立展示，不参与温度 H 加权。",
                 opinion_note=f"{target_day}（模拟）独立舆情仅作同期参考，不参与温度 H 加权。",
+                one_to_two_rate=None,
+                ma20_rate=None,
             )
         relay_note = f"{target_day} 暂无接力快照"
         if target_day in store.dates() or target_day in store.archive.dates("close"):
@@ -942,10 +946,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                             [target_day],
                         ).fetchone()[0]
                     )
-                if cnt > 0:
-                    breadth_note = (
-                        f"{target_day} 本地 qfq 日线已覆盖 {cnt} 条记录，可在「市场广度」查看。"
-                    )
+                    if cnt > 0:
+                        breadth_note = (
+                            f"{target_day} 本地 qfq 日线已覆盖 {cnt} 条记录，可在「市场广度」查看。"
+                        )
             except Exception:
                 pass
         opinion_note = f"{target_day} 独立舆情不参与温度 H 加权。"
@@ -956,6 +960,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             relay_note=relay_note,
             breadth_note=breadth_note,
             opinion_note=opinion_note,
+            one_to_two_rate=None,
+            ma20_rate=None,
         )
 
     @router.get("/market/heat/cycle", include_in_schema=False)
@@ -1002,9 +1008,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             )
         end = day if day else sent_dates[-1]
         eligible_sent = [d for d in sent_dates if d <= end]
-        open_days = load_open_days(db, sent_dates[0], end)
+        open_days, chain_ok = load_open_days_verified(db, sent_dates[0], end)
         cal_verified = bool(
             open_days
+            and chain_ok
             and open_days[0] <= sent_dates[0]
             and end in open_days
             and set(eligible_sent).issubset(set(open_days))
@@ -1016,7 +1023,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         note = (
             f"规则 {res['rule_version']}（首版待验证参数）。温度 H 为近 3 个连续交易日 S 均值，动量 D = H(T) − H(T−3)。"
             if cal_verified
-            else "本地交易日历缺失或不完整，无法证明相邻交易日连续性，已暂停阶段判断（不压缩缺失日）。"
+            else "本地交易日历缺失或不完整（含内部交易日断链），无法证明相邻交易日连续性，已暂停阶段判断（不压缩缺失日）。"
         )
         return dict(
             demo=False,

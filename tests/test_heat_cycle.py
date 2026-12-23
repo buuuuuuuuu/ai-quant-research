@@ -126,3 +126,29 @@ def test_cycle_api_demo_covers_all_six_stages_and_auth(tmp_path, monkeypatch):
         assert c.get("/market/heat/cycle", follow_redirects=False).status_code == 303
         assert c.get("/api/v1/market-heat/cycle").status_code == 401
         assert c.get("/api/v1/market-heat/summary").status_code == 401
+
+
+def test_trading_calendar_internal_gap_detected(tmp_path):
+    from datetime import date
+
+    from ai_quant_assistant.api.heat_research_routes import load_open_days_verified
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        # Session 1 -> Session 3 (missing session 2!)
+        conn.executemany(
+            """INSERT INTO trading_calendar
+               (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+            [
+                (date(2026, 12, 1), date(2026, 11, 30), 1),
+                (date(2026, 12, 3), date(2026, 12, 2), 3),
+            ],
+        )
+    days, ok = load_open_days_verified(db, "2026-12-01", "2026-12-03")
+    assert days == ["2026-12-01", "2026-12-03"]
+    assert ok is False

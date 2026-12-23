@@ -878,20 +878,18 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         selected = day if day else avail_days[-1]
         if selected not in avail_days:
             raise HTTPException(404, "该日没有本地 qfq 日线")
-        full_cal = load_open_days(db, avail_days[0], selected)
-        if full_cal:
+        full_cal, cal_ok = load_open_days_verified(db, avail_days[0], selected)
+        cal_verified = bool(full_cal and cal_ok and selected in full_cal)
+        if cal_verified and full_cal:
             cal_days = [d for d in full_cal if d <= selected][-days:]
             eval_start = cal_days[0]
-            # Look back 255 available sessions before eval_start for MA60/252d high warm-up.
-            prior_avail = [d for d in avail_days if d < eval_start]
-            window_start = prior_avail[-255:][0] if prior_avail else eval_start
+            # Look back 255 calendar open sessions before eval_start for MA60/252d high warm-up.
+            prior_cal = [d for d in full_cal if d < eval_start]
+            window_start = prior_cal[-255:][0] if prior_cal else eval_start
         else:
-            end_idx = avail_days.index(selected)
-            eval_start_idx = max(0, end_idx - days + 1)
-            need_start_idx = max(0, eval_start_idx - 255)
-            window_start = avail_days[need_start_idx]
-            eval_start = avail_days[eval_start_idx]
-            cal_days = None
+            eval_start = selected
+            window_start = selected
+            cal_days = [d for d in (full_cal or []) if d <= selected][-days:] or [selected]
         with db.connect(read_only=True) as conn:
             history, current = compute_breadth_from_duckdb(
                 conn,
@@ -899,9 +897,14 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 window_start,
                 eval_start,
                 calendar_days=cal_days,
+                calendar_verified=cal_verified,
                 include_samples=True,
             )
-        missing_cal = len([d for d in cal_days if d not in set(avail_days)]) if cal_days else None
+        missing_cal = (
+            len([d for d in cal_days if d not in set(avail_days)])
+            if (cal_verified and cal_days)
+            else None
+        )
         plan = build_backfill_plan(
             price_basis="qfq",
             source="本地 published_daily_bar JOIN security_master",
@@ -911,15 +914,31 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             latest_date=avail_days[-1],
             missing_calendar_days=missing_cal,
         )
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        backfill_state = HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+        if not cal_verified:
+            note = "本地交易日历缺失、存在断链或缺少所选交易日，MA20/MA60/新高/新低及涨跌对比已暂停输出。"
+        else:
+            note = (
+                f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
+                + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else "")
+            )
         return dict(
             demo=False,
             dates=avail_days[-180:],
-            note=f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
-            + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else ""),
+            note=note,
             backfill_plan=plan,
+            backfill_state=backfill_state,
             history=history,
             **current,
         )
+
+    @router.get("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill_status():
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        return HeatBackfillStore(store.root.parent / "market-archive-v1").read()
 
     @router.post("/api/v1/market-heat/breadth/backfill")
     def breadth_backfill(request: Request, body: dict, demo: bool = False):
@@ -928,11 +947,21 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         batch_size = int(body.get("batch_size") or 50)
         if not (10 <= batch_size <= 200):
             raise HTTPException(422, "每批数量必须在 10 到 200 之间")
-        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+        execute = bool(body.get("execute") is True)
+        max_batches = int(body.get("max_batches") or 1)
+        if not (1 <= max_batches <= 10):
+            raise HTTPException(422, "单次执行批次数必须在 1 到 10 之间")
 
+        from ai_quant_assistant.research.heat_breadth import build_backfill_plan
+        from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+        bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
         db = getattr(request.app.state, "database", None)
         avail_days = 0
         sec_count = 0
+        symbols: list[str] = []
+        end_date = datetime.now(SHANGHAI).date().isoformat()
+        start_date = (datetime.now(SHANGHAI).date() - timedelta(days=400)).isoformat()
         if db and getattr(db, "path", None) and db.path.exists():
             try:
                 with db.connect(read_only=True) as conn:
@@ -941,9 +970,11 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                             "SELECT COUNT(DISTINCT trade_date) FROM published_daily_bar WHERE adjustment='qfq'"
                         ).fetchone()[0]
                     )
-                    sec_count = int(
-                        conn.execute("SELECT COUNT(*) FROM security_master").fetchone()[0]
-                    )
+                    sec_rows = conn.execute(
+                        "SELECT symbol FROM security_master ORDER BY symbol"
+                    ).fetchall()
+                    symbols = [str(r[0]) for r in sec_rows if r[0]]
+                    sec_count = len(symbols)
             except Exception:
                 avail_days = 0
         plan = build_backfill_plan(
@@ -953,13 +984,54 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             security_count=sec_count,
             batch_size=batch_size,
         )
+
+        # If caller explicitly requests executing the next bounded batch(es):
+        if execute:
+            cur_state = bf_store.read()
+            if not cur_state.get("confirmed"):
+                bf_store.confirm_plan(
+                    symbols=symbols,
+                    start_date=str(body.get("start_date") or start_date),
+                    end_date=str(body.get("end_date") or end_date),
+                    batch_size=batch_size,
+                )
+            executor = getattr(request.app.state, "breadth_backfill_executor", None)
+            if executor is None:
+                return dict(
+                    status="needs_executor",
+                    message=(
+                        "已保存确认后的分批补齐断点，但当前进程未注入日线同步执行器，未发起联网下载。"
+                        "请在「工作台 · 数据同步」或配置同步执行器后分批执行。"
+                    ),
+                    plan=plan,
+                    state=bf_store.read(),
+                )
+            try:
+                state = bf_store.run_next_batch(executor=executor, max_batches=max_batches)
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return dict(
+                status=state["status"],
+                message=f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），剩余 {state['pending_count']} 只。",
+                plan=plan,
+                state=state,
+            )
+
+        # Plan confirmation only: save checkpoint without hitting network.
+        state = bf_store.confirm_plan(
+            symbols=symbols,
+            start_date=str(body.get("start_date") or start_date),
+            end_date=str(body.get("end_date") or end_date),
+            batch_size=batch_size,
+        )
         return dict(
             status="planned",
             message=(
-                f"已确认分批补齐计划（每批 {batch_size} 只，预计 {plan['estimated_batches']} 批）。"
-                "请在「工作台 · 数据同步」中执行实际增量下载，避免与收盘任务并发争用 2 GB 内存。"
+                f"已确认并保存分批补齐断点（每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
+                "未立即发起联网下载；确认网络窗口后可按批次增量执行。"
             ),
             plan=plan,
+            state=state,
         )
 
     return router

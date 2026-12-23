@@ -252,3 +252,215 @@ def test_breadth_api_demo_readonly_and_auth(tmp_path, monkeypatch):
             c.post("/api/v1/market-heat/breadth/backfill", json={"confirm": True}).status_code
             == 401
         )
+
+
+def test_breadth_strict_calendar_window_no_backfill_and_pit_rules(tmp_path):
+    """P0-2/P0-3:
+    1) A 1-day missing/zero-volume bar inside MA20 window MUST NOT be bridged with older bars.
+    2) Current security_master.status='suspended' MUST NOT alter historical bars with volume > 0.
+    3) security_industry_history row with knowledge_time > selected MUST NOT leak into selected.
+    """
+    settings = _settings(tmp_path)
+    db = LocalDatabase(
+        path=settings.duckdb_path,
+        layout=DataLayout.from_root(settings.data_dir),
+    )
+    db.initialize()
+    days = _weekdays(date(2025, 1, 2), 25)
+    target = days[-1]
+    gap_day = days[-5]
+    future_kt = datetime.combine(target + timedelta(days=3), datetime.min.time())
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, ?, NULL, ?, ?, 'akshare', 'b1')""",
+            [
+                # 600010: full 25 consecutive bars, current master status='suspended' (MUST STILL COUNT!)
+                ("SSE.600010", "600010", "历史正常股", date(2020, 1, 1), "suspended", "电子"),
+                # 600011: 24 active bars, 1 missing bar on gap_day (MUST BE EXCLUDED from MA20!)
+                ("SSE.600011", "600011", "缺口股", date(2020, 1, 1), "active", "化工"),
+                # 600012: 24 active bars, volume=0 on gap_day (MUST BE EXCLUDED from MA20!)
+                ("SSE.600012", "600012", "停牌缺口股", date(2020, 1, 1), "active", "机械"),
+            ],
+        )
+        # Future knowledge_time industry row for 600010 MUST NOT leak into target!
+        conn.execute(
+            """INSERT INTO security_industry_history
+               (record_id, security_id, classification_system, industry_code, industry_name,
+                effective_from, effective_until, published_at, knowledge_time, history_mode, source, source_batch_id)
+               VALUES ('r_future', 'SSE.600010', 'sw', '270000', '未来泄漏行业', '2024-01-01', NULL, ?, ?, 'verified_history', 'akshare', 'b1')""",
+            [datetime(2024, 1, 1, 9, 0), future_kt],
+        )
+        bar_rows = []
+        for idx, d in enumerate(days):
+            c1 = 10.0 if idx < len(days) - 1 else 11.0
+            bar_rows.append(
+                ("SSE.600010", d, "qfq", c1, c1, c1, c1, 1000.0, 10000.0, "b1", "published")
+            )
+            if d != gap_day:
+                bar_rows.append(
+                    ("SSE.600011", d, "qfq", c1, c1, c1, c1, 1000.0, 10000.0, "b1", "published")
+                )
+            vol3 = 0.0 if d == gap_day else 1000.0
+            bar_rows.append(
+                (
+                    "SSE.600012",
+                    d,
+                    "qfq",
+                    c1,
+                    c1,
+                    c1,
+                    c1,
+                    vol3,
+                    0.0 if vol3 == 0 else 10000.0,
+                    "b1",
+                    "published",
+                )
+            )
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            bar_rows,
+        )
+
+    with TestClient(create_app(settings)) as client:
+        data = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=7").json()
+        assert data["calendar_verified"] is True
+        # ONLY 600010 has 20 strictly consecutive trading bars!
+        assert data["ma20"]["denominator"] == 1
+        assert data["ma20"]["numerator"] == 1
+        assert data["ma20"]["rate"] == 100.0
+        s10 = next(s for s in data["samples"] if s["code"] == "600010")
+        s11 = next(s for s in data["samples"] if s["code"] == "600011")
+        s12 = next(s for s in data["samples"] if s["code"] == "600012")
+        assert s10["trade_status"] == "trading" and s10["above_ma20"] is True
+        # Future knowledge_time row MUST NOT leak!
+        assert s10["industry"] == "电子"
+        assert "当前快照" in s10["industry_source"]
+        assert s11["above_ma20"] is None
+        assert s12["above_ma20"] is None
+
+
+def test_breadth_pauses_when_calendar_broken(tmp_path):
+    """P0-2: Broken trading_calendar chain MUST pause MA20/MA60/high252/low60."""
+    settings = _settings(tmp_path)
+    db = LocalDatabase(
+        path=settings.duckdb_path,
+        layout=DataLayout.from_root(settings.data_dir),
+    )
+    db.initialize()
+    days = _weekdays(date(2025, 1, 2), 25)
+    target = days[-1]
+    drop_idx = 20
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            if idx == drop_idx:
+                continue  # Create a chain break!
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.execute(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES ('SSE.600020', '600020', 'SSE', '测试股', '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')"""
+        )
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES ('SSE.600020', ?, 'qfq', 10.0, 10.0, 10.0, 10.0, 1000.0, 10000.0, 'b1', 'published')""",
+            [(d,) for d in days],
+        )
+
+    with TestClient(create_app(settings)) as client:
+        data = client.get(f"/api/v1/market-heat/breadth?day={target.isoformat()}&days=7").json()
+        assert data["calendar_verified"] is False
+        assert data["ma20"]["rate"] is None and data["ma20"]["denominator"] == 0
+        assert data["ma60"]["rate"] is None and data["high252"]["rate"] is None
+        assert "断链" in data["note"]
+
+
+def test_breadth_backfill_batched_checkpoint_and_resume(tmp_path):
+    """P1-5: Confirm -> bounded incremental batch -> partial checkpoint -> failure retry -> complete."""
+    from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+
+    bf = HeatBackfillStore(tmp_path / "archive")
+    symbols = [f"{600000 + i:06d}" for i in range(25)]
+    st0 = bf.confirm_plan(
+        symbols=symbols, start_date="2025-01-01", end_date="2025-12-31", batch_size=10
+    )
+    assert st0["status"] == "planned" and st0["remaining_batches"] == 3
+
+    calls = []
+
+    def exec_ok(chunk, sd, ed):
+        calls.append(list(chunk))
+        return {"rows_written": len(chunk) * 20, "failed": {}}
+
+    st1 = bf.run_next_batch(executor=exec_ok, max_batches=1)
+    assert st1["status"] == "partial" and st1["completed_count"] == 10
+    assert st1["pending_count"] == 15 and st1["remaining_batches"] == 2
+
+    # Simulate transient failure: chunk MUST stay in pending for retry.
+    def exec_fail(chunk, sd, ed):
+        raise RuntimeError("upstream timeout")
+
+    st_err = bf.run_next_batch(executor=exec_fail, max_batches=1)
+    assert st_err["status"] == "partial" and st_err["pending_count"] == 15
+    assert st_err["last_batch"]["status"] == "failed"
+
+    # Resume with fresh instance from persisted checkpoint!
+    bf2 = HeatBackfillStore(tmp_path / "archive")
+    st2 = bf2.run_next_batch(executor=exec_ok, max_batches=2)
+    assert st2["status"] == "complete" and st2["completed_count"] == 25
+    assert st2["pending_count"] == 0
+    assert len(calls) == 3
+
+    # Also test route integration with injected executor.
+    settings = _settings(tmp_path / "app")
+    db = LocalDatabase(
+        path=settings.duckdb_path,
+        layout=DataLayout.from_root(settings.data_dir),
+    )
+    db.initialize()
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{600000 + i:06d}", f"{600000 + i:06d}", f"S{i}") for i in range(15)],
+        )
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = exec_ok
+    with TestClient(app) as client:
+        assert client.get("/api/v1/market-heat/breadth/backfill").json()["status"] == "idle"
+        r1 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10},
+        ).json()
+        assert r1["status"] == "planned" and r1["state"]["total_symbols"] == 15
+        r2 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True},
+        ).json()
+        assert r2["status"] == "partial" and r2["state"]["completed_count"] == 10
+        r3 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "execute": True},
+        ).json()
+        assert r3["status"] == "complete" and r3["state"]["completed_count"] == 15

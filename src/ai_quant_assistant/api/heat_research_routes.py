@@ -999,9 +999,19 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     end_date=str(body.get("end_date") or end_date),
                     batch_size=batch_size,
                 )
+            elif "batch_size" in body and int(cur_state["batch_size"]) != batch_size:
+                raise HTTPException(
+                    409,
+                    f"已确认计划的每批数量为 {cur_state['batch_size']} 只，当前参数为 {batch_size} 只；"
+                    "请先重新点击「确认补齐计划」或保持原参数。",
+                )
             executor = getattr(request.app.state, "breadth_backfill_executor", None)
             if executor is None and allow_network and db is not None:
-                executor = build_market_sync_executor(db)
+                executor = build_market_sync_executor(
+                    db,
+                    settings=getattr(request.app.state, "settings", None),
+                    cache_dir=store.root.parent / "heat-backfill",
+                )
             if executor is None:
                 return dict(
                     status="needs_confirmation",
@@ -1024,7 +1034,12 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 status=state["status"],
                 message=(
                     f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
-                    f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只。"
+                    f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只"
+                    + (
+                        f"（失败分区 {state['failed_partition_count']} 个）。"
+                        if state.get("failed_partition_count")
+                        else "。"
+                    )
                 ),
                 plan=plan,
                 state=state,

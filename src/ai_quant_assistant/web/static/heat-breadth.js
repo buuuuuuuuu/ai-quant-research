@@ -121,9 +121,13 @@
     const st = d.backfill_state;
     if ($("backfill-progress") && st) {
       const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", partial:"部分完成/待重试", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
+      const partInfo = st.failed_partition_count ? `（失败分区 ${st.failed_partition_count} 个）` : "";
       $("backfill-progress").textContent = st.status === "idle"
         ? "断点状态：未确认补齐计划。"
-        : `断点状态：${label} · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只 · 剩余 ${st.remaining_batches ?? 0} 批`;
+        : `断点状态：${label} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批`;
+      if ($("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
+        $("batch-size").value = String(st.batch_size);
+      }
     }
     if ($("backfill-retry") && st) {
       $("backfill-retry").hidden = !(st.failed_count > 0);

@@ -224,12 +224,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
 
         live_store = LiveOpinionStore(store)
-        live_days = set()
-        for ch_name in ("vote", "forum", "snowball"):
-            ch_dir = store.root.parent / "market-opinion-live-v1" / ch_name
-            if ch_dir.exists():
-                for p in ch_dir.glob("????-??-??.parquet"):
-                    live_days.add(p.stem)
+        live_days = set(live_store.dates())
         known_days |= live_days
 
         failures_by_day: dict[str, list[str]] = {}
@@ -246,9 +241,9 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             live_status = None
             if d in live_days:
                 try:
-                    live_rec = live_store.read(d)
+                    srcs = live_store.sources(d)
                     check_chs = opinion_channels or ["vote", "forum", "snowball"]
-                    statuses = [(live_rec.get(ch) or {}).get("status") for ch in check_chs]
+                    statuses = [(srcs.get(ch) or {}).get("status") for ch in check_chs]
                     if all(st == "ready" for st in statuses):
                         live_status = "ready"
                     elif any(st in ("ready", "partial") for st in statuses):

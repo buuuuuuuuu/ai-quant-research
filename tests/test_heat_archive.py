@@ -462,3 +462,36 @@ def test_quality_api_demo_readonly_and_auth(tmp_path, monkeypatch):
             c.post("/api/v1/market-heat/quality/retry-missing", json={"confirm": True}).status_code
             == 401
         )
+
+
+def test_quality_reads_real_live_opinion_records(tmp_path):
+    """P1-1: quality_report reads real market-opinion-live-v1/YYYY-MM-DD.parquet records."""
+    from ai_quant_assistant.storage.live_opinion import LiveOpinionStore
+    from ai_quant_assistant.storage.market_heat import HeatStore, _atomic_write
+
+    settings = _settings(tmp_path)
+    store = HeatStore(settings.cache_dir)
+    live = LiveOpinionStore(store)
+    today = datetime.now(SHANGHAI).date().isoformat()
+    # Enable live_opinion with only `vote` channel, backdating enabled_at so today is due.
+    store.schedules.update_task(
+        "live_opinion",
+        enabled=True,
+        run_time="00:00",
+        channels={"vote": True, "forum": False, "snowball": False},
+        now=datetime(2026, 1, 1, 0, 0, tzinfo=SHANGHAI),
+    )
+    _atomic_write(
+        live.root,
+        live.path(today),
+        [{"day": today}],
+        b"live",
+        dict(day=today, sources={"vote": {"status": "ready", "count": 42}}),
+    )
+    with TestClient(create_app(settings)) as client:
+        q = client.get("/api/v1/market-heat/quality?days=7").json()
+        op = next(s for s in q["by_source"] if s["code"] == "live_opinion")
+        assert op["enabled"] is True
+        assert op["due_days"] >= 1
+        assert op["complete_days"] == 1
+        assert op["partial_days"] == 0

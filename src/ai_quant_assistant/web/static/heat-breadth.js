@@ -111,13 +111,16 @@
       : `<span class="heat-muted">已全部显示（共 ${allRows.length} 个行业）</span>`;
   }
 
-  function renderPlan(d) {
+  function renderPlan(d, syncControls = true) {
     const plan = d.backfill_plan || {};
     const covLine = plan.covered_security_count != null
       ? `（达标 ${plan.covered_security_count}/${plan.security_count ?? "—"} 只，缺口 ${plan.uncovered_security_count ?? 0} 只）`
       : "";
+    const winLine = plan.window_start && plan.window_end
+      ? ` · 目标窗口 ${plan.window_start} ~ ${plan.window_end}`
+      : "";
     const modeLabel = {incremental:"增量补齐（仅缺口）", resync:"重新同步（全量）"}[plan.mode] || "增量补齐（仅缺口）";
-    $("plan").innerHTML = `<p><strong>复权口径</strong>：${esc(plan.price_basis || "qfq")}（不混用不同来源与复权版本） · <strong>计划模式</strong>：${esc(modeLabel)}</p>
+    $("plan").innerHTML = `<p><strong>复权口径</strong>：${esc(plan.price_basis || "qfq")}（不混用不同来源与复权版本） · <strong>计划模式</strong>：${esc(modeLabel)}${esc(winLine)}</p>
       <p><strong>当前日线来源</strong>：${esc(plan.source || "本地 published_daily_bar JOIN security_master")}</p>
       <p><strong>覆盖进度</strong>：${esc(plan.available_days ?? "—")} / ${esc(plan.target_days ?? 252)} 天 · 证券 ${esc(plan.security_count ?? "—")} 只${esc(covLine)}${plan.earliest_date ? `（${esc(plan.earliest_date)} ~ ${esc(plan.latest_date)}）` : ""}</p>
       <p><strong>预计规模</strong>：${plan.estimated_rows != null ? `约 ${plan.estimated_rows.toLocaleString("zh-CN")} 行 · ${plan.estimated_disk_mb ?? "—"} MB · ${plan.estimated_batches ?? "—"} 批（峰值内存约 ${plan.estimated_peak_ram_mb ?? 256} MB）` : "—"}</p>
@@ -131,10 +134,10 @@
       $("backfill-progress").textContent = st.status === "idle"
         ? "断点状态：未确认补齐计划。"
         : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}`;
-      if ($("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
+      if (syncControls && $("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
         $("batch-size").value = String(st.batch_size);
       }
-      if ($("sync-mode") && st.confirmed && document.activeElement !== $("sync-mode") && st.mode) {
+      if (syncControls && $("sync-mode") && st.confirmed && document.activeElement !== $("sync-mode") && st.mode) {
         $("sync-mode").value = st.mode;
       }
     }
@@ -143,7 +146,10 @@
     }
     if ($("backfill-run") && plan) {
       const selMode = $("sync-mode")?.value || "incremental";
-      const noWork = selMode === "incremental" && plan.status === "complete" && !(st && (st.pending_count > 0 || st.failed_count > 0));
+      const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
+      const noWork = selMode === "incremental" && (
+        plan.status === "complete" || (st && st.status === "complete" && !hasWork)
+      );
       $("backfill-run").disabled = noWork;
     }
   }
@@ -260,15 +266,23 @@
     }
   }
   const currentMode = () => $("sync-mode")?.value || "incremental";
+  const windowParams = () => {
+    const p = payload?.backfill_plan || {};
+    const out = {};
+    if (p.window_start) out.start_date = p.window_start;
+    if (p.window_end) out.end_date = p.window_end;
+    if (p.target_days) out.target_days = p.target_days;
+    return out;
+  };
   if (!demo && $("sync-mode")) {
-    $("sync-mode").onchange = () => payload && renderPlan(payload);
+    $("sync-mode").onchange = () => payload && renderPlan(payload, false);
   }
   if (!demo && $("backfill-btn")) {
     $("backfill-btn").onclick = () => {
       const size = Math.max(10, Math.min(200, +($("batch-size")?.value || 50)));
       const mode = currentMode();
       const label = mode === "resync" ? "全量重新同步" : "增量补齐（仅缺口）";
-      callBackfill({confirm: true, batch_size: size, mode}, `确认生成每批 ${size} 只的${label}计划？不会立即发起联网下载。`);
+      callBackfill({confirm: true, batch_size: size, mode, ...windowParams()}, `确认生成每批 ${size} 只的${label}计划？不会立即发起联网下载。`);
     };
   }
   if (!demo && $("backfill-run")) {
@@ -281,7 +295,7 @@
         return;
       }
       const label = mode === "resync" ? "全量重新同步" : "增量补齐";
-      callBackfill({confirm: true, batch_size: size, mode, execute: true, allow_network: true, max_batches: 1}, `确认联网执行下一批（最多 ${size} 只）${label}？`);
+      callBackfill({confirm: true, batch_size: size, mode, ...windowParams(), execute: true, allow_network: true, max_batches: 1}, `确认联网执行下一批（最多 ${size} 只）${label}？`);
     };
   }
   if (!demo && $("backfill-retry")) {
@@ -293,7 +307,7 @@
         $("error").textContent = "请先勾选「允许联网同步」并确认后再重试失败股票。";
         return;
       }
-      callBackfill({confirm: true, batch_size: size, mode, execute: true, allow_network: true, retry_only: true, max_batches: 1}, "确认仅重试失败股票？");
+      callBackfill({confirm: true, batch_size: size, mode, ...windowParams(), execute: true, allow_network: true, retry_only: true, max_batches: 1}, "确认仅重试失败股票？");
     };
   }
   load(root.dataset.day || "");

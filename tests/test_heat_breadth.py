@@ -1054,3 +1054,310 @@ def test_backfill_db_error_preserves_checkpoint_and_never_complete(tmp_path):
 
     with pytest.raises(ValueError, match="证券范围为空"):
         bf.confirm_plan(symbols=[], start_date="2025-01-01", end_date="2025-12-31", batch_size=10)
+
+
+def test_backfill_stale_bars_do_not_mask_recent_gap(tmp_path):
+    """Round-6 P1-1: Stale bars outside target 252-day window must NOT offset recent gaps."""
+    settings = _settings(tmp_path / "stale")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    old_days = _weekdays(date(2022, 1, 3), 252)
+    recent_days = _weekdays(date(2025, 11, 3), 280)
+    # Cap calendar before today so test is deterministic.
+    target_window = recent_days[-252:]
+    win_start = target_window[0].isoformat()
+    win_end = target_window[-1].isoformat()
+
+    with db.connect() as conn:
+        all_cal = old_days + recent_days
+        for idx, d in enumerate(all_cal):
+            prev_d = all_cal[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [
+                ("SSE.600001", "600001", "近期完整"),
+                ("SSE.600002", "600002", "仅过期行情"),
+            ],
+        )
+        rows = [
+            ("SSE.600001", d, "qfq", 10.0, 10.2, 9.8, 10.1, 1000.0, 10000.0, "b1", "published")
+            for d in target_window
+        ] + [
+            ("SSE.600002", d, "qfq", 10.0, 10.2, 9.8, 10.1, 1000.0, 10000.0, "b0", "published")
+            for d in old_days
+        ]
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+    exec_calls: list[tuple[list[str], str, str]] = []
+
+    def spy_exec(chunk, sd, ed):
+        exec_calls.append((list(chunk), sd, ed))
+        return {"rows_written": len(chunk) * 10, "failed": {}, "failed_partitions": {}}
+
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = spy_exec
+    with TestClient(app) as client:
+        # 1) GET preview (no day param) anchors on latest calendar open day and flags stale 600002.
+        g = client.get("/api/v1/market-heat/breadth?days=30").json()
+        p = g["backfill_plan"]
+        assert p["window_start"] == win_start
+        assert p["window_end"] == win_end
+        assert p["available_days"] == 252
+        assert p["covered_security_count"] == 1
+        assert p["uncovered_security_count"] == 1
+        assert p["status"] == "ready" and p["can_execute"] is True
+
+        # 2) POST confirm (even without explicit dates) matches preview window and selects ONLY 600002!
+        r_plan = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental"},
+        ).json()
+        assert r_plan["status"] == "planned"
+        assert r_plan["plan"]["window_start"] == win_start
+        assert r_plan["plan"]["window_end"] == win_end
+        assert r_plan["state"]["start_date"] == win_start
+        assert r_plan["state"]["end_date"] == win_end
+        assert r_plan["state"]["total_symbols"] == 1
+
+        # 3) Explicit wider range (2022..win_end) MUST STILL NOT let 2022 bars satisfy latest 252d window!
+        r_wide = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "mode": "incremental",
+                "start_date": "2022-01-03",
+                "end_date": win_end,
+            },
+        ).json()
+        assert r_wide["plan"]["uncovered_security_count"] == 1
+        assert r_wide["state"]["total_symbols"] == 1
+
+        # 4) Execute runs ONLY 600002 on that exact window.
+        r_run = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
+        ).json()
+        assert r_run["executed"] is True
+        assert exec_calls == [(["600002"], "2022-01-03", win_end)]
+
+
+def test_backfill_incremental_reconciles_external_completion(tmp_path):
+    """Round-6 P1-2: Symbols completed by another task after confirm must NOT be re-downloaded."""
+    settings = _settings(tmp_path / "reconcile")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    days = _weekdays(date(2025, 1, 2), 252)
+    win_start = days[0].isoformat()
+    win_end = days[-1].isoformat()
+    syms = ["600001", "600002", "600003", "600004"]
+
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar
+                   (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, true, ?, ?, 'akshare', 'b1')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{s}", s, f"S{s}") for s in syms],
+        )
+        # Only 600001 covered initially; 600002/600003/600004 missing.
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ("SSE.600001", d, "qfq", 10.0, 10.2, 9.8, 10.1, 1000.0, 10000.0, "b1", "published")
+                for d in days
+            ],
+        )
+
+    exec_calls: list[list[str]] = []
+
+    def spy_exec(chunk, sd, ed):
+        exec_calls.append(list(chunk))
+        return {"rows_written": len(chunk) * 10, "failed": {}, "failed_partitions": {}}
+
+    app = create_app(settings)
+    app.state.breadth_backfill_executor = spy_exec
+    with TestClient(app) as client:
+        # Confirm plan -> pending = [600002, 600003, 600004].
+        r_plan = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "mode": "incremental",
+                "start_date": win_start,
+                "end_date": win_end,
+            },
+        ).json()
+        assert r_plan["state"]["pending_count"] == 3
+
+        # Another task completes 600002 and 600003 externally!
+        with db.connect() as conn:
+            conn.executemany(
+                """INSERT INTO daily_bar
+                   (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        f"SSE.{s}",
+                        d,
+                        "qfq",
+                        10.0,
+                        10.2,
+                        9.8,
+                        10.1,
+                        1000.0,
+                        10000.0,
+                        "ext",
+                        "published",
+                    )
+                    for s in ("600002", "600003")
+                    for d in days
+                ],
+            )
+
+        # Execute -> MUST skip 600002 and 600003 and download ONLY 600004!
+        r_run = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
+        ).json()
+        assert r_run["executed"] is True
+        assert r_run["skipped_covered_count"] == 2
+        assert exec_calls == [["600004"]]
+        assert r_run["state"]["status"] == "complete"
+
+        # Scenario B: Confirm a fresh checkpoint on 600004, then fill 600004 externally too.
+        exec_calls.clear()
+        r_plan2 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "mode": "incremental",
+                "start_date": win_start,
+                "end_date": win_end,
+            },
+        ).json()
+        assert r_plan2["state"]["pending_count"] == 1
+        with db.connect() as conn:
+            conn.executemany(
+                """INSERT INTO daily_bar
+                   (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        "SSE.600004",
+                        d,
+                        "qfq",
+                        10.0,
+                        10.2,
+                        9.8,
+                        10.1,
+                        1000.0,
+                        10000.0,
+                        "ext2",
+                        "published",
+                    )
+                    for d in days
+                ],
+            )
+
+        # Execute -> ALL covered now -> executed=False, executor NOT called!
+        r_noop = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
+        ).json()
+        assert r_noop["executed"] is False
+        assert r_noop["status"] == "complete"
+        assert r_noop["skipped_covered_count"] == 1
+        assert r_noop["state"]["pending_count"] == 0
+        assert r_noop["state"]["status"] == "complete"
+        assert exec_calls == []
+
+
+def test_backfill_resync_refetches_and_counts_new_rows(tmp_path, monkeypatch):
+    """Round-6 P1-3: Repeated resync with identical params must create new batches and re-fetch."""
+    from ai_quant_assistant.providers.akshare_provider import AkShareProvider
+    from ai_quant_assistant.storage.heat_backfill import build_market_sync_executor
+
+    settings = _settings(tmp_path / "resync")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    syms = ["600001", "600002"]
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, exchange, name, list_date, delist_date, status, industry, source, source_batch_id)
+               VALUES (?, ?, 'SSE', ?, '2020-01-01', NULL, 'active', '电子', 'akshare', 'b1')""",
+            [(f"SSE.{s}", s, f"S{s}") for s in syms],
+        )
+
+    bar_calls: list[tuple[str, str, int]] = []
+
+    def mock_cal(self):
+        return _fake_calendar(date(2025, 12, 29), date(2026, 1, 5))
+
+    def mock_bars(self, symbol, start_date, end_date, adjustment="qfq"):
+        bar_calls.append((symbol, adjustment, start_date.year))
+        return _fake_bars(symbol, start_date, end_date, adjustment)
+
+    monkeypatch.setattr(AkShareProvider, "get_trading_calendar", mock_cal)
+    monkeypatch.setattr(AkShareProvider, "get_daily_bars", mock_bars)
+
+    inc_exec = build_market_sync_executor(
+        db, settings=settings, cache_dir=tmp_path / "c_inc", mode="incremental"
+    )
+    resync_exec = build_market_sync_executor(
+        db, settings=settings, cache_dir=tmp_path / "c_rs", mode="resync"
+    )
+
+    # 1) First incremental run fetches all partitions (2 syms x 2 adjs x 2 years = 8 calls).
+    out1 = inc_exec(syms, "2025-12-29", "2026-01-05")
+    assert out1["resumed"] is False and out1["rows_written"] > 0
+    assert len(bar_calls) == 8
+
+    # 2) Repeat incremental with identical params -> preserves resume=True, 0 fetches, 0 NEW rows!
+    bar_calls.clear()
+    out2 = inc_exec(syms, "2025-12-29", "2026-01-05")
+    assert out2["resumed"] is True
+    assert out2["batch_id"] == out1["batch_id"]
+    assert out2["rows_written"] == 0
+    assert bar_calls == []
+
+    # 3) First resync with identical params -> brand-new batch, re-fetches all 8 partitions!
+    bar_calls.clear()
+    out3 = resync_exec(syms, "2025-12-29", "2026-01-05")
+    assert out3["resumed"] is False
+    assert out3["batch_id"] != out1["batch_id"]
+    assert out3["rows_written"] == out1["rows_written"]
+    assert len(bar_calls) == 8
+
+    # 4) Second resync with identical params -> STILL brand-new batch and re-fetches all 8!
+    bar_calls.clear()
+    out4 = resync_exec(syms, "2025-12-29", "2026-01-05")
+    assert out4["resumed"] is False
+    assert out4["batch_id"] != out3["batch_id"]
+    assert out4["rows_written"] == out1["rows_written"]
+    assert len(bar_calls) == 8

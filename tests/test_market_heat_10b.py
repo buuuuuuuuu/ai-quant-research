@@ -989,7 +989,7 @@ def test_round2_item2_backfill_exhausted_not_complete_and_structured_classificat
     assert body["executed"] is False
     assert body["status"] == "partial"
     assert body["state"]["exhausted_count"] == 1
-    assert "重试上限" in body["message"]
+    assert "重试耗尽" in body["message"]
 
 
 def test_round2_item3_force_propagates_and_partial_sync_does_not_skip_full(
@@ -1104,4 +1104,194 @@ def test_round2_item5_industry_snapshot_schedule_ui_and_roundtrip(tmp_path: Path
     )
     assert "industry_snapshot" in saved["targets"]
     assert "industry_snapshot" in svc.get()["targets"]
+
+
+def test_round3_backfill_final_state_consistency(tmp_path: Path) -> None:
+    """Round-3: distinguish queue completion from real coverage & reconcile all 4 queues."""
+    from fastapi.testclient import TestClient
+
+    from ai_quant_assistant.api.app import create_app
+
+    def _insert_real_bars(db: LocalDatabase, syms: list[str], days: list[date]) -> None:
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+                   VALUES ('ext-b1', 'daily_bar', 'published', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+            )
+            for sym in syms:
+                sec_id = f"SEC.{sym}"
+                for d in days:
+                    conn.execute(
+                        """INSERT INTO daily_bar
+                           (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                           VALUES (?, ?, 'qfq', 10.0, 10.5, 9.8, 10.2, 1000, 10200, 'ext-b1', 'published')""",
+                        [sec_id, d],
+                    )
+
+    def _setup_app(name: str, syms: list[str], list_dates: dict[str, str] | None = None):
+        s = _settings(tmp_path / name)
+        app = create_app(settings=s)
+        db = app.state.database
+        db.initialize()
+        days = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17), date(2026, 12, 18)]
+        with db.connect() as conn:
+            for idx, d in enumerate(days):
+                prev_d = days[idx - 1] if idx > 0 else None
+                conn.execute(
+                    """INSERT INTO trading_calendar
+                       (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                       VALUES ('SSE', ?, TRUE, ?, ?, 'test', 'c0')""",
+                    [d, prev_d, idx + 1],
+                )
+            for i, sym in enumerate(syms):
+                ld = (list_dates or {}).get(sym, "2020-01-01")
+                conn.execute(
+                    """INSERT INTO security_master (security_id, symbol, name, exchange, status, list_date, source, source_batch_id, updated_at)
+                       VALUES (?, ?, ?, 'SSE', 'active', ?, 'test', 'b0', CURRENT_TIMESTAMP)""",
+                    [f"SEC.{sym}", sym, f"股{i}", ld],
+                )
+        bf = HeatBackfillStore(s.cache_dir / "market-archive-v1")
+        return app, db, bf, days
+
+    # Scenario 1: 1 succeeded (with real DB bars) + 1 no_data -> MUST NOT report complete or all covered!
+    app1, db1, bf1, days1 = _setup_app("r3_nodata", ["600001", "600002"])
+
+    def _exec_nodata(chunk, sd, ed):
+        _insert_real_bars(db1, ["600001"], days1)
+        return {
+            "rows_written": 5,
+            "skipped": {"600002": {"classification": "no_data", "reason": "空数据"}},
+        }
+
+    app1.state.breadth_backfill_executor = _exec_nodata
+    with TestClient(app1) as client:
+        req_base = {
+            "confirm": True,
+            "batch_size": 10,
+            "start_date": "2026-12-14",
+            "end_date": "2026-12-18",
+            "target_days": 5,
+            "mode": "incremental",
+        }
+        assert client.post("/api/v1/market-heat/breadth/backfill", json=req_base).status_code == 200
+        r1 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**req_base, "execute": True, "allow_network": True},
+        ).json()
+        assert r1["status"] == "partial"
+        assert r1["queue_done"] is True
+        assert r1["all_covered"] is False
+        assert r1["uncovered_security_count"] == 1
+        assert r1["state"]["status"] == "partial"
+        assert r1["state"]["completed_count"] == 1
+        assert r1["state"]["skipped_count"] == 1
+        assert "全部" not in r1["message"] and "已全部满足" not in r1["message"]
+        # Re-executing when queue finished with no_data still MUST NOT claim all covered!
+        r1_again = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**req_base, "execute": True, "allow_network": True},
+        ).json()
+        assert r1_again["executed"] is False
+        assert r1_again["status"] == "partial"
+        assert r1_again["all_covered"] is False
+        assert "尚未全部满足覆盖要求" in r1_again["message"]
+
+    # Scenario 2: 1 succeeded + 1 new_ipo_insufficient -> MUST stay partial and not claim full coverage!
+    app2, db2, bf2, days2 = _setup_app(
+        "r3_ipo", ["600001", "600003"], list_dates={"600003": "2026-12-17"}
+    )
+
+    def _exec_ipo(chunk, sd, ed):
+        _insert_real_bars(db2, ["600001"], days2)
+        return {
+            "rows_written": 5,
+            "skipped": {
+                "600003": {
+                    "classification": "new_ipo_insufficient",
+                    "reason": "新股上市时间不足",
+                    "listing_days": 2,
+                }
+            },
+        }
+
+    app2.state.breadth_backfill_executor = _exec_ipo
+    with TestClient(app2) as client:
+        req_base = {
+            "confirm": True,
+            "batch_size": 10,
+            "start_date": "2026-12-14",
+            "end_date": "2026-12-18",
+            "target_days": 5,
+            "mode": "incremental",
+        }
+        client.post("/api/v1/market-heat/breadth/backfill", json=req_base)
+        r2 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**req_base, "execute": True, "allow_network": True},
+        ).json()
+        assert r2["status"] == "partial"
+        assert r2["queue_done"] is True
+        assert r2["all_covered"] is False
+        assert r2["state"]["skipped_reason_counts"] == {"new_ipo_insufficient": 1}
+
+    # Scenario 3 & 4: Exhausted symbol (plus skipped/failed/pending) externally covered ->
+    # reconcile_covered moves ALL into completed, clears anomaly records, and shows complete!
+    app3, db3, bf3, days3 = _setup_app("r3_reconcile", ["600001", "600002", "600003"])
+    bf3.confirm_plan(
+        symbols=["600001", "600002", "600003"],
+        start_date="2026-12-14",
+        end_date="2026-12-18",
+        batch_size=10,
+        target_days=5,
+        mode="incremental",
+        max_symbol_retries=1,
+    )
+    bf3.run_next_batch(
+        executor=lambda c, sd, ed: {
+            "rows_written": 5,
+            "skipped": {"600002": {"classification": "no_data", "reason": "空数据"}},
+            "failed": {"600003": {"classification": "api_failure", "error": "upstream 502"}},
+            "failed_partitions": {
+                "600003:qfq:2026": {"symbol": "600003", "status": "failed", "error": "upstream 502"}
+            },
+        },
+        max_batches=1,
+    )
+    pre = bf3.read()
+    assert pre["status"] == "partial"
+    assert pre["exhausted_symbols"] == ["600003"]
+    assert pre["skipped_symbols"] == ["600002"]
+
+    # External channel genuinely covers BOTH 600001, 600002 (was skipped), and 600003 (was exhausted)!
+    _insert_real_bars(db3, ["600001", "600002", "600003"], days3)
+    with TestClient(app3) as client:
+        r_done = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                "confirm": True,
+                "batch_size": 10,
+                "start_date": "2026-12-14",
+                "end_date": "2026-12-18",
+                "target_days": 5,
+                "mode": "incremental",
+                "execute": True,
+                "allow_network": True,
+            },
+        ).json()
+        assert r_done["executed"] is False
+        assert r_done["status"] == "complete"
+        assert r_done["queue_done"] is True
+        assert r_done["all_covered"] is True
+        assert r_done["uncovered_security_count"] == 0
+        assert r_done["skipped_covered_count"] == 2
+        st_done = r_done["state"]
+        assert st_done["status"] == "complete"
+        assert st_done["completed_count"] == 3
+        assert st_done["skipped_count"] == 0
+        assert st_done["exhausted_count"] == 0
+        assert st_done["failed_count"] == 0
+        assert st_done["failed_partition_count"] == 0
+        assert st_done["symbol_retry_counts"] == {}
+        assert "全部 3 只证券已满足覆盖要求" in r_done["message"]
+
 

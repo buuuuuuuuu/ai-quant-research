@@ -123,7 +123,7 @@
   function metricCovLabel(metric) {
     if (metric && metric.coverage_label) return metric.coverage_label;
     const st = metric && metric.coverage_status;
-    if (st === "sufficient") return "覆盖充足";
+    if (st === "ok" || st === "sufficient") return "覆盖充足";
     if (st === "low_coverage") return "覆盖不足";
     return "样本不足";
   }
@@ -216,19 +216,24 @@
       )
     );
     if ($("backfill-progress") && st) {
-      const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", paused:"已暂停", partial:"部分完成/待重试", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
+      const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", paused:"已暂停", partial:"队列部分完成/有未覆盖项", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
       const stMode = {incremental:"增量补齐", resync:"重新同步"}[st.mode] || "增量补齐";
       const partInfo = st.failed_partition_count ? `（失败分区 ${st.failed_partition_count} 个）` : "";
       const skipInfo = st.skipped_count ? ` · 跳过 ${st.skipped_count} 只` : "";
       const exCount = Number(st.exhausted_count || 0);
       const exInfo = exCount ? ` · 重试耗尽 ${exCount} 只` : "";
+      const uncovCount = Number(plan.uncovered_security_count ?? 0);
+      const queueDone = (st.pending_count ?? 0) === 0 && (st.failed_count ?? 0) === 0;
+      const uncovInfo = (queueDone && (uncovCount > 0 || st.skipped_count > 0 || exCount > 0))
+        ? ` · 队列已执行完毕，但仍有未覆盖项（实际未覆盖 ${uncovCount} 只）`
+        : "";
       const retryInfo = st.retry_batches ? ` · 重试队列 ${st.retry_batches} 批` : "";
       const mismatchInfo = winMismatch
         ? ` · 当前窗口与已确认计划（${st.start_date || "—"} ~ ${st.end_date || "—"}）不一致，请先重新点击「确认补齐计划」`
         : "";
       $("backfill-progress").textContent = (!st.confirmed || st.status === "idle")
         ? "断点状态：未确认补齐计划（请先点击「确认补齐计划」锁定窗口与批大小后再执行下载）。"
-        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只${skipInfo} · 失败 ${st.failed_count ?? 0} 只${partInfo}${exInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${mismatchInfo}`;
+        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只${skipInfo} · 失败 ${st.failed_count ?? 0} 只${partInfo}${exInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${uncovInfo}${mismatchInfo}`;
       if (syncControls && $("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
         $("batch-size").value = String(st.batch_size);
       }
@@ -249,8 +254,11 @@
     const selMode = $("sync-mode")?.value || "incremental";
     const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
     const hasExhausted = Boolean(st && Number(st.exhausted_count || 0) > 0);
+    const hasSkipped = Boolean(st && Number(st.skipped_count || 0) > 0);
+    const hasUncovered = Number(plan.uncovered_security_count ?? 0) > 0;
     const noWork = selMode === "incremental" && (
-      plan.status === "complete" || (isConfirmed && st.status === "complete" && !hasWork && !hasExhausted)
+      (plan.status === "complete" && !hasUncovered) ||
+      (isConfirmed && st.status === "complete" && !hasWork && !hasExhausted && !hasSkipped && !hasUncovered)
     );
     if ($("backfill-run") && plan) {
       $("backfill-run").disabled = !isConfirmed || winMismatch || noWork || diskBlocked || bgRunning;

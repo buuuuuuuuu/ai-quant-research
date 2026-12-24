@@ -1305,7 +1305,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             skipped_covered = 0
             if mode == "incremental":
                 # Re-verify current DB coverage against saved checkpoint so externally completed
-                # symbols are NEVER re-downloaded.
+                # symbols (pending/failed/exhausted/skipped) are moved to completed and NEVER re-downloaded.
                 cur_state, skipped_covered = bf_store.reconcile_covered(set(cov["covered_symbols"]))
                 if (
                     not retry_only
@@ -1313,16 +1313,28 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     and cur_state["failed_count"] == 0
                 ):
                     ex_cnt = int(cur_state.get("exhausted_count") or 0)
-                    if ex_cnt > 0:
+                    sk_cnt = int(cur_state.get("skipped_count") or 0)
+                    uncovered_cnt = int(cov.get("uncovered_security_count") or 0)
+                    if ex_cnt > 0 or sk_cnt > 0 or uncovered_cnt > 0:
+                        gaps = []
+                        if sk_cnt:
+                            gaps.append(f"跳过 {sk_cnt} 只")
+                        if ex_cnt:
+                            gaps.append(f"重试耗尽 {ex_cnt} 只")
+                        if uncovered_cnt:
+                            gaps.append(f"实际未覆盖 {uncovered_cnt} 只")
                         return dict(
                             status="partial",
                             executed=False,
+                            queue_done=True,
+                            all_covered=False,
+                            uncovered_security_count=uncovered_cnt,
                             skipped_covered_count=skipped_covered,
                             message=(
-                                f"核对当前窗口（{start_date} ~ {end_date}）后，剩余可自动执行证券已处理完毕，"
-                                f"但仍有 {ex_cnt} 只已达重试上限（未覆盖）"
+                                f"核对当前窗口（{start_date} ~ {end_date}）后，待执行队列已完毕，"
+                                f"但尚未全部满足覆盖要求（{'，'.join(gaps)}）"
                                 + (f"（跳过已补齐 {skipped_covered} 只）" if skipped_covered else "")
-                                + "；如需重新尝试请切换「重新同步」或检查失败明细。"
+                                + "；如需重新尝试请切换「重新同步」或检查明细。"
                             ),
                             plan=plan,
                             state=cur_state,
@@ -1330,9 +1342,12 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     return dict(
                         status="complete",
                         executed=False,
+                        queue_done=True,
+                        all_covered=True,
+                        uncovered_security_count=0,
                         skipped_covered_count=skipped_covered,
                         message=(
-                            f"核对当前窗口（{start_date} ~ {end_date}）后，剩余证券已全部满足覆盖要求"
+                            f"核对当前窗口（{start_date} ~ {end_date}）后，全部 {cov['security_count']} 只证券已满足覆盖要求"
                             + (f"（跳过已补齐 {skipped_covered} 只）" if skipped_covered else "")
                             + "，无需执行下载；如需强制全量重新同步，请选择「重新同步」。"
                         ),
@@ -1341,14 +1356,26 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     )
                 if retry_only and cur_state["failed_count"] == 0:
                     ex_cnt = int(cur_state.get("exhausted_count") or 0)
-                    msg = (
-                        f"自动重试队列已清空，仍有 {ex_cnt} 只已达重试上限（未覆盖），未标记全部完成。"
-                        if ex_cnt > 0
-                        else "失败队列中的证券已满足目标窗口覆盖要求，无需重试。"
-                    )
+                    sk_cnt = int(cur_state.get("skipped_count") or 0)
+                    uncovered_cnt = int(cov.get("uncovered_security_count") or 0)
+                    not_all = ex_cnt > 0 or sk_cnt > 0 or uncovered_cnt > 0
+                    if not_all:
+                        gaps = []
+                        if sk_cnt:
+                            gaps.append(f"跳过 {sk_cnt} 只")
+                        if ex_cnt:
+                            gaps.append(f"重试耗尽 {ex_cnt} 只")
+                        if uncovered_cnt:
+                            gaps.append(f"实际未覆盖 {uncovered_cnt} 只")
+                        msg = f"自动重试队列已清空，但仍有未覆盖项（{'，'.join(gaps)}），未标记全部完成。"
+                    else:
+                        msg = "失败队列中的证券已满足目标窗口覆盖要求，无需重试。"
                     return dict(
-                        status="partial" if ex_cnt > 0 else cur_state["status"],
+                        status="partial" if not_all else cur_state["status"],
                         executed=False,
+                        queue_done=cur_state["pending_count"] == 0,
+                        all_covered=not not_all and cur_state["pending_count"] == 0,
+                        uncovered_security_count=uncovered_cnt,
                         skipped_covered_count=skipped_covered,
                         message=msg,
                         plan=plan,
@@ -1413,14 +1440,67 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 )
             except RuntimeError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            # Re-verify actual post-run DB coverage via inspect_backfill_coverage() so
+            # final status/plan never equate "queue finished" with "all data covered".
+            after_cov = cov
+            try:
+                with db.connect(read_only=True) as conn:
+                    after_cov = inspect_backfill_coverage(
+                        conn,
+                        target_days=target_days,
+                        start_date=start_date,
+                        end_date=end_date,
+                        today=today_str,
+                    )
+                plan = build_backfill_plan(
+                    price_basis="qfq",
+                    source="本地 published_daily_bar JOIN security_master",
+                    available_days=after_cov["available_days"],
+                    security_count=after_cov["security_count"],
+                    covered_security_count=after_cov["covered_security_count"],
+                    uncovered_security_count=after_cov["uncovered_security_count"],
+                    total_missing_bars=after_cov["total_missing_bars"],
+                    window_start=start_date,
+                    window_end=end_date,
+                    earliest_date=after_cov["earliest_date"],
+                    latest_date=after_cov["latest_date"],
+                    target_days=target_days,
+                    batch_size=batch_size,
+                    mode=mode,
+                )
+                plan["disk_budget"] = disk_budget
+            except Exception:  # noqa: BLE001
+                after_cov = cov
+            if mode == "incremental" and after_cov.get("covered_symbols"):
+                state, extra_reconciled = bf_store.reconcile_covered(
+                    set(after_cov["covered_symbols"])
+                )
+                skipped_covered += extra_reconciled
             ex_cnt = int(state.get("exhausted_count") or 0)
+            sk_cnt = int(state.get("skipped_count") or 0)
+            uncovered_cnt = int(after_cov.get("uncovered_security_count") or 0)
+            queue_done = (
+                state["pending_count"] == 0
+                and state["failed_count"] == 0
+                and state.get("failed_partition_count", 0) == 0
+            )
+            all_covered = (
+                queue_done and ex_cnt == 0 and sk_cnt == 0 and uncovered_cnt == 0
+            )
+            if state["status"] == "complete" and not all_covered:
+                resp_status = "partial"
+            else:
+                resp_status = state["status"]
             return dict(
-                status=state["status"],
+                status=resp_status,
                 executed=True,
+                queue_done=queue_done,
+                all_covered=all_covered,
+                uncovered_security_count=uncovered_cnt,
                 skipped_covered_count=skipped_covered,
                 message=(
                     f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
-                    f"待处理 {state['pending_count']} 只，跳过 {state.get('skipped_count', 0)} 只，"
+                    f"待处理 {state['pending_count']} 只，跳过 {sk_cnt} 只，"
                     f"失败 {state['failed_count']} 只"
                     + (f"，重试耗尽 {ex_cnt} 只" if ex_cnt else "")
                     + (
@@ -1428,7 +1508,13 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         if state.get("failed_partition_count")
                         else ""
                     )
-                    + (f"，跳过已补齐 {skipped_covered} 只。" if skipped_covered else "。")
+                    + (f"，实际未覆盖 {uncovered_cnt} 只" if uncovered_cnt else "")
+                    + (f"，跳过已补齐 {skipped_covered} 只" if skipped_covered else "")
+                    + (
+                        "；队列已执行完毕，但仍有未覆盖证券。"
+                        if (queue_done and not all_covered)
+                        else "。"
+                    )
                 ),
                 plan=plan,
                 state=state,
@@ -1436,12 +1522,22 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
 
         # Plan confirmation only: save checkpoint without hitting network.
         if mode == "incremental" and not target_symbols:
+            cur_state, reconciled_now = bf_store.reconcile_covered(set(cov["covered_symbols"]))
+            ex_cnt = int(cur_state.get("exhausted_count") or 0)
+            sk_cnt = int(cur_state.get("skipped_count") or 0)
+            fl_cnt = int(cur_state.get("failed_count") or 0)
+            pd_cnt = int(cur_state.get("pending_count") or 0)
+            all_clean = ex_cnt == 0 and sk_cnt == 0 and fl_cnt == 0 and pd_cnt == 0
             return dict(
-                status="complete",
+                status="complete" if all_clean else "partial",
                 executed=False,
+                queue_done=(pd_cnt == 0 and fl_cnt == 0),
+                all_covered=all_clean,
+                uncovered_security_count=0,
+                skipped_covered_count=reconciled_now,
                 message=(
                     f"所有 {cov['security_count']} 只在库证券均已覆盖目标窗口（{start_date} ~ {end_date}）内 "
-                    f"{target_days} 个有效交易日，增量补齐计划无需执行（未覆盖已有断点）；如需强制全量重新同步，请选择「重新同步」。"
+                    f"{target_days} 个有效交易日，增量补齐计划无需执行；如需强制全量重新同步，请选择「重新同步」。"
                 ),
                 plan=plan,
                 state=cur_state,

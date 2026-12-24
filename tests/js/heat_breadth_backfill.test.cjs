@@ -569,3 +569,48 @@ test("background_error persists after auto-refresh load when background job stop
   assert.equal(origSetTimeout, global.setTimeout);
   assert.equal(origClearTimeout, global.clearTimeout);
 });
+
+test("queue done with skipped or uncovered securities never displays complete", async () => {
+  const {get} = harness(async () => ({
+    ok: true,
+    json: async () => ({
+      date: "2026-12-23",
+      dates: ["2026-12-23"],
+      history: [],
+      samples: [],
+      industry_breadth: {rows: [], up_count: 0, total_count: 0},
+      backfill_plan: {
+        mode: "incremental",
+        price_basis: "qfq",
+        available_days: 252,
+        target_days: 252,
+        security_count: 2,
+        covered_security_count: 1,
+        uncovered_security_count: 1,
+        window_start: "2026-12-14",
+        window_end: "2026-12-18",
+        status: "ready",
+        can_execute: true,
+      },
+      backfill_state: {
+        status: "partial",
+        confirmed: true,
+        mode: "incremental",
+        batch_size: 10,
+        total_symbols: 2,
+        completed_count: 1,
+        pending_count: 0,
+        skipped_count: 1,
+        skipped_reason_counts: {no_data: 1},
+        failed_count: 0,
+        exhausted_count: 0,
+        remaining_batches: 0,
+      },
+    }),
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.match(get("backfill-progress").textContent, /队列部分完成\/有未覆盖项/);
+  assert.match(get("backfill-progress").textContent, /队列已执行完毕，但仍有未覆盖项（实际未覆盖 1 只）/);
+  assert.doesNotMatch(get("backfill-progress").textContent, /断点状态：已完成/);
+});
+

@@ -228,8 +228,12 @@ class HeatBackfillStore:
         batches = list(state.get("batches") or [])
         last_batch = batches[-1] if batches else None
         last_run_at = state.get("last_run_at") or (last_batch.get("finished_at") if last_batch else None)
+        queue_done = pending == 0 and failed == 0 and len(failed_parts) == 0
+        all_covered = queue_done and len(exhausted_map) == 0 and len(skipped_map) == 0
         return dict(
             status=state.get("status", "idle"),
+            queue_done=queue_done,
+            all_covered=all_covered,
             confirmed=bool(state.get("confirmed")),
             mode=str(state.get("mode") or "incremental"),
             price_basis=state.get("price_basis", "qfq"),
@@ -491,7 +495,7 @@ class HeatBackfillStore:
             if not pending and not failed and not failed_parts:
                 state["pending_symbols"] = pending
                 state["failed_symbols"] = failed
-                state["status"] = "partial" if exhausted else "complete"
+                state["status"] = "partial" if (exhausted or skipped) else "complete"
                 state["current_batch"] = None
                 self._write_unlocked(state)
                 return self._public_view(state)
@@ -808,7 +812,7 @@ class HeatBackfillStore:
                 if (stop_event is not None and stop_event.is_set()) or self.pause_flag_path.exists():
                     state["status"] = "paused"
                     state["paused_at"] = finished_at
-                elif failed or failed_parts or exhausted or pending:
+                elif failed or failed_parts or exhausted or skipped or pending:
                     state["status"] = "partial" if (completed or skipped or not failed) else "failed"
                 else:
                     state["status"] = "complete"
@@ -831,11 +835,12 @@ class HeatBackfillStore:
             return _execute_locked()
 
     def reconcile_covered(self, covered_symbols: set[str]) -> tuple[dict[str, Any], int]:
-        """Reconcile an incremental checkpoint against fresh DB coverage before execution.
+        """Reconcile an incremental checkpoint against fresh DB coverage before/after execution.
 
-        Moves symbols already covered in the target window out of `pending_symbols` and
-        `failed_symbols`/`failed_partitions` into `completed_symbols`. Leaves `resync` plans
-        untouched. Returns `(public_state, skipped_count)`.
+        Moves symbols already covered in the target window out of `pending_symbols`,
+        `failed_symbols`, `exhausted_symbols`, and `skipped_symbols` (along with their
+        `failed_partitions`, `failed_classifications`, and `symbol_retry_counts`) into
+        `completed_symbols`. Leaves `resync` plans untouched. Returns `(public_state, reconciled_count)`.
         """
         self.root.mkdir(parents=True, exist_ok=True)
         lock = InterProcessFileLock(
@@ -849,53 +854,80 @@ class HeatBackfillStore:
             ):
                 return self._public_view(state), 0
             covered = {str(s).strip() for s in covered_symbols if str(s).strip()}
-            if not covered:
-                return self._public_view(state), 0
-
             pending = list(state.get("pending_symbols") or [])
             completed = list(state.get("completed_symbols") or [])
             completed_set = set(completed)
             failed = dict(state.get("failed_symbols") or {})
+            exhausted = dict(state.get("exhausted_symbols") or {})
+            skipped_map = dict(state.get("skipped_symbols") or {})
+            retry_counts = {
+                str(k): int(v) for k, v in (state.get("symbol_retry_counts") or {}).items()
+            }
+            failed_cls = dict(state.get("failed_classifications") or {})
             failed_parts = dict(state.get("failed_partitions") or {})
 
-            skipped: set[str] = set()
-            new_pending = []
+            reconciled: set[str] = set()
+            new_pending: list[str] = []
             for sym in pending:
                 if sym in covered:
-                    skipped.add(sym)
+                    reconciled.add(sym)
                 else:
                     new_pending.append(sym)
             for sym in list(failed.keys()):
                 if sym in covered:
-                    skipped.add(sym)
+                    reconciled.add(sym)
                     failed.pop(sym, None)
-                    for pk in [
-                        k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
-                    ]:
-                        failed_parts.pop(pk, None)
+                    failed_cls.pop(sym, None)
+            for sym in list(exhausted.keys()):
+                if sym in covered:
+                    reconciled.add(sym)
+                    exhausted.pop(sym, None)
+                    retry_counts.pop(sym, None)
+                    failed_cls.pop(sym, None)
+            for sym in list(skipped_map.keys()):
+                if sym in covered:
+                    reconciled.add(sym)
+                    skipped_map.pop(sym, None)
+                    failed_cls.pop(sym, None)
 
-            if not skipped:
+            removed_parts = 0
+            for pk in [
+                k for k, v in failed_parts.items() if str(v.get("symbol") or "").strip() in covered
+            ]:
+                failed_parts.pop(pk, None)
+                removed_parts += 1
+
+            target_status = (
+                "complete"
+                if (
+                    not new_pending
+                    and not failed
+                    and not failed_parts
+                    and not exhausted
+                    and not skipped_map
+                )
+                else "partial"
+                if (completed or reconciled or skipped_map or exhausted)
+                else state.get("status", "planned")
+            )
+            if not reconciled and not removed_parts and target_status == state.get("status"):
                 return self._public_view(state), 0
 
-            for sym in sorted(skipped):
+            for sym in sorted(reconciled):
                 if sym not in completed_set:
                     completed.append(sym)
                     completed_set.add(sym)
-            exhausted = dict(state.get("exhausted_symbols") or {})
-            failed_cls = dict(state.get("failed_classifications") or {})
-            for sym in skipped:
-                failed_cls.pop(sym, None)
             state["pending_symbols"] = new_pending
             state["completed_symbols"] = completed
             state["failed_symbols"] = failed
+            state["exhausted_symbols"] = exhausted
+            state["skipped_symbols"] = skipped_map
+            state["symbol_retry_counts"] = retry_counts
             state["failed_classifications"] = failed_cls
             state["failed_partitions"] = failed_parts
-            if not new_pending and not failed and not failed_parts:
-                state["status"] = "partial" if exhausted else "complete"
-            elif completed:
-                state["status"] = "partial"
+            state["status"] = target_status
             self._write_unlocked(state)
-            return self._public_view(state), len(skipped)
+            return self._public_view(state), len(reconciled)
 
 
 def build_market_sync_executor(

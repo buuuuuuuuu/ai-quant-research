@@ -467,7 +467,13 @@ def test_breadth_backfill_batched_checkpoint_and_resume(tmp_path):
             "/api/v1/market-heat/breadth/backfill",
             json={"confirm": True, "batch_size": 10, "execute": True},
         ).json()
-        assert r3["status"] == "complete" and r3["state"]["completed_count"] == 15
+        assert (
+            r3["status"] == "partial"
+            and r3["queue_done"] is True
+            and r3["all_covered"] is False
+            and r3["uncovered_security_count"] == 15
+            and r3["state"]["completed_count"] == 15
+        )
 
 
 def test_historical_industry_immutability(tmp_path):

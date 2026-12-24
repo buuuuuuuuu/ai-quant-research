@@ -26,8 +26,17 @@ class DailySyncScheduler(ManagedStockTaskManager):
         super().__init__(service, datasets=(service.dataset,), worker_name="daily-schedule")
         self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
 
-    def submit_manual(self, *, confirm: bool, actor: str) -> dict[str, Any]:
-        task, _ = self.service.request_manual_run(confirm=confirm, actor=actor)
+    def submit_manual(
+        self,
+        *,
+        confirm: bool,
+        actor: str,
+        targets: list[str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        task, _ = self.service.request_manual_run(
+            confirm=confirm, actor=actor, targets=targets, force=force
+        )
         if task["status"] == "queued":
             self.dispatch()
         return task

@@ -521,6 +521,10 @@ class BackupRestoreRequest(BaseModel):
 
 class BackupPruneRequest(BaseModel):
     apply: bool = False
+    confirm: bool = False
+    preview_token: str | None = Field(default=None, max_length=64)
+    keep_daily: int | None = Field(default=None, ge=1, le=90)
+    keep_weekly: int | None = Field(default=None, ge=0, le=52)
 
 
 class DailySyncScheduleUpdateRequest(BaseModel):
@@ -529,7 +533,7 @@ class DailySyncScheduleUpdateRequest(BaseModel):
     enabled: StrictBool
     run_time: str = Field(pattern=r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
     cadence: Literal["weekdays", "every_day", "trading_days"] = "weekdays"
-    targets: list[Literal["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master"]] = (
+    targets: list[Literal["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master", "industry_snapshot"]] = (
         Field(default_factory=lambda: ["incremental_sync"], max_length=10)
     )
     confirm: StrictBool
@@ -540,6 +544,10 @@ class DailySyncScheduleRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirm: StrictBool
+    targets: list[Literal["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master", "industry_snapshot"]] | None = (
+        Field(default=None, max_length=10)
+    )
+    force: StrictBool = False
 
 
 class CopilotConversationRequest(BaseModel):

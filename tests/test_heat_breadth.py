@@ -467,7 +467,13 @@ def test_breadth_backfill_batched_checkpoint_and_resume(tmp_path):
             "/api/v1/market-heat/breadth/backfill",
             json={"confirm": True, "batch_size": 10, "execute": True},
         ).json()
-        assert r3["status"] == "complete" and r3["state"]["completed_count"] == 15
+        assert (
+            r3["status"] == "partial"
+            and r3["queue_done"] is True
+            and r3["all_covered"] is False
+            and r3["uncovered_security_count"] == 15
+            and r3["state"]["completed_count"] == 15
+        )
 
 
 def test_historical_industry_immutability(tmp_path):
@@ -730,10 +736,13 @@ def test_real_app_backfill_executor_and_partition_failures(tmp_path, monkeypatch
                 "retry_only": True,
             },
         ).json()["state"]
-        assert r_retry["status"] == "complete"
+        assert r_retry["status"] == "partial"
+        assert r_retry["queue_done"] is True
+        assert r_retry["all_covered"] is False
         assert r_retry["completed_count"] == 10
         assert r_retry["failed_count"] == 0
         assert r_retry["failed_partition_count"] == 0
+        assert r_retry["symbol_retry_counts"] == {}
 
     def _fresh_db(name: str, syms: list[str]) -> LocalDatabase:
         s = _settings(tmp_path / name)
@@ -961,8 +970,10 @@ def test_backfill_plan_per_security_coverage_and_resync_mode(tmp_path):
         r_exec_noop = client.post(
             "/api/v1/market-heat/breadth/backfill",
             json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
-        ).json()
-        assert r_exec_noop["status"] == "complete" and r_exec_noop["executed"] is False
+        )
+        # MARKET-HEAT-10B P0-2 strictly forbids execute=True without a confirmed checkpoint.
+        assert r_exec_noop.status_code == 409
+        assert "尚未确认" in r_exec_noop.json()["detail"]
         assert exec_calls == []
         assert (
             HeatBackfillStore(settings.cache_dir / "market-archive-v1").read()["status"] == "idle"
@@ -1246,7 +1257,10 @@ def test_backfill_incremental_reconciles_external_completion(tmp_path):
         assert r_run["executed"] is True
         assert r_run["skipped_covered_count"] == 2
         assert exec_calls == [["600004"]]
-        assert r_run["state"]["status"] == "complete"
+        assert r_run["state"]["status"] == "partial"
+        assert r_run["state"]["queue_done"] is True
+        assert r_run["state"]["all_covered"] is False
+        assert r_run["state"]["uncovered_security_count"] == 1
 
         # Scenario B: Confirm a fresh checkpoint on 600004, then fill 600004 externally too.
         exec_calls.clear()

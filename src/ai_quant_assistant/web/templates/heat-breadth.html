@@ -46,6 +46,16 @@
     </section>
   </div>
 
+  <section class="zt-box" id="hb-coverage-panel" aria-label="数据覆盖进度面板">
+    <header>
+      <h2>数据覆盖进度面板</h2>
+      <span id="hb-cov-overall-badge" class="heat-muted">目标有效覆盖 ≥ 90%</span>
+    </header>
+    <div id="hb-cov-metrics" class="hb-kpis" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))"></div>
+    <p id="hb-cov-detail" class="heat-note"></p>
+    <div id="hb-cov-failures" class="heat-scroll" hidden></div>
+  </section>
+
   <div class="hb-grid">
     <section class="zt-box">
       <header><h2>行业等权上涨占比</h2><span id="hb-ind-badge" class="heat-muted"></span></header>
@@ -65,6 +75,8 @@
         <label><input type="checkbox" id="hb-allow-net"> 允许联网同步</label>
         <button type="button" id="hb-backfill-btn">确认补齐计划</button>
         <button type="button" id="hb-backfill-run">执行下一批</button>
+        <button type="button" id="hb-backfill-bg">后台继续</button>
+        <button type="button" id="hb-backfill-pause" hidden>暂停</button>
         <button type="button" id="hb-backfill-retry" hidden>仅重试失败</button>
       </div>
       <p id="hb-backfill-progress" class="heat-note"></p>

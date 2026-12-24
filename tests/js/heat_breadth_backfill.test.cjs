@@ -470,5 +470,196 @@ test("unconfirmed backfill plan keeps execute button disabled with confirm guida
   assert.match(get("note").textContent, /2026-12-22/);
 });
 
+test("coverage progress panel uses backend coverage_status/coverage_label at 69.987% and 89.984% boundaries", async () => {
+  const mkPayload = (ma20Cov, ma20Status, ma20Label, ma60Cov, ma60Status, ma60Label) => ({
+    date: "2026-12-23",
+    dates: ["2026-12-23"],
+    history: [],
+    samples: [],
+    ma20: {numerator: 100, denominator: 140, rate: 71.4, coverage: ma20Cov, coverage_status: ma20Status, coverage_label: ma20Label},
+    ma60: {numerator: 100, denominator: 140, rate: 71.4, coverage: ma60Cov, coverage_status: ma60Status, coverage_label: ma60Label},
+    low60: {count: 5, denominator: 140, rate: 3.6, coverage: 69.987, coverage_status: "insufficient_sample", coverage_label: "样本不足"},
+    high252: {count: 3, denominator: 140, rate: 2.1, coverage: 89.984, coverage_status: "low_coverage", coverage_label: "覆盖不足"},
+    industry_breadth: {rows: [], up_count: 0, total_count: 0},
+    backfill_plan: {mode: "incremental", price_basis: "qfq", available_days: 252, target_days: 252, security_count: 1000, covered_security_count: 700, uncovered_security_count: 300, status: "ready", can_execute: true},
+    backfill_state: {status: "partial", confirmed: true, mode: "incremental", batch_size: 50, total_symbols: 10, completed_count: 7, skipped_count: 1, failed_count: 1, exhausted_count: 1, pending_count: 0, remaining_batches: 0, failed_details: [{symbol: "600003", classification: "api_failure", error: "timeout (1/1)", retryable: false, exhausted: true}]},
+  });
+
+  // 69.987% rounds to 70.0% on display, yet backend marks insufficient_sample -> MUST render 样本不足!
+  const h1 = harness(async () => ({
+    ok: true,
+    json: async () => mkPayload(69.987, "insufficient_sample", "样本不足", 89.984, "low_coverage", "覆盖不足"),
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.match(h1.get("cov-metrics").innerHTML, /70\.0%<\/strong><small>样本不足<\/small>/);
+  assert.match(h1.get("cov-metrics").innerHTML, /90\.0%<\/strong><small>覆盖不足<\/small>/);
+  assert.match(h1.get("cov-overall-badge").textContent, /70\.0%（样本不足）/);
+  assert.match(h1.get("cov-detail").textContent, /成功 7 · 跳过 1 · 失败 1 · 重试耗尽 1/);
+  assert.match(h1.get("backfill-progress").textContent, /重试耗尽 1 只/);
+  assert.match(h1.get("cov-failures").innerHTML, /否（已达上限）/);
+
+  // 89.984% rounds to 90.0% on display, yet backend marks low_coverage -> MUST render 覆盖不足 (NOT 覆盖充足)!
+  const h2 = harness(async () => ({
+    ok: true,
+    json: async () => mkPayload(89.984, "low_coverage", "覆盖不足", 90.0, "sufficient", "覆盖充足"),
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.match(h2.get("cov-metrics").innerHTML, /90\.0%<\/strong><small>覆盖不足<\/small>/);
+  assert.match(h2.get("cov-metrics").innerHTML, /90\.0%<\/strong><small>覆盖充足<\/small>/);
+  assert.match(h2.get("cov-overall-badge").textContent, /90\.0%（覆盖不足）/);
+});
+
+test("background_error persists after auto-refresh load when background job stops with error", async () => {
+  let scheduled = null;
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const elements = {};
+  const byId = id => (elements[id] ??= makeEl(id));
+  const root = byId("hb-root");
+  root.dataset = {demo: "0", day: ""};
+  byId("hb-sync-mode").value = "incremental";
+  byId("hb-batch-size").value = "50";
+  byId("hb-allow-net").checked = true;
+  let loadCalls = 0;
+  const context = vm.createContext({
+    URLSearchParams,
+    Option: function(t, v) { return {text: t, value: v}; },
+    confirm: () => true,
+    console,
+    setTimeout: fn => { scheduled = fn; return 1; },
+    clearTimeout: () => { scheduled = null; },
+    fetch: async url => {
+      const u = String(url);
+      if (u.includes("/backfill/status")) {
+        return {
+          ok: true,
+          json: async () => ({
+            background_running: false,
+            pause_requested: false,
+            background_error: "磁盘空间不足，已终止后台任务",
+            state: {status: "partial", confirmed: true, mode: "incremental", batch_size: 50, total_symbols: 10, completed_count: 2, pending_count: 8, failed_count: 0, exhausted_count: 0, remaining_batches: 1},
+          }),
+        };
+      }
+      loadCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          date: "2026-12-23",
+          dates: ["2026-12-23"],
+          history: [],
+          samples: [],
+          industry_breadth: {rows: [], up_count: 0, total_count: 0},
+          backfill_background_running: loadCalls === 1,
+          backfill_plan: {mode: "incremental", price_basis: "qfq", available_days: 200, target_days: 252, security_count: 10, covered_security_count: 2, uncovered_security_count: 8, status: "ready"},
+          backfill_state: {status: loadCalls === 1 ? "running" : "partial", confirmed: true, mode: "incremental", batch_size: 50, total_symbols: 10, completed_count: 2, pending_count: 8, failed_count: 0, exhausted_count: 0, remaining_batches: 1},
+        }),
+      };
+    },
+    window: {WorkbenchCharts: {draw() {}, clear() {}}},
+    document: {getElementById: byId, activeElement: null, querySelector: () => root},
+  });
+  vm.runInContext(source, context);
+  await new Promise(r => setImmediate(r));
+  assert.equal(typeof scheduled, "function");
+  await scheduled();
+  await new Promise(r => setImmediate(r));
+  assert.equal(loadCalls, 2);
+  assert.match(byId("hb-error").textContent, /后台补齐异常：磁盘空间不足，已终止后台任务/);
+  assert.equal(origSetTimeout, global.setTimeout);
+  assert.equal(origClearTimeout, global.clearTimeout);
+});
+
+test("queue done with skipped or uncovered securities never displays complete", async () => {
+  const {get} = harness(async () => ({
+    ok: true,
+    json: async () => ({
+      date: "2026-12-23",
+      dates: ["2026-12-23"],
+      history: [],
+      samples: [],
+      industry_breadth: {rows: [], up_count: 0, total_count: 0},
+      backfill_plan: {
+        mode: "incremental",
+        price_basis: "qfq",
+        available_days: 252,
+        target_days: 252,
+        security_count: 2,
+        covered_security_count: 1,
+        uncovered_security_count: 1,
+        window_start: "2026-12-14",
+        window_end: "2026-12-18",
+        status: "ready",
+        can_execute: true,
+      },
+      backfill_state: {
+        status: "partial",
+        confirmed: true,
+        mode: "incremental",
+        batch_size: 10,
+        total_symbols: 2,
+        completed_count: 1,
+        pending_count: 0,
+        skipped_count: 1,
+        skipped_reason_counts: {no_data: 1},
+        failed_count: 0,
+        exhausted_count: 0,
+        remaining_batches: 0,
+      },
+    }),
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.match(get("backfill-progress").textContent, /队列部分完成\/有未覆盖项/);
+  assert.match(get("backfill-progress").textContent, /队列已执行完毕，但仍有未覆盖项（实际未覆盖 1 只）/);
+  assert.doesNotMatch(get("backfill-progress").textContent, /断点状态：已完成/);
+});
+
+test("page never displays 已完成 alongside 仍有未覆盖项 even if checkpoint status is stale complete", async () => {
+  const {get} = harness(async () => ({
+    ok: true,
+    json: async () => ({
+      date: "2026-12-18",
+      dates: ["2026-12-18"],
+      history: [],
+      samples: [],
+      industry_breadth: {rows: [], up_count: 0, total_count: 0},
+      backfill_plan: {
+        mode: "incremental",
+        price_basis: "qfq",
+        available_days: 252,
+        target_days: 252,
+        security_count: 2,
+        covered_security_count: 1,
+        uncovered_security_count: 1,
+        window_start: "2025-12-01",
+        window_end: "2026-12-18",
+        status: "ready",
+        can_execute: true,
+      },
+      backfill_state: {
+        status: "complete",
+        queue_done: true,
+        all_covered: false,
+        uncovered_security_count: 1,
+        confirmed: true,
+        mode: "incremental",
+        batch_size: 10,
+        total_symbols: 2,
+        completed_count: 2,
+        pending_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        exhausted_count: 0,
+        remaining_batches: 0,
+      },
+    }),
+  }));
+  await new Promise(r => setImmediate(r));
+  const txt = get("backfill-progress").textContent;
+  assert.match(txt, /队列部分完成\/有未覆盖项/);
+  assert.match(txt, /仍有未覆盖项（实际未覆盖 1 只）/);
+  assert.doesNotMatch(txt, /断点状态：已完成/);
+  assert.equal(get("backfill-run").disabled, false);
+});
 
 

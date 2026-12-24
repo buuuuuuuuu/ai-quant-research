@@ -405,7 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
     operation_backup = operation_commands.add_parser("backup", help="创建一致性 DuckDB 备份")
     operation_backup.add_argument("--backup-dir", type=Path)
     operation_backup.add_argument(
-        "--apply-retention", action="store_true", help="备份成功后按保留策略清理旧备份"
+        "--apply-retention",
+        action="store_true",
+        help="兼容旧参数：默认不再自动删除旧备份；如需清理请使用 backup-prune 先预览再确认执行",
     )
     operation_backup_list = operation_commands.add_parser("backup-list", help="查看数据库备份")
     operation_backup_list.add_argument("--include-deleted", action="store_true")
@@ -418,8 +420,16 @@ def build_parser() -> argparse.ArgumentParser:
         "backup-prune", help="预演或执行数据库备份保留策略"
     )
     operation_backup_prune.add_argument(
-        "--apply", action="store_true", help="明确允许删除符合保留策略的过期备份"
+        "--apply", action="store_true", help="明确允许删除符合保留策略的过期备份（需配合 --confirm 与 --preview-token）"
     )
+    operation_backup_prune.add_argument(
+        "--confirm", action="store_true", help="二次确认执行备份清理"
+    )
+    operation_backup_prune.add_argument(
+        "--preview-token", help="预览阶段返回的 preview_token（清单变化时会被拒绝）"
+    )
+    operation_backup_prune.add_argument("--keep-daily", type=int)
+    operation_backup_prune.add_argument("--keep-weekly", type=int)
     operation_backup_relocate = operation_commands.add_parser(
         "backup-relocate", help="生产迁移后重新绑定已复制的备份文件路径"
     )
@@ -998,7 +1008,22 @@ def main() -> None:
         elif args.ops_command == "backup-verify":
             payload = backup_service.verify(args.backup_id)
         elif args.ops_command == "backup-prune":
-            payload = backup_service.prune(dry_run=not args.apply)
+            if args.apply and (not args.confirm or not args.preview_token):
+                raise SystemExit(
+                    "执行备份清理前必须先运行 `ai-quant ops backup-prune` 获取 preview_token，"
+                    "再同时传入 --apply --confirm --preview-token <TOKEN>"
+                )
+            try:
+                payload = backup_service.prune(
+                    dry_run=not args.apply,
+                    confirm=bool(args.confirm),
+                    preview_token=args.preview_token,
+                    keep_daily=args.keep_daily,
+                    keep_weekly=args.keep_weekly,
+                    actor="cli",
+                )
+            except (ValueError, RuntimeError) as exc:
+                raise SystemExit(str(exc)) from exc
         elif args.ops_command == "backup-relocate":
             payload = backup_service.relocate(args.old_data_dir)
         elif args.ops_command == "restore":

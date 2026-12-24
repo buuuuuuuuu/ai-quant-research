@@ -407,7 +407,7 @@ def test_p1_1_schedule_disjoint_partial_failed_dedup_and_benchmark(tmp_path: Pat
     class StubSync:
         calls = 0
 
-        def run(self, *, as_of):
+        def run(self, *, as_of, force=False):
             self.calls += 1
             return {"status": "succeeded", "task_id": "sync-1"}
 
@@ -782,7 +782,7 @@ def test_round1_p1_1_cross_source_dedup_and_force_semantics(tmp_path: Path) -> N
     class _NoCallSync:
         calls = 0
 
-        def run(self, *, as_of):
+        def run(self, *, as_of, force=False):
             self.calls += 1
             return {"status": "succeeded", "task_id": "new"}
 
@@ -834,3 +834,274 @@ def test_round1_p1_2_intermediate_status_not_recovered(tmp_path: Path) -> None:
     q = mon.quality()
     assert q["active_failed_count"] == 2
     assert q["recovered_failed_count"] == 0
+
+
+def test_round2_item1_backup_systemd_cli_and_retention_isolation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import sys
+
+    from ai_quant_assistant.cli import main
+
+    # 1. Default scheduled systemd backup unit MUST NOT pass --apply-retention.
+    unit = (
+        Path(__file__).resolve().parents[1] / "deploy/systemd/ai-quant-backup.service"
+    ).read_text(encoding="utf-8")
+    assert "--apply-retention" not in unit
+    assert "ai-quant ops backup" in unit
+
+    settings = _settings(tmp_path / "bkp_r2")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(db.layout.root / ".operations.lock")
+    backups = DatabaseBackupService(
+        database=db,
+        backup_dir=settings.resolved_backup_dir,
+        tasks=tasks,
+        operation_lock=op_lock,
+        audit=audit,
+    )
+
+    # 2. apply_retention=True WITHOUT confirm/preview_token MUST NOT delete or fail backup!
+    r1 = backups.run(apply_retention=True)
+    assert r1["status"] == "succeeded"
+    assert tasks.get(r1["task_id"])["status"] == "succeeded"
+    assert r1["retention"]["status"] == "skipped_requires_confirmation"
+    assert r1["retention"]["applied"] is False
+    assert len(backups.list()) == 1
+
+    # 3. apply_retention=True WITH bad preview_token -> retention fails, backup STILL succeeded!
+    r2 = backups.run(apply_retention=True, confirm=True, preview_token="wrong-token")
+    assert r2["status"] == "succeeded"
+    assert tasks.get(r2["task_id"])["status"] == "succeeded"
+    assert r2["retention"]["status"] == "failed"
+    assert len(backups.list()) == 2
+
+    # 4. Legacy CLI `ops backup --apply-retention` stays compatible, skips delete, backup succeeds.
+    monkeypatch.setenv("AI_QUANT_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("AI_QUANT_DUCKDB_PATH", str(settings.duckdb_path))
+    monkeypatch.setattr(sys, "argv", ["ai-quant", "ops", "backup", "--apply-retention"])
+    main()
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "succeeded"
+    assert cli_out["retention"]["status"] == "skipped_requires_confirmation"
+    assert len(backups.list()) == 3
+
+    # 5. CLI `ops backup-prune --apply` without --confirm / --preview-token MUST exit non-zero.
+    monkeypatch.setattr(sys, "argv", ["ai-quant", "ops", "backup-prune", "--apply"])
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+    assert exc_info.value.code != 0
+    assert len(backups.list()) == 3
+
+
+def test_round2_item2_backfill_exhausted_not_complete_and_structured_classification(
+    tmp_path: Path,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from ai_quant_assistant.api.app import create_app
+
+    bf = HeatBackfillStore(tmp_path / "bf_r2")
+    syms = ["600001", "600002", "600003", "600004"]
+    bf.confirm_plan(
+        symbols=syms,
+        start_date="2026-01-01",
+        end_date="2026-12-23",
+        batch_size=10,
+        max_symbol_retries=1,
+    )
+
+    def _exec(chunk, sd, ed):
+        return {
+            "rows_written": 10,
+            # Structured 'suspended' MUST NOT be overridden by 'timeout' in reason text!
+            "skipped": {
+                "600001": {"classification": "suspended", "reason": "upstream timeout error"}
+            },
+            # Structured 'no_data' in failed dict MUST route to skipped (never retry queue)!
+            "failed": {
+                "600002": {"classification": "no_data", "error": "http 502 no data"},
+                "600003": {"classification": "api_failure", "error": "upstream 502"},
+            },
+        }
+
+    st = bf.run_next_batch(executor=_exec, max_batches=1)
+    assert st["status"] == "partial"
+    assert st["completed_count"] == 1
+    assert st["skipped_count"] == 2
+    assert st["skipped_reason_counts"] == {"suspended": 1, "no_data": 1}
+    assert st["failed_count"] == 0
+    assert st["exhausted_count"] == 1
+    assert st["exhausted_symbols"] == ["600003"]
+
+    # reconcile_covered with unrelated covered symbol MUST NOT turn exhausted into complete!
+    rec, _ = bf.reconcile_covered({"600004"})
+    assert rec["exhausted_count"] == 1
+    assert rec["status"] == "partial"
+
+    # API route MUST return status='partial' (NOT 'complete') when exhausted_count > 0!
+    settings = _settings(tmp_path / "api_r2")
+    app = create_app(settings=settings)
+    app.state.breadth_backfill_executor = _exec
+    route_bf = HeatBackfillStore(settings.cache_dir / "market-archive-v1")
+    db = app.state.database
+    db.initialize()
+    with db.connect() as conn:
+        for i, sym in enumerate(syms):
+            conn.execute(
+                """INSERT INTO security_master (security_id, symbol, name, exchange, status, list_date, source, source_batch_id, updated_at)
+                   VALUES (?, ?, ?, 'SSE', 'active', '2020-01-01', 'test', 'b0', CURRENT_TIMESTAMP)""",
+                [f"SEC.{sym}", sym, f"股{i}"],
+            )
+    # Use a client to preview plan window first, then seed exhausted checkpoint matching that window.
+    client = TestClient(app)
+    b_res = client.get("/api/v1/market-heat/breadth")
+    assert b_res.status_code == 200
+    plan = b_res.json()["backfill_plan"]
+    route_bf.confirm_plan(
+        symbols=syms,
+        start_date=plan["window_start"],
+        end_date=plan["window_end"],
+        batch_size=10,
+        target_days=plan["target_days"],
+        mode="incremental",
+        max_symbol_retries=1,
+    )
+    route_bf.run_next_batch(executor=_exec, max_batches=1)
+    post = client.post(
+        "/api/v1/market-heat/breadth/backfill",
+        json={
+            "confirm": True,
+            "execute": True,
+            "allow_network": True,
+            "mode": "incremental",
+            "batch_size": 10,
+            "start_date": plan["window_start"],
+            "end_date": plan["window_end"],
+            "target_days": plan["target_days"],
+        },
+    )
+    assert post.status_code == 200
+    body = post.json()
+    assert body["executed"] is False
+    assert body["status"] == "partial"
+    assert body["state"]["exhausted_count"] == 1
+    assert "重试上限" in body["message"]
+
+
+def test_round2_item3_force_propagates_and_partial_sync_does_not_skip_full(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime as _dt
+
+    from ai_quant_assistant.storage import operations as ops_mod
+    from ai_quant_assistant.storage.daily_schedule import SHANGHAI
+
+    settings = _settings(tmp_path / "force_r2")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(db.layout.root / ".operations.lock")
+    as_of_day = _dt.now(SHANGHAI).date()
+
+    class _FakeProvider:
+        name = "fake"
+
+    # Stub stages inside IncrementalSyncService so we exercise real task/result/dedup persistence.
+    def _fake_stage(self, name, fn, *args, **kwargs):
+        return {"status": "published", "row_count": 1, "windows": {}}
+
+    monkeypatch.setattr(ops_mod.IncrementalSyncService, "_run_stage", _fake_stage)
+    monkeypatch.setattr(ops_mod.IncrementalSyncService, "_symbols", lambda self: ("600001", "600002"))
+    monkeypatch.setattr(ops_mod.IncrementalSyncService, "_start_date", lambda *a, **kw: date(2026, 12, 1))
+
+    real_inc = ops_mod.IncrementalSyncService(
+        database=db, settings=settings, provider=_FakeProvider(), tasks=tasks, operation_lock=op_lock, audit=audit
+    )
+    sched = DailySyncScheduleService(
+        database=db, tasks=tasks, audit=audit, sync_service=real_inc
+    )
+    sched.update(
+        enabled=True,
+        run_time="18:30",
+        cadence="weekdays",
+        targets=["incremental_sync"],
+        confirm=True,
+    )
+
+    # 1. Partial-symbol sync succeeds -> MUST NOT suppress full-market incremental_sync!
+    partial_res = real_inc.run(as_of=as_of_day, symbols=("600519",), force=False)
+    assert partial_res["status"] == "succeeded"
+    assert partial_res["scope"] == "partial"
+    assert sched.has_succeeded_dataset_today("incremental_sync", as_of_day) is False
+
+    # 2. First real schedule run executes full sync (not skipped by partial sync).
+    run_now = _dt.now(SHANGHAI)
+    tm1, _ = sched.request_manual_run(
+        confirm=True, now=run_now, targets=["incremental_sync"], force=False
+    )
+    res1 = sched.run(tm1["task_id"])
+    assert res1["status"] == "succeeded"
+    assert res1["result"]["deduplicated_targets"] == []
+
+    # Count full-scope succeeded sync tasks created (partial excluded -> 1).
+    with db.connect(read_only=True) as conn:
+        full_before = conn.execute(
+            """SELECT COUNT(*) FROM operation_task
+               WHERE task_type='sync' AND status='succeeded'
+                 AND json_extract_string(result_json, '$.scope') = 'full'"""
+        ).fetchone()[0]
+    assert full_before == 1
+
+    # 3. Non-forced schedule rerun skips due to full-market completion.
+    tm2, _ = sched.request_manual_run(
+        confirm=True, now=run_now, targets=["incremental_sync"], force=False
+    )
+    res2 = sched.run(tm2["task_id"])
+    assert res2["result"]["deduplicated_targets"] == ["incremental_sync"]
+
+    # 4. Forced schedule rerun MUST pass force=True to real IncrementalSyncService and execute again!
+    tm3, _ = sched.request_manual_run(
+        confirm=True, now=run_now, targets=["incremental_sync"], force=True
+    )
+    res3 = sched.run(tm3["task_id"])
+    assert res3["status"] == "succeeded"
+    assert res3["result"]["deduplicated_targets"] == []
+    assert res3["result"]["force"] is True
+    with db.connect(read_only=True) as conn:
+        full_after = conn.execute(
+            """SELECT COUNT(*) FROM operation_task
+               WHERE task_type='sync' AND status='succeeded'
+                 AND json_extract_string(result_json, '$.scope') = 'full'"""
+        ).fetchone()[0]
+    assert full_after == 2
+
+
+def test_round2_item5_industry_snapshot_schedule_ui_and_roundtrip(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "src/ai_quant_assistant/web/templates/workbench.html").read_text(encoding="utf-8")
+    js = (root / "src/ai_quant_assistant/web/static/workbench.js").read_text(encoding="utf-8")
+    assert 'name="schedule-target" value="industry_snapshot"' in html
+    assert "行业分类快照" in html
+    assert 'industry_snapshot: "行业分类快照"' in js
+
+    settings = _settings(tmp_path / "ind_sched_r2")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    svc = DailySyncScheduleService(
+        database=db, tasks=OperationTaskRepository(db), audit=OperationAuditRepository(db)
+    )
+    saved = svc.update(
+        enabled=True,
+        run_time="18:30",
+        cadence="trading_days",
+        targets=["market_heat", "industry_snapshot"],
+        confirm=True,
+    )
+    assert "industry_snapshot" in saved["targets"]
+    assert "industry_snapshot" in svc.get()["targets"]
+

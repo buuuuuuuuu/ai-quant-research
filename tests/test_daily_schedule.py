@@ -296,7 +296,7 @@ def test_multi_target_runner_executes_in_order_and_isolates_failures(tmp_path: P
         def __init__(self, fail_lock: bool = False) -> None:
             self.fail_lock = fail_lock
 
-        def run(self, *, as_of: date) -> dict[str, Any]:
+        def run(self, *, as_of: date, force: bool = False) -> dict[str, Any]:
             call_log.append(f"incremental_sync:{as_of.isoformat()}")
             if self.fail_lock:
                 raise RuntimeError("another synchronization, backup, or backtest is already running")

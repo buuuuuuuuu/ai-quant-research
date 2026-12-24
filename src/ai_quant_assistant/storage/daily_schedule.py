@@ -688,10 +688,22 @@ class DailySyncScheduleService:
                       AND status = 'succeeded'
                       AND result_json IS NOT NULL
                       AND COALESCE(json_extract_string(result_json, '$.dataset'), '') != ?
-                      AND CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
+                      AND COALESCE(json_extract_string(result_json, '$.status'), 'succeeded') = 'succeeded'
+                      AND COALESCE(json_extract_string(result_json, '$.scope'), 'full') = 'full'
+                      AND (
+                          spec_json IS NULL
+                          OR json_array_length(COALESCE(json_extract(spec_json, '$.symbols'), json('[]'))) = 0
+                      )
+                      AND (
+                          json_extract_string(result_json, '$.as_of') = ?
+                          OR (
+                              json_extract_string(result_json, '$.as_of') IS NULL
+                              AND CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
+                          )
+                      )
                     LIMIT 1
                     """,
-                    [self.dataset, as_of_str],
+                    [self.dataset, as_of_str, as_of_str],
                 ).fetchone()
                 standalone_sync = s_row is not None
         if standalone_sync:
@@ -944,6 +956,7 @@ class DailySyncScheduleService:
                     code,
                     as_of=as_of,
                     actor=actor,
+                    force=force,
                     report=lambda detail, pct=base_progress, lbl=label: report(
                         pct, f"{lbl}：{detail}"
                     ),
@@ -1053,6 +1066,7 @@ class DailySyncScheduleService:
         *,
         as_of: date,
         actor: str,
+        force: bool = False,
         report: Callable[[str], None],
     ) -> dict[str, Any]:
         label = SCHEDULE_TARGET_LABELS.get(code, code)
@@ -1061,7 +1075,7 @@ class DailySyncScheduleService:
                 if self.sync_service is None:
                     raise RuntimeError("增量同步服务未配置")
                 try:
-                    outcome = self.sync_service.run(as_of=as_of)
+                    outcome = self.sync_service.run(as_of=as_of, force=force)
                 except RuntimeError as exc:
                     text = str(exc)
                     if "already running" in text:

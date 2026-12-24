@@ -77,6 +77,7 @@ class HeatBackfillStore:
             failed_symbols={},
             exhausted_symbols={},
             symbol_retry_counts={},
+            failed_classifications={},
             failed_partitions={},
             batches=[],
             current_batch=None,
@@ -178,6 +179,9 @@ class HeatBackfillStore:
         retry_counts = {
             str(k): int(v) for k, v in (state.get("symbol_retry_counts") or {}).items()
         }
+        failed_cls_map = {
+            str(k): str(v) for k, v in (state.get("failed_classifications") or {}).items()
+        }
         failed = len(failed_map)
         failed_parts = dict(state.get("failed_partitions") or {})
         batch_size = max(1, int(state.get("batch_size") or 50))
@@ -190,8 +194,17 @@ class HeatBackfillStore:
             {
                 "symbol": sym,
                 "error": str(err),
-                "classification": classify_backfill_skip(str(err)),
-                "retryable": classify_backfill_skip(str(err)) == "api_failure",
+                "classification": (
+                    failed_cls_map[sym]
+                    if failed_cls_map.get(sym) in VALID_SKIP_REASONS
+                    else classify_backfill_skip(str(err))
+                ),
+                "retryable": (
+                    failed_cls_map[sym]
+                    if failed_cls_map.get(sym) in VALID_SKIP_REASONS
+                    else classify_backfill_skip(str(err))
+                )
+                == "api_failure",
                 "exhausted": False,
                 "attempts": retry_counts.get(sym, 0),
             }
@@ -298,6 +311,7 @@ class HeatBackfillStore:
                 failed_symbols={},
                 exhausted_symbols={},
                 symbol_retry_counts={},
+                failed_classifications={},
                 failed_partitions={},
                 batches=[],
                 current_batch=None,
@@ -452,6 +466,9 @@ class HeatBackfillStore:
             retry_counts: dict[str, int] = {
                 str(k): int(v) for k, v in (state.get("symbol_retry_counts") or {}).items()
             }
+            failed_cls: dict[str, str] = {
+                str(k): str(v) for k, v in (state.get("failed_classifications") or {}).items()
+            }
             failed_parts: dict[str, dict[str, Any]] = dict(state.get("failed_partitions") or {})
             batches: list[dict[str, Any]] = list(state.get("batches") or [])
             sym_retry_limit = max(
@@ -469,6 +486,7 @@ class HeatBackfillStore:
             for s in list(failed.keys()):
                 if s in skipped or s in exhausted:
                     failed.pop(s, None)
+                    failed_cls.pop(s, None)
 
             if not pending and not failed and not failed_parts:
                 state["pending_symbols"] = pending
@@ -535,6 +553,7 @@ class HeatBackfillStore:
                 try:
                     if last_exc is not None:
                         raise last_exc
+                    batch_failed_cls: dict[str, str] = {}
                     if isinstance(outcome, int):
                         rows_written = outcome
                         batch_failed: dict[str, str] = {}
@@ -548,11 +567,15 @@ class HeatBackfillStore:
                         for sk_sym, sk_val in raw_skip.items():
                             sk_str = str(sk_sym)
                             if isinstance(sk_val, dict):
-                                cls = classify_backfill_skip(
-                                    sk_val.get("reason") or sk_val.get("classification"),
-                                    listing_days=sk_val.get("listing_days"),
-                                    target_days=int(state.get("target_days") or 252),
-                                )
+                                raw_cls = str(sk_val.get("classification") or "").strip()
+                                if raw_cls in VALID_SKIP_REASONS:
+                                    cls = raw_cls
+                                else:
+                                    cls = classify_backfill_skip(
+                                        sk_val.get("reason") or raw_cls,
+                                        listing_days=sk_val.get("listing_days"),
+                                        target_days=int(state.get("target_days") or 252),
+                                    )
                                 reason_text = str(sk_val.get("reason") or cls)
                             else:
                                 cls = classify_backfill_skip(
@@ -562,6 +585,7 @@ class HeatBackfillStore:
                                 reason_text = str(sk_val)
                             if cls == "api_failure":
                                 batch_failed.setdefault(sk_str, reason_text)
+                                batch_failed_cls.setdefault(sk_str, "api_failure")
                             else:
                                 batch_skipped[sk_str] = {
                                     "classification": cls,
@@ -570,8 +594,23 @@ class HeatBackfillStore:
                                 }
                         for k, v in ((outcome or {}).get("failed") or {}).items():
                             k_str = str(k)
-                            v_str = str(v)
-                            cls = classify_backfill_skip(v_str, target_days=int(state.get("target_days") or 252))
+                            if isinstance(v, dict):
+                                v_str = str(v.get("error") or v.get("reason") or v.get("classification") or "")
+                                raw_cls = str(v.get("classification") or "").strip()
+                                cls = (
+                                    raw_cls
+                                    if raw_cls in VALID_SKIP_REASONS
+                                    else classify_backfill_skip(
+                                        v_str,
+                                        listing_days=v.get("listing_days"),
+                                        target_days=int(state.get("target_days") or 252),
+                                    )
+                                )
+                            else:
+                                v_str = str(v)
+                                cls = classify_backfill_skip(
+                                    v_str, target_days=int(state.get("target_days") or 252)
+                                )
                             if cls != "api_failure":
                                 # Non-retryable classification MUST NOT enter retry queue.
                                 batch_skipped.setdefault(
@@ -584,6 +623,7 @@ class HeatBackfillStore:
                                 )
                             else:
                                 batch_failed[k_str] = v_str
+                                batch_failed_cls[k_str] = cls
                         raw_fp = (outcome or {}).get("failed_partitions") or {}
                         batch_failed_parts = {
                             str(pk): (
@@ -595,7 +635,14 @@ class HeatBackfillStore:
                             psym = str(info.get("symbol") or "").strip()
                             if psym and psym not in batch_failed and psym not in batch_skipped:
                                 err_txt = str(info.get("error") or f"partition failed: {pk}")
-                                cls = classify_backfill_skip(err_txt, target_days=int(state.get("target_days") or 252))
+                                raw_cls = str(info.get("classification") or "").strip()
+                                cls = (
+                                    raw_cls
+                                    if raw_cls in VALID_SKIP_REASONS
+                                    else classify_backfill_skip(
+                                        err_txt, target_days=int(state.get("target_days") or 252)
+                                    )
+                                )
                                 if cls != "api_failure":
                                     batch_skipped[psym] = {
                                         "classification": cls,
@@ -604,12 +651,14 @@ class HeatBackfillStore:
                                     }
                                 else:
                                     batch_failed[psym] = err_txt
+                                    batch_failed_cls[psym] = cls
 
                     succeeded = [
                         s for s in chunk if s not in batch_failed and s not in batch_skipped
                     ]
                     for sym in succeeded:
                         failed.pop(sym, None)
+                        failed_cls.pop(sym, None)
                         exhausted.pop(sym, None)
                         skipped.pop(sym, None)
                         for pk in [
@@ -621,6 +670,7 @@ class HeatBackfillStore:
                             completed_set.add(sym)
                     for sym, sk_info in batch_skipped.items():
                         failed.pop(sym, None)
+                        failed_cls.pop(sym, None)
                         exhausted.pop(sym, None)
                         for pk in [
                             k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
@@ -638,16 +688,19 @@ class HeatBackfillStore:
                             failed_parts.pop(pk, None)
                         count = retry_counts.get(sym, 0) + 1
                         retry_counts[sym] = count
+                        sym_cls = batch_failed_cls.get(sym, "api_failure")
                         if count >= sym_retry_limit:
                             failed.pop(sym, None)
+                            failed_cls.pop(sym, None)
                             exhausted[sym] = {
-                                "classification": "api_failure",
+                                "classification": sym_cls,
                                 "error": f"{err}（已达重试上限 {count}/{sym_retry_limit}）",
                                 "attempts": count,
                                 "exhausted_at": _now_iso(),
                             }
                         else:
                             failed[sym] = err
+                            failed_cls[sym] = sym_cls
                     for pk, info in batch_failed_parts.items():
                         psym = str(info.get("symbol") or "").strip()
                         if psym not in skipped:
@@ -730,6 +783,7 @@ class HeatBackfillStore:
                     state["completed_symbols"] = completed
                     state["skipped_symbols"] = skipped
                     state["failed_symbols"] = failed
+                    state["failed_classifications"] = failed_cls
                     state["exhausted_symbols"] = exhausted
                     state["symbol_retry_counts"] = retry_counts
                     state["failed_partitions"] = failed_parts
@@ -744,6 +798,7 @@ class HeatBackfillStore:
                 state["completed_symbols"] = completed
                 state["skipped_symbols"] = skipped
                 state["failed_symbols"] = failed
+                state["failed_classifications"] = failed_cls
                 state["exhausted_symbols"] = exhausted
                 state["symbol_retry_counts"] = retry_counts
                 state["failed_partitions"] = failed_parts
@@ -826,12 +881,17 @@ class HeatBackfillStore:
                 if sym not in completed_set:
                     completed.append(sym)
                     completed_set.add(sym)
+            exhausted = dict(state.get("exhausted_symbols") or {})
+            failed_cls = dict(state.get("failed_classifications") or {})
+            for sym in skipped:
+                failed_cls.pop(sym, None)
             state["pending_symbols"] = new_pending
             state["completed_symbols"] = completed
             state["failed_symbols"] = failed
+            state["failed_classifications"] = failed_cls
             state["failed_partitions"] = failed_parts
             if not new_pending and not failed and not failed_parts:
-                state["status"] = "complete"
+                state["status"] = "partial" if exhausted else "complete"
             elif completed:
                 state["status"] = "partial"
             self._write_unlocked(state)

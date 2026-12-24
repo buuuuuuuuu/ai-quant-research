@@ -136,7 +136,11 @@ class IncrementalSyncService:
                                 "message": "今日应用内调度已完成 incremental_sync，独立同步自动跳过（force=true 可强制重跑）",
                                 "failed_datasets": [],
                             }
-                    elif payload.get("status") == "succeeded" and payload.get("as_of") == today.isoformat():
+                    elif (
+                        payload.get("status") == "succeeded"
+                        and payload.get("as_of") == today.isoformat()
+                        and payload.get("scope", "full") == "full"
+                    ):
                         return {
                             "status": "succeeded",
                             "deduplicated": True,
@@ -146,10 +150,13 @@ class IncrementalSyncService:
                         }
             except Exception:  # noqa: BLE001
                 logger.warning("dedup pre-check failed; continuing incremental sync", exc_info=True)
+        task_spec: dict[str, Any] = {"as_of": today.isoformat()}
+        if symbols is not None:
+            task_spec["symbols"] = list(symbols)
         task = (
             self.tasks.get(task_id)
             if task_id is not None
-            else self.tasks.create("sync", spec={"as_of": today.isoformat()}, message="等待增量同步")
+            else self.tasks.create("sync", spec=task_spec, message="等待增量同步")
         )
         task_id = task["task_id"]
         progress_value = 1
@@ -279,6 +286,7 @@ class IncrementalSyncService:
                     ),
                     "task_id": task_id,
                     "as_of": today.isoformat(),
+                    "scope": "partial" if symbols is not None else "full",
                     "symbols": list(selected_symbols),
                     "provider": self.provider.name,
                     "windows": {
@@ -531,6 +539,10 @@ class DatabaseBackupService:
         *,
         task_id: str | None = None,
         apply_retention: bool = False,
+        confirm: bool = False,
+        preview_token: str | None = None,
+        keep_daily: int | None = None,
+        keep_weekly: int | None = None,
         actor: str = "system",
     ) -> dict[str, Any]:
         task = (
@@ -573,9 +585,6 @@ class DatabaseBackupService:
                     object_id=result["backup_id"],
                     details={"size_bytes": result["size_bytes"]},
                 )
-            if apply_retention:
-                result["retention"] = self.prune(dry_run=False, actor=actor)
-            return result
         except Exception as exc:
             self.tasks.update(
                 task_id,
@@ -589,6 +598,54 @@ class DatabaseBackupService:
                     "backup_failed", actor=actor, outcome="failure", details={"error": str(exc)}
                 )
             raise
+        if apply_retention:
+            if not confirm or not preview_token:
+                retention_info = {
+                    "status": "skipped_requires_confirmation",
+                    "dry_run": True,
+                    "applied": False,
+                    "error": (
+                        "备份已创建成功；清理旧备份须先运行预览获取 preview_token "
+                        "并提供 confirm=true，已跳过自动清理"
+                    ),
+                }
+                if self.audit is not None:
+                    self.audit.record(
+                        "backup_retention_skipped",
+                        actor=actor,
+                        outcome="warning",
+                        object_type="database_backup",
+                        object_id=result["backup_id"],
+                        details={"reason": "requires_preview_and_confirmation"},
+                    )
+                result["retention"] = retention_info
+            else:
+                try:
+                    result["retention"] = self.prune(
+                        dry_run=False,
+                        confirm=True,
+                        preview_token=preview_token,
+                        keep_daily=keep_daily,
+                        keep_weekly=keep_weekly,
+                        actor=actor,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result["retention"] = {
+                        "status": "failed",
+                        "applied": False,
+                        "error": str(exc),
+                    }
+                    if self.audit is not None:
+                        self.audit.record(
+                            "backup_retention_failed",
+                            actor=actor,
+                            outcome="warning",
+                            object_type="database_backup",
+                            object_id=result["backup_id"],
+                            details={"error": str(exc)},
+                        )
+            self.tasks.update(task_id, result_json=result)
+        return result
 
     def _create_backup_file(self) -> dict[str, Any]:
         self.backup_dir.mkdir(parents=True, exist_ok=True)

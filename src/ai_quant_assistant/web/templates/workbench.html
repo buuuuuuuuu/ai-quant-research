@@ -267,6 +267,10 @@
                 <span><strong>市场热度快照</strong><small>采集东财收盘行情与关注榜、雪球讨论和关注榜、百度热搜（建议将更新时间设在 15:30 之后）。</small></span>
               </label>
               <label class="schedule-target-card">
+                <input type="checkbox" name="schedule-target" value="industry_snapshot">
+                <span><strong>行业分类快照</strong><small>按当日时点追加行业归属快照（优先当日东财接口或同日板块成员，禁止旧快照冒充当日）。</small></span>
+              </label>
+              <label class="schedule-target-card">
                 <input type="checkbox" name="schedule-target" value="market_vote">
                 <span><strong>上证指数投票</strong><small>需勾选市场热度快照。读取百度股市通今日票数，不参与评分。</small></span>
               </label>

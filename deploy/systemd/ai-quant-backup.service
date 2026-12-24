@@ -8,7 +8,7 @@ Group=ai-quant
 WorkingDirectory=/opt/ai-quant/app
 EnvironmentFile=/etc/ai-quant/ai-quant.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/env /opt/ai-quant/app/.venv/bin/ai-quant ops backup --apply-retention
+ExecStart=/usr/bin/env /opt/ai-quant/app/.venv/bin/ai-quant ops backup
 TimeoutStartSec=1800
 UMask=0077
 NoNewPrivileges=true

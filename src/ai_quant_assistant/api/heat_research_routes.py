@@ -1312,6 +1312,21 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     and cur_state["pending_count"] == 0
                     and cur_state["failed_count"] == 0
                 ):
+                    ex_cnt = int(cur_state.get("exhausted_count") or 0)
+                    if ex_cnt > 0:
+                        return dict(
+                            status="partial",
+                            executed=False,
+                            skipped_covered_count=skipped_covered,
+                            message=(
+                                f"核对当前窗口（{start_date} ~ {end_date}）后，剩余可自动执行证券已处理完毕，"
+                                f"但仍有 {ex_cnt} 只已达重试上限（未覆盖）"
+                                + (f"（跳过已补齐 {skipped_covered} 只）" if skipped_covered else "")
+                                + "；如需重新尝试请切换「重新同步」或检查失败明细。"
+                            ),
+                            plan=plan,
+                            state=cur_state,
+                        )
                     return dict(
                         status="complete",
                         executed=False,
@@ -1325,11 +1340,17 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         state=cur_state,
                     )
                 if retry_only and cur_state["failed_count"] == 0:
+                    ex_cnt = int(cur_state.get("exhausted_count") or 0)
+                    msg = (
+                        f"自动重试队列已清空，仍有 {ex_cnt} 只已达重试上限（未覆盖），未标记全部完成。"
+                        if ex_cnt > 0
+                        else "失败队列中的证券已满足目标窗口覆盖要求，无需重试。"
+                    )
                     return dict(
-                        status=cur_state["status"],
+                        status="partial" if ex_cnt > 0 else cur_state["status"],
                         executed=False,
                         skipped_covered_count=skipped_covered,
-                        message="失败队列中的证券已满足目标窗口覆盖要求，无需重试。",
+                        message=msg,
                         plan=plan,
                         state=cur_state,
                     )
@@ -1392,13 +1413,16 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 )
             except RuntimeError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            ex_cnt = int(state.get("exhausted_count") or 0)
             return dict(
                 status=state["status"],
                 executed=True,
                 skipped_covered_count=skipped_covered,
                 message=(
                     f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
-                    f"待处理 {state['pending_count']} 只，跳过 {state.get('skipped_count', 0)} 只，失败 {state['failed_count']} 只"
+                    f"待处理 {state['pending_count']} 只，跳过 {state.get('skipped_count', 0)} 只，"
+                    f"失败 {state['failed_count']} 只"
+                    + (f"，重试耗尽 {ex_cnt} 只" if ex_cnt else "")
                     + (
                         f"（失败分区 {state['failed_partition_count']} 个）"
                         if state.get("failed_partition_count")

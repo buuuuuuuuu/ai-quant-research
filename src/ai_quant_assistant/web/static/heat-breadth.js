@@ -120,11 +120,12 @@
     }
   }
 
-  function covTierLabel(rate) {
-    if (!Number.isFinite(rate)) return "样本不足";
-    if (rate < 70) return "样本不足";
-    if (rate < 90) return "覆盖不足";
-    return "覆盖充足";
+  function metricCovLabel(metric) {
+    if (metric && metric.coverage_label) return metric.coverage_label;
+    const st = metric && metric.coverage_status;
+    if (st === "sufficient") return "覆盖充足";
+    if (st === "low_coverage") return "覆盖不足";
+    return "样本不足";
   }
 
   function renderCoverageProgress(d) {
@@ -137,10 +138,10 @@
     const m20 = d.ma20 || {}, m60 = d.ma60 || {}, lo = d.low60 || {}, hi = d.high252 || {};
     const cards = [
       ["目标证券数", String(totalSec), `已覆盖 ${coveredSec} · 待补齐 ${pendingSec}`],
-      ["MA20 覆盖率", m20.coverage != null ? fmt(m20.coverage) + "%" : "—", covTierLabel(m20.coverage)],
-      ["MA60 覆盖率", m60.coverage != null ? fmt(m60.coverage) + "%" : "—", covTierLabel(m60.coverage)],
-      ["60日新低覆盖率", lo.coverage != null ? fmt(lo.coverage) + "%" : "—", covTierLabel(lo.coverage)],
-      ["252日新高覆盖率", hi.coverage != null ? fmt(hi.coverage) + "%" : "—", covTierLabel(hi.coverage)],
+      ["MA20 覆盖率", m20.coverage != null ? fmt(m20.coverage) + "%" : "—", metricCovLabel(m20)],
+      ["MA60 覆盖率", m60.coverage != null ? fmt(m60.coverage) + "%" : "—", metricCovLabel(m60)],
+      ["60日新低覆盖率", lo.coverage != null ? fmt(lo.coverage) + "%" : "—", metricCovLabel(lo)],
+      ["252日新高覆盖率", hi.coverage != null ? fmt(hi.coverage) + "%" : "—", metricCovLabel(hi)],
     ];
     $("cov-metrics").innerHTML = cards.map(([k, v, sub]) =>
       `<div><span>${esc(k)}</span><strong>${esc(v)}</strong><small>${esc(sub)}</small></div>`
@@ -149,7 +150,7 @@
     if (badge) {
       const refCov = Number.isFinite(m20.coverage) ? m20.coverage : null;
       badge.textContent = refCov != null
-        ? `当前MA20覆盖 ${fmt(refCov)}%（${covTierLabel(refCov)}）· 目标 ≥ 90%`
+        ? `当前MA20覆盖 ${fmt(refCov)}%（${metricCovLabel(m20)}）· 目标 ≥ 90%`
         : "目标有效覆盖 ≥ 90%（严禁缩小分母）";
     }
     const skipCounts = st.skipped_reason_counts || {};
@@ -163,8 +164,9 @@
       : "";
     if ($("cov-detail")) {
       $("cov-detail").textContent =
-        `成功 ${st.completed_count ?? 0} · 失败 ${st.failed_count ?? 0} · 跳过 ${st.skipped_count ?? 0}` +
+        `成功 ${st.completed_count ?? 0} · 跳过 ${st.skipped_count ?? 0}` +
         (skipParts ? `（${skipParts}）` : "") +
+        ` · 失败 ${st.failed_count ?? 0} · 重试耗尽 ${st.exhausted_count ?? 0}` +
         ` · 当前批次 ${st.current_batch ?? "—"} · 预计剩余 ${st.remaining_batches ?? 0} 批 · 最近执行 ${st.last_run_at || "—"}` +
         diskText;
     }
@@ -175,7 +177,7 @@
       if (fList.length) {
         fBox.innerHTML = `<table><thead><tr><th>代码</th><th>分类</th><th>原因</th><th>可重试</th></tr></thead><tbody>` +
           fList.slice(0, 20).map(item =>
-            `<tr><td>${esc(item.symbol)}</td><td>${esc(item.classification || "—")}</td><td>${esc(item.error || "—")}</td><td>${item.retryable ? "是" : "否"}</td></tr>`
+            `<tr><td>${esc(item.symbol)}</td><td>${esc(item.classification || "—")}</td><td>${esc(item.error || "—")}</td><td>${item.retryable ? "是" : (item.exhausted ? "否（已达上限）" : "否")}</td></tr>`
           ).join("") + `</tbody></table>`;
       } else {
         fBox.innerHTML = "";
@@ -218,13 +220,15 @@
       const stMode = {incremental:"增量补齐", resync:"重新同步"}[st.mode] || "增量补齐";
       const partInfo = st.failed_partition_count ? `（失败分区 ${st.failed_partition_count} 个）` : "";
       const skipInfo = st.skipped_count ? ` · 跳过 ${st.skipped_count} 只` : "";
+      const exCount = Number(st.exhausted_count || 0);
+      const exInfo = exCount ? ` · 重试耗尽 ${exCount} 只` : "";
       const retryInfo = st.retry_batches ? ` · 重试队列 ${st.retry_batches} 批` : "";
       const mismatchInfo = winMismatch
         ? ` · 当前窗口与已确认计划（${st.start_date || "—"} ~ ${st.end_date || "—"}）不一致，请先重新点击「确认补齐计划」`
         : "";
       $("backfill-progress").textContent = (!st.confirmed || st.status === "idle")
         ? "断点状态：未确认补齐计划（请先点击「确认补齐计划」锁定窗口与批大小后再执行下载）。"
-        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只${skipInfo} · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${mismatchInfo}`;
+        : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只${skipInfo} · 失败 ${st.failed_count ?? 0} 只${partInfo}${exInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${mismatchInfo}`;
       if (syncControls && $("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
         $("batch-size").value = String(st.batch_size);
       }
@@ -244,8 +248,9 @@
     }
     const selMode = $("sync-mode")?.value || "incremental";
     const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
+    const hasExhausted = Boolean(st && Number(st.exhausted_count || 0) > 0);
     const noWork = selMode === "incremental" && (
-      plan.status === "complete" || (isConfirmed && st.status === "complete" && !hasWork)
+      plan.status === "complete" || (isConfirmed && st.status === "complete" && !hasWork && !hasExhausted)
     );
     if ($("backfill-run") && plan) {
       $("backfill-run").disabled = !isConfirmed || winMismatch || noWork || diskBlocked || bgRunning;
@@ -262,6 +267,7 @@
 
   let pollTimer = null;
   let wasBgRunning = false;
+  let lastBgError = "";
 
   function stopPolling() {
     if (pollTimer !== null) {
@@ -284,19 +290,23 @@
         payload.backfill_pause_requested = Boolean(bg.pause_requested);
         if (bg.state) payload.backfill_state = bg.state;
         if (bg.background_error) {
-          $("error").textContent = `后台补齐异常：${bg.background_error}`;
+          lastBgError = `后台补齐异常：${bg.background_error}`;
+          $("error").textContent = lastBgError;
         }
         renderPlan(payload);
         if (stillRunning) {
           ensurePolling();
         } else if (wasBgRunning) {
           wasBgRunning = false;
-          $("backfill-msg").textContent = "后台补齐已停止，正在重新计算最新市场广度覆盖率…";
-          await load(payload.date || "");
+          $("backfill-msg").textContent = lastBgError
+            ? "后台补齐已异常停止，正在刷新最新市场广度覆盖率…"
+            : "后台补齐已停止，正在重新计算最新市场广度覆盖率…";
+          await load(payload.date || "", {preserveError: Boolean(lastBgError)});
         }
       } catch (e) {
         if (ticket !== rev) return;
-        $("error").textContent = `读取后台进度失败：${e.message}`;
+        lastBgError = `读取后台进度失败：${e.message}`;
+        $("error").textContent = lastBgError;
         wasBgRunning = false;
       }
     }, 2000);
@@ -331,13 +341,18 @@
       : `<span class="heat-muted">已全部显示（共 ${rows.length} 只）</span>`;
   }
 
-  async function load(day="") {
+  async function load(day="", {preserveError = false} = {}) {
     const ticket = ++rev;
     backfillRev++;
     stopPolling();
     payload = null;
     setBackfillButtonsDisabled(true);
-    $("error").textContent = "";
+    if (!preserveError) {
+      lastBgError = "";
+      $("error").textContent = "";
+    } else if (lastBgError) {
+      $("error").textContent = lastBgError;
+    }
     $("status").textContent = "读取广度数据…";
     try {
       const res = await api("/api/v1/market-heat/breadth", day ? {day, days:90} : {days:90});
@@ -366,6 +381,9 @@
       renderIndustries(res);
       renderPlan(res);
       renderSamples(res);
+      if (preserveError && lastBgError) {
+        $("error").textContent = lastBgError;
+      }
     } catch (e) {
       if (ticket === rev) {
         payload = null;
@@ -409,6 +427,7 @@
     if (!confirm(confirmText)) return;
     const loadTicket = rev;
     const postTicket = ++backfillRev;
+    lastBgError = "";
     $("error").textContent = "";
     try {
       const res = await api("/api/v1/market-heat/breadth/backfill", {}, {

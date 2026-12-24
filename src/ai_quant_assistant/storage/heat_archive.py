@@ -464,16 +464,22 @@ class HeatArchiveStore:
                 snapshot, channel=channel, version=version, stamps=stamps
             )
 
-            missing_fields = []
+            missing_codes: list[str] = []
+            missing_fields: list[str] = []
             if snapshot.get("up") is None:
+                missing_codes.append("zt_pool")
                 missing_fields.append("涨停池")
             if snapshot.get("down") is None:
+                missing_codes.append("dt_pool")
                 missing_fields.append("跌停池")
             if snapshot.get("zb") is None:
+                missing_codes.append("zb_pool")
                 missing_fields.append("炸板池")
             if snapshot.get("yesterday_zt") is None:
+                missing_codes.append("yesterday_zt")
                 missing_fields.append("昨日涨停池")
             if snapshot.get("stocks") is None or not snapshot.get("stocks"):
+                missing_codes.append("stocks")
                 missing_fields.append("全市场行情")
 
             # Row-level required field integrity checks (P0-4).
@@ -498,19 +504,27 @@ class HeatArchiveStore:
                     if c is None or not isinstance(c, (int, float)) or not math.isfinite(c):
                         bad_change += 1
             if bad_price > 0:
+                missing_codes.append("close_price")
                 missing_fields.append(f"个股收盘价缺失或无效（{bad_price} 只）")
             if bad_change > 0:
+                missing_codes.append("pct_change")
                 missing_fields.append(f"个股涨跌幅缺失或无效（{bad_change} 只）")
             if unknown_status > 0:
+                missing_codes.append("trade_status")
                 missing_fields.append(f"交易状态未知（{unknown_status} 只）")
+
+            required_missing_codes = list(missing_codes)
+            required_missing = list(missing_fields)
+            optional_missing_codes: list[str] = []
             if not any(r.get("reason") for r in records):
+                missing_codes.append("reason_text")
+                optional_missing_codes.append("reason_text")
                 missing_fields.append("涨停原因文本（暂无可靠源）")
 
-            required_missing = [f for f in missing_fields if not f.startswith("涨停原因")]
             warnings = list(snapshot.get("warnings") or [])
             if conflicts:
                 warnings.append(f"检测到 {len(conflicts)} 只跨池冲突股票，已保留原始证据")
-            status = "complete" if (not required_missing and not conflicts) else "partial"
+            status = "complete" if (not required_missing_codes and not conflicts) else "partial"
             meta = dict(
                 date=day,
                 channel=channel,
@@ -525,6 +539,9 @@ class HeatArchiveStore:
                 published_at=stamps["published_at"],
                 row_count=len(records),
                 benchmark=snapshot.get("benchmark"),
+                missing_codes=missing_codes,
+                required_missing_codes=required_missing_codes,
+                optional_missing_codes=optional_missing_codes,
                 missing_fields=missing_fields,
                 required_missing=required_missing,
                 conflict_count=len(conflicts),

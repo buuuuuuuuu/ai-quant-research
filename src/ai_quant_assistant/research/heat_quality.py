@@ -224,6 +224,64 @@ SOURCE_DEFINITIONS = [
     },
 ]
 
+# Structured missing-field codes (replaces fragile Chinese label matching).
+MISSING_CODE_LABELS: dict[str, str] = {
+    "stocks": "全市场行情",
+    "zt_pool": "涨停池",
+    "dt_pool": "跌停池",
+    "dt_detail": "跌停明细字段（旧版仅保存代码）",
+    "zb_pool": "炸板池",
+    "yesterday_zt": "昨日涨停池",
+    "close_price": "个股收盘价缺失或无效",
+    "pct_change": "个股涨跌幅缺失或无效",
+    "trade_status": "交易状态未知",
+    "reason_text": "涨停原因文本（暂无可靠源）",
+    "all_required": "全部必需数据",
+}
+
+OPTIONAL_MISSING_CODES = frozenset({"reason_text"})
+STOCK_ROW_DEFECT_CODES = frozenset({"close_price", "pct_change", "trade_status"})
+_LEGACY_LABEL_TO_CODES: dict[str, tuple[str, ...]] = {
+    "全市场行情": ("stocks",),
+    "涨停池": ("zt_pool",),
+    "跌停池": ("dt_pool",),
+    "炸板池": ("zb_pool",),
+    "昨日涨停池": ("yesterday_zt",),
+    "全部必需数据": ("all_required",),
+    "全部必需收盘数据": ("all_required",),
+    "涨停/跌停明细归档（旧版 v1）": ("zt_pool", "dt_pool"),
+    "炸板池与昨日涨停池（旧版 v1）": ("zb_pool", "yesterday_zt"),
+}
+
+
+def resolve_missing_codes(rec: dict | None) -> set[str]:
+    """Return structured missing codes for a day quality record.
+
+    Prefers explicit `missing_codes` / `required_missing_codes` written by archive v2+.
+    Falls back to mapping known legacy manifest entries only when structured codes are absent.
+    """
+    if not rec:
+        return {"all_required"}
+    if "missing_codes" in rec or "required_missing_codes" in rec:
+        return set(rec.get("missing_codes") or ()) | set(rec.get("required_missing_codes") or ())
+    codes: set[str] = set()
+    raw = list(rec.get("required_missing") or ()) + list(rec.get("missing_fields") or ())
+    for item in raw:
+        mapped = _LEGACY_LABEL_TO_CODES.get(item)
+        if mapped:
+            codes.update(mapped)
+        elif item in MISSING_CODE_LABELS:
+            codes.add(item)
+        elif isinstance(item, str) and item.startswith("个股收盘价"):
+            codes.add("close_price")
+        elif isinstance(item, str) and item.startswith("个股涨跌幅"):
+            codes.add("pct_change")
+        elif isinstance(item, str) and item.startswith("交易状态未知"):
+            codes.add("trade_status")
+        elif isinstance(item, str) and item.startswith("涨停原因"):
+            codes.add("reason_text")
+    return codes
+
 
 def filter_due_days(
     open_days: list[str] | None,
@@ -400,6 +458,7 @@ def compute_quality(
             missing += 1
         if c_count > 0:
             conflict_days += 1
+        miss_codes = sorted(resolve_missing_codes(rec))
         rows.append(
             dict(
                 date=day,
@@ -412,6 +471,12 @@ def compute_quality(
                 version=rec.get("version"),
                 conflict_count=c_count,
                 conflicts=list(rec.get("conflicts") or []),
+                missing_codes=miss_codes,
+                required_missing_codes=list(
+                    rec.get("required_missing_codes")
+                    if "required_missing_codes" in rec
+                    else [c for c in miss_codes if c not in OPTIONAL_MISSING_CODES]
+                ),
                 missing_fields=list(rec.get("missing_fields") or []),
                 required_missing=list(rec.get("required_missing") or []),
                 errors=list(rec.get("errors") or []),
@@ -453,7 +518,6 @@ def compute_quality(
             else base_days
         )
         s_comp = s_part = s_miss = 0
-        mlabel = s["missing_label"]
         for d in due_list or []:
             rec = day_records.get(d)
             if code == "live_opinion":
@@ -468,13 +532,12 @@ def compute_quality(
             if not rec or rec.get("status") == "missing":
                 s_miss += 1
                 continue
-            miss_set = set(rec.get("required_missing") or ()) | set(rec.get("missing_fields") or ())
-            row_defects = [
-                f for f in miss_set if ("收盘价" in f or "涨跌幅" in f or "交易状态" in f)
-            ]
-            if mlabel in miss_set or "全部必需数据" in miss_set:
+            code_set = resolve_missing_codes(rec)
+            if code in code_set or "all_required" in code_set:
                 s_miss += 1
-            elif code == "stocks" and row_defects:
+            elif code == "stocks" and (code_set & STOCK_ROW_DEFECT_CODES):
+                s_part += 1
+            elif code == "dt_pool" and "dt_detail" in code_set:
                 s_part += 1
             elif int(rec.get("conflict_count") or 0) > 0 and code in (
                 "zt_pool",

@@ -266,6 +266,19 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     fetched_at=arch_meta.get("fetched_at") or arch_meta.get("observed"),
                     available_at=arch_meta.get("available_at"),
                     published_at=arch_meta.get("published_at"),
+                    **(
+                        {
+                            "missing_codes": list(arch_meta.get("missing_codes") or []),
+                            "required_missing_codes": list(
+                                arch_meta.get("required_missing_codes") or []
+                            ),
+                        }
+                        if (
+                            "missing_codes" in arch_meta
+                            or "required_missing_codes" in arch_meta
+                        )
+                        else {}
+                    ),
                     missing_fields=arch_meta.get("missing_fields") or [],
                     required_missing=arch_meta.get("required_missing") or [],
                     conflict_count=int(arch_meta.get("conflict_count") or 0),
@@ -275,11 +288,41 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     live_opinion_status=live_status,
                 )
             elif store.path(d).exists():
-                v1_meta, _ = store.rows(d)
+                v1_meta, v1_rows = store.rows(d)
+                has_stocks = any(r.get("kind") == "stock" for r in v1_rows)
                 has_sent = store.sentiment.path(d).exists()
-                missing = ["涨停/跌停明细归档（旧版 v1）"]
-                if not has_sent:
-                    missing.append("炸板池与昨日涨停池（旧版 v1）")
+                srow: dict = {}
+                if has_sent:
+                    try:
+                        _, srow = store.sentiment.read(d)
+                    except Exception:
+                        srow = {}
+                # Structured reconciliation against what legacy-v1 actually persists on disk:
+                # market-heat-v1 lacks per-stock close price & trade_status;
+                # market-sentiment-v1 persists up_meta, zb, down_codes (codes only, no detail),
+                # and aggregate yesterday_zt_change (no raw yesterday_zt pool).
+                miss_codes: list[str] = []
+                miss_labels: list[str] = []
+                if not has_stocks:
+                    miss_codes.append("stocks")
+                    miss_labels.append("全市场行情")
+                else:
+                    miss_codes.extend(["close_price", "trade_status"])
+                    miss_labels.extend(["个股收盘价（旧版 v1 未落盘）", "交易状态（旧版 v1 未落盘）"])
+                if not has_sent or srow.get("up_meta") is None:
+                    miss_codes.append("zt_pool")
+                    miss_labels.append("涨停池（旧版 v1 缺失）")
+                if not has_sent or srow.get("down_codes") is None:
+                    miss_codes.append("dt_pool")
+                    miss_labels.append("跌停池（旧版 v1 缺失）")
+                else:
+                    miss_codes.append("dt_detail")
+                    miss_labels.append("跌停明细字段（旧版 v1 仅保存代码）")
+                if not has_sent or srow.get("zb") is None:
+                    miss_codes.append("zb_pool")
+                    miss_labels.append("炸板池（旧版 v1 缺失）")
+                miss_codes.append("yesterday_zt")
+                miss_labels.append("昨日涨停池明细（旧版 v1 仅保存均值）")
                 records[d] = dict(
                     status="partial",
                     version="legacy-v1",
@@ -287,8 +330,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     observed=v1_meta.get("observed"),
                     fetched_at=v1_meta.get("observed"),
                     available_at=v1_meta.get("observed"),
-                    missing_fields=missing,
-                    required_missing=missing,
+                    missing_codes=miss_codes,
+                    required_missing_codes=list(miss_codes),
+                    missing_fields=miss_labels,
+                    required_missing=miss_labels,
                     errors=list(v1_meta.get("warnings") or []) + day_errs,
                     backfillable="旧版快照保持不变，可使用缺项修复生成独立归档版本",
                     live_opinion_status=live_status,
@@ -296,6 +341,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             elif d in live_days:
                 records[d] = dict(
                     status="missing",
+                    missing_codes=["all_required"],
+                    required_missing_codes=["all_required"],
                     missing_fields=["全部必需收盘数据"],
                     required_missing=["全部必需收盘数据"],
                     live_opinion_status=live_status,
@@ -558,6 +605,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 fates=[],
                 fate_counts={},
                 conflict_evidence=[],
+                anomaly_evidence=[],
                 groups=[],
                 yesterday_zt_summary={},
                 limit_down_continuation={},
@@ -617,7 +665,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 )
                 continue
             pd = prev_trading_day(d)
-            res = compute_relay(d, pd, day_data, get_day(pd))
+            ppd = prev_trading_day(pd) if pd else None
+            res = compute_relay(d, pd, day_data, get_day(pd), prev_prev=get_day(ppd))
             history.append(
                 dict(
                     date=d,
@@ -640,6 +689,8 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             note = "本地交易日历缺失或存在断链，无法证明相邻交易日连续性，晋级率已暂停输出。"
         elif current_result.get("conflict_evidence"):
             note = f"检测到 {len(current_result['conflict_evidence'])} 条跨池冲突证据，受影响档位已暂停输出确定比例。"
+        elif current_result.get("yesterday_zt_summary", {}).get("discrepancy_note"):
+            note = current_result["yesterday_zt_summary"]["discrepancy_note"]
         elif not current_result["can_compare"]:
             note = "缺少相邻上一交易日或涨停池，晋级率与昨日去向暂不可计算。"
         return dict(
@@ -933,10 +984,16 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if not cal_verified:
             note = "本地交易日历缺失、存在断链或缺少所选交易日，MA20/MA60/新高/新低及涨跌对比已暂停输出。"
         else:
-            note = (
-                f"基于本地已发布前复权日线计算（覆盖 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
-                + ("不足 252 日，新高窗口仍在积累中。" if len(avail_days) < 252 else "")
-            )
+            parts = [
+                f"基于本地已发布前复权日线计算（已入库 {sec_count} 只证券，{len(avail_days)} 个交易日）。"
+            ]
+            if len(avail_days) < 252:
+                parts.append("不足 252 日，新高窗口仍在积累中。")
+            if current.get("coverage_note"):
+                parts.append(current["coverage_note"])
+            if current.get("benchmark_note"):
+                parts.append(current["benchmark_note"])
+            note = "".join(parts)
         return dict(
             demo=False,
             dates=avail_days[-180:],
@@ -1361,24 +1418,44 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             if target_day in b_avail:
                 br = breadth_api(request, day=target_day, days=7, demo=demo)
                 m20 = br.get("ma20") or {}
-                empty["breadth_status"] = "ok"
+                cov_status = br.get("coverage_status") or m20.get("coverage_status")
+                cov = br.get("coverage") if br.get("coverage") is not None else m20.get("coverage")
+                tgt = br.get("target_count")
                 empty["ma20_rate"] = m20.get("rate")
                 empty["ma20_num"] = m20.get("numerator")
                 empty["ma20_den"] = m20.get("denominator")
+                empty["coverage"] = cov
+                empty["coverage_status"] = cov_status
                 empty["median_change"] = br.get("median_change")
                 empty["benchmark_change"] = br.get("benchmark_change")
-                if m20.get("rate") is not None:
+                if cov_status == "insufficient_sample":
+                    empty["breadth_status"] = "insufficient_sample"
+                    cov_txt = f"{cov:.1f}%" if cov is not None else "—"
+                    empty["breadth_note"] = (
+                        f"样本不足（覆盖 {cov_txt}，有效 {m20.get('denominator')}/{tgt} 只，低于 70% 门槛，不可代表全市场广度）"
+                    )
+                elif m20.get("rate") is not None:
+                    empty["breadth_status"] = (
+                        "low_coverage" if cov_status == "low_coverage" else "ok"
+                    )
                     med = (
                         f" · 个股中位 {br['median_change']:+.2f}%"
                         if br.get("median_change") is not None
                         else ""
                     )
+                    low_warn = (
+                        f" · 覆盖不足 {cov:.1f}%"
+                        if cov_status == "low_coverage" and cov is not None
+                        else ""
+                    )
                     empty["breadth_note"] = (
-                        f"站上 MA20 {m20['rate']:.1f}% ({m20.get('numerator')}/{m20.get('denominator')}){med} · 不参与温度 H 加权"
+                        f"站上 MA20 {m20['rate']:.1f}% ({m20.get('numerator')}/{m20.get('denominator')}){med}{low_warn} · 不参与温度 H 加权"
                     )
                 elif not br.get("calendar_verified", True):
+                    empty["breadth_status"] = "unavailable"
                     empty["breadth_note"] = "交易日历未验证连续性，MA20 已暂停"
                 else:
+                    empty["breadth_status"] = "unavailable"
                     empty["breadth_note"] = "有效 MA20 样本不足（需 20 个连续交易日）"
         except Exception:
             pass
@@ -1563,14 +1640,26 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             try:
                 br = breadth_api(request, day=day, days=7, demo=demo)
                 m20 = br.get("ma20") or {}
+                cov_status = br.get("coverage_status") or m20.get("coverage_status")
+                cov = br.get("coverage") if br.get("coverage") is not None else m20.get("coverage")
+                if not br.get("date"):
+                    b_status = "unavailable"
+                elif cov_status == "insufficient_sample":
+                    b_status = "insufficient_sample"
+                else:
+                    b_status = "ok"
                 breadth_summary = dict(
-                    status="ok" if br.get("date") else "unavailable",
+                    status=b_status,
                     date=br.get("date"),
                     requested_date=day or br.get("date"),
-                    reason=br.get("note") if m20.get("rate") is None else None,
+                    reason=br.get("coverage_note") or (br.get("note") if m20.get("rate") is None else None),
                     ma20_rate=m20.get("rate"),
                     ma20_num=m20.get("numerator"),
                     ma20_den=m20.get("denominator"),
+                    target_count=br.get("target_count"),
+                    coverage=cov,
+                    coverage_status=cov_status,
+                    coverage_label=br.get("coverage_label") or m20.get("coverage_label"),
                     median_change=br.get("median_change"),
                 )
             except HTTPException:
@@ -1582,6 +1671,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     ma20_rate=None,
                     ma20_num=None,
                     ma20_den=None,
+                    target_count=None,
+                    coverage=None,
+                    coverage_status="unavailable",
+                    coverage_label="样本不足",
                     median_change=None,
                 )
 
@@ -1612,14 +1705,24 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 calendar_verified=cyc.get("calendar_verified", False),
             )
 
+        q_rows = q.get("rows") or []
+        q_latest = max((r["date"] for r in q_rows if r.get("date")), default=None)
+        q_selected_day = day or relay_summary.get("date") or cycle_summary.get("date")
+        q_selected_row = next((r for r in q_rows if r.get("date") == q_selected_day), None)
+        q_differs = bool(q_selected_day and q_latest and q_selected_day != q_latest)
         return dict(
             demo=demo,
-            date=day or relay_summary.get("date") or cycle_summary.get("date"),
+            date=q_selected_day,
             relay=relay_summary,
             breadth=breadth_summary,
             cycle=cycle_summary,
             quality=dict(
-                date=max((r["date"] for r in (q.get("rows") or []) if r.get("date")), default=None),
+                date=q_latest,
+                latest_date=q_latest,
+                selected_day=q_selected_day,
+                selected_day_status=q_selected_row.get("status") if q_selected_row else None,
+                as_of_mode="latest_ops",
+                cutoff_differs_from_selected=q_differs,
                 calendar_known=q.get("calendar_known", False),
                 completeness_rate=q.get("completeness_rate"),
                 complete_count=q.get("complete_count"),

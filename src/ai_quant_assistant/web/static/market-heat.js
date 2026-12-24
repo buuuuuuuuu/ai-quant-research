@@ -701,11 +701,17 @@
       if (b.status === "unavailable") {
         $("sum-breadth").textContent = "—";
         $("sum-breadth-sub").textContent = `所选日期无数据 · ${b.requested_date || day || "—"}`;
+      } else if (b.status === "insufficient_sample" || b.coverage_status === "insufficient_sample") {
+        const covTxt = b.coverage != null ? `覆盖 ${b.coverage.toFixed(1)}%` : "覆盖不足";
+        const frac = b.ma20_den != null && b.target_count != null ? `${b.ma20_den}/${b.target_count} 只 · ` : "";
+        $("sum-breadth").textContent = "样本不足";
+        $("sum-breadth-sub").textContent = `${frac}${covTxt}（<70%） · 实际日期 ${b.date || "—"}`;
       } else {
         $("sum-breadth").textContent = b.ma20_rate != null ? `MA20 ${b.ma20_rate.toFixed(1)}%` : "—";
         const bDate = `实际日期 ${b.date || "—"}`;
+        const lowWarn = b.coverage_status === "low_coverage" && b.coverage != null ? ` · 覆盖不足 ${b.coverage.toFixed(1)}%` : "";
         $("sum-breadth-sub").textContent = b.ma20_den != null && b.ma20_den > 0
-          ? `${b.ma20_num}/${b.ma20_den} · ${bDate}`
+          ? `${b.ma20_num}/${b.ma20_den}${lowWarn} · ${bDate}`
           : `${b.reason ? "暂不可用" : "待本地 qfq 日线"} · ${bDate}`;
       }
       if (c.status === "unavailable") {
@@ -718,11 +724,21 @@
           ? `H=${c.temp_h.toFixed(1)} · ${cDate}`
           : `${c.calendar_verified ? "预热/缺口" : "日历缺失·暂停"} · ${cDate}`;
       }
+      const qLabelMap = {complete: "完整", partial: "部分", missing: "缺失"};
+      const qDiff = Boolean(q.cutoff_differs_from_selected);
+      const qTitleEl = $("card-quality")?.querySelector("span.heat-muted");
+      if (qTitleEl) {
+        qTitleEl.textContent = qDiff ? "最新运维状态 →" : "数据质量 →";
+      }
       $("sum-quality").textContent = q.completeness_rate != null ? `完整率 ${q.completeness_rate.toFixed(1)}%` : "日历未知";
-      const qDate = q.date ? ` · 截至 ${q.date}` : "";
+      const qCutoff = q.latest_date || q.date;
+      const qDate = qCutoff ? ` · 截至 ${qCutoff}` : "";
+      const selStatus = qDiff && q.selected_day_status
+        ? ` · 所选日：${qLabelMap[q.selected_day_status] || q.selected_day_status}`
+        : (qDiff && q.selected_day ? ` · 独立于所选日 ${q.selected_day}` : "");
       $("sum-quality-sub").textContent = q.calendar_known
-        ? `${q.complete_count}/${q.expected_count} · 缺 ${q.missing_count}${qDate}`
-        : `待同步交易日历${qDate}`;
+        ? `${q.complete_count}/${q.expected_count} · 缺 ${q.missing_count}${qDate}${selStatus}`
+        : `待同步交易日历${qDate}${selStatus}`;
     } catch {
       if (ticket !== sumRevision) return;
       clearResearchSummary("不可用（请求失败）");

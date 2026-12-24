@@ -781,9 +781,9 @@ class DailySyncScheduleService:
                 label = SCHEDULE_TARGET_LABELS.get(code, code)
                 base_progress = 5 + int(90 * index / total)
                 report(base_progress, f"正在更新（{index + 1}/{total}）：{label}")
-                if (
-                    code in ("market_vote", "market_forum")
-                    and stage_results.get("market_heat", {}).get("status") != "succeeded"
+                if code in ("market_vote", "market_forum") and not (
+                    stage_results.get("market_heat", {}).get("status") in ("succeeded", "partial")
+                    and stage_results.get("market_heat", {}).get("day")
                 ):
                     stage_results[code] = dict(
                         code=code,
@@ -931,12 +931,39 @@ class DailySyncScheduleService:
                 if self.heat_store is None:
                     raise RuntimeError("市场热度存储未配置")
                 day = self.heat_store.refresh(report)
+                arch = getattr(self.heat_store, "last_archive_result", None) or {}
+                arch_status = arch.get("status")
+                if arch_status in ("failed", "partial"):
+                    err_parts = []
+                    if arch.get("error"):
+                        err_parts.append(str(arch["error"]))
+                    elif arch.get("missing_fields"):
+                        err_parts.append("缺失字段：" + "、".join(arch["missing_fields"]))
+                    if arch.get("conflict_count"):
+                        err_parts.append(f"跨池冲突 {arch['conflict_count']} 只")
+                    err_text = "；".join(err_parts) or f"归档状态：{arch_status}"
+                    return {
+                        "code": code,
+                        "label": label,
+                        "status": "partial",
+                        "message": (
+                            f"{day} 收盘快照已保留，但归档失败"
+                            if arch_status == "failed"
+                            else f"{day} 收盘快照已保留，但归档不完整"
+                        ),
+                        "day": day,
+                        "archive_status": arch_status,
+                        "archive_version": arch.get("version"),
+                        "error": err_text[:500],
+                    }
                 return {
                     "code": code,
                     "label": label,
                     "status": "succeeded",
                     "message": f"{day} 收盘快照已就绪",
                     "day": day,
+                    "archive_status": arch_status,
+                    "archive_version": arch.get("version"),
                     "error": None,
                 }
 

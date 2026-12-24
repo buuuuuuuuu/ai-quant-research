@@ -222,3 +222,55 @@ def test_relay_calendar_gap_and_tail_missing(tmp_path):
         assert b2["date"] == "2026-12-15"
         assert b2["calendar_verified"] is False
         assert b2["promotions"]["one_to_two"]["rate"] is None
+
+
+def test_yzt_carryover_anomaly_comparable_vs_raw():
+    """MARKET-HEAT-10A P0-3: generic carry-over anomaly (absent T-1 quote + 00:00:00 / stalled lbc).
+
+    Mirrors the Dec 21–23 discrepancy structure without hardcoding any stock code:
+    31 clean stocks averaging +1.8516% + 1 anomalous carry-over stock at -9.98% = 32 stocks averaging +1.4819%.
+    """
+    clean_codes = [f"C{i:02d}" for i in range(31)]
+    anom = "X99"
+    prev_prev = dict(
+        stocks={c: dict(name=c, change=10.0) for c in clean_codes + [anom]},
+        up={anom: 2},
+        up_meta={anom: dict(lbc=2, fbt="10:16:50", lbt="10:16:50", zbc=0)},
+        zb={},
+        down={},
+    )
+    prev = dict(
+        # `anom` is ABSENT from prev['stocks'] while remaining in prev['up'] with 00:00:00 & stalled lbc=2.
+        stocks={c: dict(name=c, change=10.0) for c in clean_codes},
+        up={**{c: 1 for c in clean_codes}, anom: 2},
+        up_meta={
+            **{c: dict(lbc=1, fbt="09:40:00", lbt="09:40:00", zbc=0) for c in clean_codes},
+            anom: dict(lbc=2, fbt="00:00:00", lbt="00:00:00", zbc=0),
+        },
+        zb={},
+        down={},
+    )
+    today = dict(
+        stocks={
+            **{c: dict(name=c, change=1.8516) for c in clean_codes},
+            anom: dict(name="ST异常", change=-9.98),
+        },
+        up={},
+        up_meta={},
+        zb={},
+        down={},
+    )
+    res = compute_relay("2026-12-23", "2026-12-22", today, prev, prev_prev=prev_prev)
+    y = res["yesterday_zt_summary"]
+    assert y["raw_valid_count"] == 32
+    assert y["raw_mean"] == 1.48
+    assert y["comparable_valid_count"] == 31
+    assert y["comparable_mean"] == 1.85
+    assert len(res["anomaly_evidence"]) == 1
+    ev = res["anomaly_evidence"][0]
+    assert ev["code"] == anom
+    assert "absent_in_prev_quotes" in ev["flags"]
+    assert "zero_seal_time" in ev["flags"]
+    assert "prev_lbc_stalled_2_to_2" in ev["flags"]
+    assert "32 家" in y["discrepancy_note"] and "31 家" in y["discrepancy_note"]
+

@@ -430,4 +430,45 @@ test("delayed old POST response or error cannot overwrite new date plan, state, 
   assert.equal(get("error").textContent, "");
 });
 
+test("unconfirmed backfill plan keeps execute button disabled with confirm guidance", async () => {
+  const {get} = harness(async () => ({
+    ok: true,
+    json: async () => ({
+      date: "2026-12-23",
+      dates: ["2026-12-23"],
+      coverage: 0.2,
+      coverage_status: "insufficient_sample",
+      coverage_label: "样本不足",
+      coverage_note: "覆盖率 0.2% < 70%，样本不足，不可代表全市场广度。",
+      benchmark_note: "本地沪深300基准日线截至 2026-12-22，所选交易日 2026-12-23 尚未同步。",
+      history: [],
+      samples: [],
+      ma20: {numerator: 8, denominator: 13, rate: 61.5, coverage: 0.2, coverage_status: "insufficient_sample", coverage_label: "样本不足"},
+      industry_breadth: {rows: [], up_count: 0, total_count: 0},
+      backfill_plan: {
+        mode: "incremental",
+        price_basis: "qfq",
+        available_days: 252,
+        target_days: 252,
+        security_count: 5591,
+        covered_security_count: 13,
+        uncovered_security_count: 5578,
+        window_start: "2025-12-10",
+        window_end: "2026-12-23",
+        status: "ready",
+        can_execute: true,
+      },
+      backfill_state: {status: "idle", confirmed: false, mode: "incremental", batch_size: 50, total_symbols: 0, completed_count: 0, pending_count: 0, failed_count: 0, remaining_batches: 0},
+    }),
+  }));
+
+  await new Promise(r => setImmediate(r));
+  assert.equal(get("backfill-btn").disabled, false);
+  assert.equal(get("backfill-run").disabled, true);
+  assert.match(get("backfill-progress").textContent, /确认补齐计划/);
+  assert.match(get("kpis").innerHTML, /样本不足/);
+  assert.match(get("note").textContent, /2026-12-22/);
+});
+
+
 

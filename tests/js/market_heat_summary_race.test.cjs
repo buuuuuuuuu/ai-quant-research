@@ -188,3 +188,27 @@ test("summary failure during catch does not let late in-flight summary overwrite
     assert.equal(get("sum-" + k + "-sub").textContent, "不可用（请求失败）");
   }
 });
+
+test("homepage summary shows 样本不足 when breadth coverage < 70% and labels independent latest ops status", async () => {
+  const qLabel = {textContent: "数据质量 →"};
+  const {context, get} = harness(async () => ({
+    ok: true,
+    headers: {get: name => (name.toLowerCase() === "content-type" ? "application/json" : null)},
+    json: async () => ({
+      relay: {status: "ok", date: "2026-12-22", one_to_two_rate: 25.0, one_to_two_num: 1, one_to_two_den: 4, conflicts: 0},
+      breadth: {status: "insufficient_sample", date: "2026-12-22", ma20_rate: 61.5, ma20_num: 8, ma20_den: 13, target_count: 5591, coverage: 0.2, coverage_status: "insufficient_sample"},
+      cycle: {status: "ok", date: "2026-12-22", stage: "观察中", temp_h: null, calendar_verified: true},
+      quality: {date: "2026-12-23", latest_date: "2026-12-23", selected_day: "2026-12-22", selected_day_status: "partial", cutoff_differs_from_selected: true, calendar_known: true, completeness_rate: 0.0, complete_count: 0, expected_count: 4, missing_count: 0},
+    }),
+  }));
+  get("card-quality").querySelector = () => qLabel;
+
+  await context.runLoadSummary("2026-12-22");
+  assert.equal(get("sum-breadth").textContent, "样本不足");
+  assert.match(get("sum-breadth-sub").textContent, /13\/5591/);
+  assert.match(get("sum-breadth-sub").textContent, /<70%/);
+  assert.equal(qLabel.textContent, "最新运维状态 →");
+  assert.match(get("sum-quality-sub").textContent, /截至 2026-12-23/);
+  assert.match(get("sum-quality-sub").textContent, /所选日：部分/);
+});
+

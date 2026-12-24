@@ -43,18 +43,21 @@
 
   function renderKpis(d, prevPt) {
     const m20 = d.ma20 || {}, m60 = d.ma60 || {}, hi = d.high252 || {}, lo = d.low60 || {};
+    const covTag = m => m.coverage_status === "insufficient_sample" || m.coverage_status === "unavailable"
+      ? ` · ${m.coverage_label || "样本不足"}`
+      : (m.coverage_status === "low_coverage" ? ` · ${m.coverage_label || "覆盖不足"}` : "");
     const cards = [
       ["站上 MA20 占比", m20.rate != null ? fmt(m20.rate) + "%" : "—",
-        `${m20.numerator ?? "—"}/${m20.denominator ?? "—"}（覆盖 ${fmt(m20.coverage)}%）`,
+        `${m20.numerator ?? "—"}/${m20.denominator ?? "—"}（覆盖 ${fmt(m20.coverage)}%${covTag(m20)}）`,
         pp(m20.rate, prevPt?.ma20_rate)],
       ["站上 MA60 占比", m60.rate != null ? fmt(m60.rate) + "%" : "—",
-        `${m60.numerator ?? "—"}/${m60.denominator ?? "—"}（覆盖 ${fmt(m60.coverage)}%）`,
+        `${m60.numerator ?? "—"}/${m60.denominator ?? "—"}（覆盖 ${fmt(m60.coverage)}%${covTag(m60)}）`,
         pp(m60.rate, prevPt?.ma60_rate)],
       ["60 日新低家数", lo.count != null ? String(lo.count) : "—",
-        `有效 ${lo.denominator ?? "—"} 家（不含平价与停牌）`,
+        `有效 ${lo.denominator ?? "—"} 家（覆盖 ${fmt(lo.coverage)}%${covTag(lo)}，不含平价与停牌）`,
         lo.rate != null ? `占比 ${fmt(lo.rate)}%` : "历史不足"],
       ["252 日新高家数", hi.count != null ? String(hi.count) : "—",
-        `有效 ${hi.denominator ?? "—"} 家（不含平价与停牌）`,
+        `有效 ${hi.denominator ?? "—"} 家（覆盖 ${fmt(hi.coverage)}%${covTag(hi)}，不含平价与停牌）`,
         hi.rate != null ? `占比 ${fmt(hi.rate)}%` : "历史不足"],
     ];
     $("kpis").innerHTML = cards.map(([k, v, frac, sub]) =>
@@ -149,8 +152,8 @@
       const mismatchInfo = winMismatch
         ? ` · 当前窗口与已确认计划（${st.start_date || "—"} ~ ${st.end_date || "—"}）不一致，请先重新点击「确认补齐计划」`
         : "";
-      $("backfill-progress").textContent = st.status === "idle"
-        ? "断点状态：未确认补齐计划。"
+      $("backfill-progress").textContent = (!st.confirmed || st.status === "idle")
+        ? "断点状态：未确认补齐计划（请先点击「确认补齐计划」锁定窗口与批大小后再执行下载）。"
         : `断点状态：${label} · ${stMode} · 每批 ${st.batch_size} 只 · 已完成 ${st.completed_count ?? 0}/${st.total_symbols ?? 0} 只 · 待处理 ${st.pending_count ?? 0} 只 · 失败 ${st.failed_count ?? 0} 只${partInfo} · 剩余 ${st.remaining_batches ?? 0} 批${retryInfo}${mismatchInfo}`;
       if (syncControls && $("batch-size") && st.confirmed && document.activeElement !== $("batch-size")) {
         $("batch-size").value = String(st.batch_size);
@@ -162,17 +165,18 @@
     if ($("backfill-btn")) {
       $("backfill-btn").disabled = false;
     }
+    const isConfirmed = Boolean(st && st.confirmed);
     if ($("backfill-retry") && st) {
       $("backfill-retry").hidden = !(st.failed_count > 0);
-      $("backfill-retry").disabled = winMismatch;
+      $("backfill-retry").disabled = !isConfirmed || winMismatch;
     }
     if ($("backfill-run") && plan) {
       const selMode = $("sync-mode")?.value || "incremental";
       const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
       const noWork = selMode === "incremental" && (
-        plan.status === "complete" || (st && st.status === "complete" && !hasWork)
+        plan.status === "complete" || (isConfirmed && st.status === "complete" && !hasWork)
       );
-      $("backfill-run").disabled = winMismatch || noWork;
+      $("backfill-run").disabled = !isConfirmed || winMismatch || noWork;
     }
   }
 
@@ -228,8 +232,12 @@
       }
       syncLinks(res.date || day || "");
       const prevPt = res.history?.length >= 2 ? res.history[res.history.length - 2] : null;
-      $("note").hidden = !res.note;
-      $("note").textContent = res.note || "";
+      const noteParts = [res.note || ""];
+      if (res.coverage_note && !noteParts[0].includes(res.coverage_note)) noteParts.push(res.coverage_note);
+      if (res.benchmark_note && !noteParts[0].includes(res.benchmark_note)) noteParts.push(res.benchmark_note);
+      const mergedNote = noteParts.filter(Boolean).join(" ");
+      $("note").hidden = !mergedNote;
+      $("note").textContent = mergedNote;
       renderKpis(res, prevPt);
       drawCharts(res.history);
       renderIndustries(res);

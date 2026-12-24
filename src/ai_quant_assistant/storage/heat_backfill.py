@@ -754,7 +754,7 @@ class HeatBackfillStore:
                     state["status"] = "paused"
                     state["paused_at"] = finished_at
                 elif failed or failed_parts or exhausted or pending:
-                    state["status"] = "partial" if (completed or skipped or pending or not failed) else "failed"
+                    state["status"] = "partial" if (completed or skipped or not failed) else "failed"
                 else:
                     state["status"] = "complete"
                 self._write_unlocked(state)

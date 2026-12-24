@@ -47,16 +47,16 @@
 - 系统定时器：`ai-quant-sync.timer` 在 `18:30` 再次执行全套 `sync`
 
 ### 切换方案（由运维窗口人工执行）
-1. **统一入口**：以应用内 `daily_scheduled_sync` 作为唯一收盘后主调度，按交易日历运行：
-   - `15:35`：`market_heat`（收盘归档六域）+ `security_master` + `industry_snapshot`
-   - `16:00`：`incremental_sync`（含 `INDEX.csi000300` 基准及时性核查）
-   - `18:30`：原 `ai-quant-sync.timer` 改为**仅失败补偿模式**或停用（保留人工可触发 `systemd` 单元）
-2. **代码级去重保障**（已上线于 10B）：
-   - `has_succeeded_dataset_today()` 在同一交易日内自动跳过已 `succeeded` 的数据集（`deduplicated_targets`）
-   - `partial_targets` 与 `failed_targets` 严格互斥，不再重复计数
-   - 支持按数据集手动补偿执行：`POST /api/v1/ops/schedule/run-now` 传入 `{"confirm": true, "targets": ["incremental_sync"], "force": true}`
-   - 每次 `incremental_sync` 完成后附加 `benchmark_timeliness`（检查 `INDEX.csi000300` 滞后交易日数）
-3. **验证命令（仅只读核查）**：
+1. **统一入口（当前版本为单时间点触发）**：以应用内 `daily_scheduled_sync` 作为唯一收盘后主调度，按交易日历在 **单一时间点（建议 `16:00` 北京时间）** 顺序执行以下目标：
+   `security_master` → `incremental_sync`（含 `INDEX.csi000300` 基准及时性核查）→ `market_heat`（收盘归档六域）→ `industry_snapshot`（当日时点 `observed_snapshot`，禁止旧快照冒充当日）→ 可选 `market_vote` / `market_forum` / `gold_price`。
+   > 注：当前 `daily_scheduled_sync` 为单时间点配置，**不支持**为每个子任务配置独立触发时间。如需晚间独立舆情，请使用 `/market/heat/quality` 中独立的 `live_opinion` 调度开关。
+2. **停用重复的 `18:30` 系统定时器**：原 `ai-quant-sync.timer` 停用或仅保留为人工触发补偿单元（由运维窗口手动执行，本 PR 未修改生产配置）。
+3. **代码级去重与 `force` 语义**（已上线于 10B 修订）：
+   - `force=false`（默认）：同时适用于**应用定时、手动补偿和 `systemd` 独立 `IncrementalSyncService` 同步**，同日已成功执行的数据集自动跳过（`deduplicated_targets`）。
+   - `force=true`：仅用于人工明确需要**强制重跑**某个数据集时覆盖同日去重。
+   - `partial_targets` 与 `failed_targets` 严格互斥，不再重复计数。
+   - 手动按数据集补偿执行示例：`POST /api/v1/ops/schedule/run-now` 传入 `{"confirm": true, "targets": ["incremental_sync"], "force": true}`。
+4. **验证命令（仅只读核查）**：
    ```bash
    systemctl list-timers --all | grep ai-quant
    journalctl -u ai-quant-sync.service -n 50 --no-pager
@@ -66,10 +66,14 @@
 
 ## 4. 生产部署、首次小批量补齐与监控步骤
 
-### 4.1 合并验收后部署
+### 4.1 合并验收后部署（真实服务器路径）
+- 应用目录：`/opt/ai-quant/app`
+- 虚拟环境：`/opt/ai-quant/app/.venv/bin/python`
+- 数据库路径：`/var/lib/ai-quant/data/catalog.duckdb`
+- 备份目录：`/var/lib/ai-quant/backups`
 ```bash
 ssh root@117.72.83.67
-/opt/ai-quant-research/deploy/scripts/update-production-from-git.sh
+/opt/ai-quant/app/deploy/scripts/update-production-from-git.sh
 ```
 > 升级脚本保留 Schema `v23` 并自动生成升级前备份。
 

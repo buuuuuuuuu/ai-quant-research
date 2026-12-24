@@ -1668,21 +1668,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/ops/backups/prune")
     def prune_database_backups(request: BackupPruneRequest) -> dict[str, Any]:
-        if (
-            request.apply
-            and (request.keep_daily is not None or request.keep_weekly is not None)
-            and not request.confirm
-        ):
+        from ai_quant_assistant.storage.operations import BackupPruneConflictError
+
+        if request.apply and (not request.confirm or not request.preview_token):
             raise HTTPException(
                 status_code=422,
-                detail="执行备份清理前请先预览并完成二次确认（confirm=true）",
+                detail="执行备份清理前必须先预览并完成二次确认（confirm=true 且携带 preview_token）",
             )
-        return backup_service.prune(
-            dry_run=not request.apply,
-            keep_daily=request.keep_daily,
-            keep_weekly=request.keep_weekly,
-            actor=resolved_settings.web_username,
-        )
+        try:
+            return backup_service.prune(
+                dry_run=not request.apply,
+                confirm=request.confirm,
+                preview_token=request.preview_token,
+                keep_daily=request.keep_daily,
+                keep_weekly=request.keep_weekly,
+                actor=resolved_settings.web_username,
+            )
+        except BackupPruneConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/v1/ops/alerts")
     def list_operation_alerts(active_only: bool = True) -> list[dict[str, Any]]:

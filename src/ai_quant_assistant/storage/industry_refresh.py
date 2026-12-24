@@ -13,10 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ai_quant_assistant.providers.industry_classification import (
-    FreeIndustryProvider,
-    extract_industries_from_heat_snapshot,
-)
+from ai_quant_assistant.providers.industry_classification import FreeIndustryProvider
 from ai_quant_assistant.providers.market_heat import SHANGHAI
 from ai_quant_assistant.storage.database import LocalDatabase
 
@@ -211,17 +208,26 @@ class IndustrySnapshotService:
         """Refresh observed industry snapshot using free sources.
 
         `source`:
-          - `"local"`: offline read from latest local `market-heat-v1/*.parquet`
+          - `"local"`: offline read from local `market-heat-v1` / `market-boards-v1` matching `as_of`
           - `"eastmoney"`: free Eastmoney push2 industry board API
           - `"akshare"`: free AkShare industry board fallback
-          - `"auto"`: try Eastmoney → local heat snapshot → AkShare
+          - `"auto"`: try Eastmoney → matching-date local heat snapshot → AkShare
         """
         target_day = as_of or datetime.now(SHANGHAI).date()
+        target_day_str = target_day.isoformat()
         mapping: dict[str, dict[str, Any]] = {}
         used_source = source
+        source_date: str | None = target_day_str
         if source == "local":
-            mapping, used = self._from_local_heat()
-            used_source = used or "local:market-heat-v1"
+            mapping, used, src_date = self._from_local_heat(target_day=target_day)
+            if not mapping:
+                if src_date and src_date != target_day_str:
+                    raise ValueError(
+                        f"本地行业快照日期（{src_date}）与目标日期（{target_day_str}）不一致，禁止旧快照冒充当日数据"
+                    )
+                raise ValueError(f"本地未找到 {target_day_str} 的行业板块成员快照")
+            used_source = used or f"local:market-heat-v1:{src_date}"
+            source_date = src_date
         elif source == "eastmoney":
             prov = provider or FreeIndustryProvider(pause_seconds=0.1)
             mapping = prov.fetch_eastmoney()
@@ -238,29 +244,61 @@ class IndustrySnapshotService:
             except Exception:  # noqa: BLE001
                 mapping = {}
             if not mapping:
-                mapping, used = self._from_local_heat()
-                if mapping:
-                    used_source = used or "local:market-heat-v1"
+                local_map, used, src_date = self._from_local_heat(target_day=target_day)
+                if local_map and src_date == target_day_str:
+                    mapping = local_map
+                    used_source = used or f"local:market-heat-v1:{src_date}"
+                    source_date = src_date
             if not mapping:
                 mapping = prov.fetch_akshare()
                 used_source = "akshare:stock_board_industry_em"
         else:
             raise ValueError(f"不支持的行业数据源：{source}")
 
-        return self.save_observed_snapshot(
+        out = self.save_observed_snapshot(
             mapping,
             as_of=target_day,
             fetched_at=datetime.now(SHANGHAI),
             source_label=used_source,
         )
+        out["source_date"] = source_date
+        return out
 
-    def _from_local_heat(self) -> tuple[dict[str, dict[str, Any]], str | None]:
+    def _from_local_heat(
+        self, *, target_day: date | None = None
+    ) -> tuple[dict[str, dict[str, Any]], str | None, str | None]:
+        """Load industry mapping from real `market-heat-v1` or `market-boards-v1` parquet.
+
+        Strictly forbids returning a stale snapshot whose metadata date != `target_day`.
+        """
+        from ai_quant_assistant.providers.industry_classification import (
+            read_industry_snapshot_from_heat_parquet,
+        )
+
         if self.cache_dir is None:
-            return {}, None
-        heat_root = self.cache_dir / "market-heat-v1"
-        if not heat_root.exists():
-            return {}, None
-        files = sorted(heat_root.glob("????-??-??.parquet"))
-        if not files:
-            return {}, None
-        return extract_industries_from_heat_snapshot(files[-1])
+            return {}, None, None
+        target_str = target_day.isoformat() if target_day is not None else None
+        candidate_roots = [
+            self.cache_dir / "market-boards-v1",
+            self.cache_dir / "market-heat-v1",
+        ]
+        if target_str is not None:
+            for root in candidate_roots:
+                exact = root / f"{target_str}.parquet"
+                if exact.is_file():
+                    mapping, note, src_date = read_industry_snapshot_from_heat_parquet(exact)
+                    if mapping and src_date == target_str:
+                        return mapping, note, src_date
+                    if src_date and src_date != target_str:
+                        return {}, note, src_date
+        # Surface the newest available date strictly for mismatch error reporting; do NOT return its rows.
+        newest_date: str | None = None
+        for root in candidate_roots:
+            if not root.exists():
+                continue
+            files = sorted(root.glob("????-??-??.parquet"))
+            if files:
+                _, _, src_date = read_industry_snapshot_from_heat_parquet(files[-1])
+                if src_date and (newest_date is None or src_date > newest_date):
+                    newest_date = src_date
+        return {}, None, newest_date

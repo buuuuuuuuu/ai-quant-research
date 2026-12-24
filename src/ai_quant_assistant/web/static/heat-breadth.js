@@ -232,15 +232,15 @@
         $("sync-mode").value = st.mode;
       }
     }
-    if ($("backfill-btn")) {
-      $("backfill-btn").disabled = false;
-    }
     const isConfirmed = Boolean(st && st.confirmed);
     const diskBlocked = Boolean(dbBudget && !dbBudget.ok);
-    const bgRunning = Boolean(d.backfill_background_running || st?.status === "running");
+    const bgRunning = Boolean(d.backfill_background_running === true || st?.status === "running");
+    if ($("backfill-btn")) {
+      $("backfill-btn").disabled = bgRunning;
+    }
     if ($("backfill-retry") && st) {
       $("backfill-retry").hidden = !(st.failed_count > 0);
-      $("backfill-retry").disabled = !isConfirmed || winMismatch || diskBlocked;
+      $("backfill-retry").disabled = !isConfirmed || winMismatch || diskBlocked || bgRunning;
     }
     const selMode = $("sync-mode")?.value || "incremental";
     const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
@@ -257,6 +257,49 @@
       $("backfill-pause").hidden = !bgRunning;
       $("backfill-pause").disabled = !bgRunning;
     }
+    if (!demo && bgRunning) ensurePolling();
+  }
+
+  let pollTimer = null;
+  let wasBgRunning = false;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function ensurePolling() {
+    if (demo || pollTimer !== null) return;
+    wasBgRunning = true;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      const ticket = rev;
+      try {
+        const bg = await api("/api/v1/market-heat/breadth/backfill/status");
+        if (ticket !== rev || !payload) return;
+        const stillRunning = Boolean(bg.background_running);
+        payload.backfill_background_running = stillRunning;
+        payload.backfill_pause_requested = Boolean(bg.pause_requested);
+        if (bg.state) payload.backfill_state = bg.state;
+        if (bg.background_error) {
+          $("error").textContent = `后台补齐异常：${bg.background_error}`;
+        }
+        renderPlan(payload);
+        if (stillRunning) {
+          ensurePolling();
+        } else if (wasBgRunning) {
+          wasBgRunning = false;
+          $("backfill-msg").textContent = "后台补齐已停止，正在重新计算最新市场广度覆盖率…";
+          await load(payload.date || "");
+        }
+      } catch (e) {
+        if (ticket !== rev) return;
+        $("error").textContent = `读取后台进度失败：${e.message}`;
+        wasBgRunning = false;
+      }
+    }, 2000);
   }
 
   function renderSamples(d) {
@@ -291,6 +334,7 @@
   async function load(day="") {
     const ticket = ++rev;
     backfillRev++;
+    stopPolling();
     payload = null;
     setBackfillButtonsDisabled(true);
     $("error").textContent = "";
@@ -376,7 +420,16 @@
       $("backfill-msg").textContent = res.message || "已更新补齐状态";
       if (res.state) payload.backfill_state = res.state;
       if (res.plan) payload.backfill_plan = res.plan;
+      if (res.background_running !== undefined) {
+        payload.backfill_background_running = Boolean(res.background_running);
+      }
+      if (res.pause_requested !== undefined) {
+        payload.backfill_pause_requested = Boolean(res.pause_requested);
+      }
       renderPlan(payload);
+      if (res.background_running) {
+        ensurePolling();
+      }
     } catch (e) {
       if (loadTicket !== rev || postTicket !== backfillRev) return;
       $("error").textContent = e.message;

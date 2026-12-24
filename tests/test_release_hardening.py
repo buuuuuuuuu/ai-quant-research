@@ -207,7 +207,11 @@ def test_backup_retention_defaults_to_preview_and_preserves_minimum_count(tmp_pa
     assert preview["candidate_count"] == 2
     assert all(Path(item["backup_path"]).is_file() for item in records)
 
-    applied = backups.prune(dry_run=False)
+    applied = backups.prune(
+        dry_run=False,
+        confirm=True,
+        preview_token=preview["preview_token"],
+    )
 
     assert applied["removed_count"] == 2
     assert len(backups.list()) == 2
@@ -220,7 +224,12 @@ def test_backup_retention_does_not_remove_recent_files(tmp_path) -> None:
     for _ in range(3):
         backups.run()
 
-    applied = backups.prune(dry_run=False)
+    preview = backups.prune()
+    applied = backups.prune(
+        dry_run=False,
+        confirm=True,
+        preview_token=preview["preview_token"],
+    )
 
     assert applied["candidate_count"] == 0
     assert len(backups.list()) == 3

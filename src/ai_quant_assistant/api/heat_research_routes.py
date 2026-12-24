@@ -392,10 +392,15 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             raise HTTPException(404, str(exc)) from exc
 
     @router.get("/api/v1/market-heat/quality/archive-audit")
-    def archive_audit(demo: bool = False):
+    def archive_audit(
+        request: Request,
+        days: int = Query(30, ge=5, le=180),
+        demo: bool = False,
+    ):
         if demo:
             return {
                 "demo": True,
+                "calendar_known": True,
                 "checked_days": 0,
                 "summary": {
                     "complete": 0,
@@ -413,7 +418,37 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 ],
                 "days": [],
             }
-        return {"demo": False, **store.archive.audit_archive_completeness(heat_store=store)}
+        now = datetime.now(SHANGHAI)
+        end_date = now.date()
+        start_date = end_date - timedelta(days=days * 2 + 10)
+        open_days, cal_ok = load_open_days_verified(
+            getattr(request.app.state, "database", None),
+            start_date.isoformat(),
+            end_date.isoformat(),
+        )
+        cal_known = bool(open_days is not None and cal_ok)
+        if cal_known:
+            close_task = next(
+                (t for t in store.schedules.list_tasks() if t.get("code") == "archive_close"),
+                {},
+            )
+            due_days = filter_due_days(
+                open_days,
+                now=now,
+                due_hhmm=close_task.get("time") or "15:30",
+                enabled_at=close_task.get("enabled_at"),
+            )
+            expected = due_days[-days:]
+        else:
+            expected = None
+        return {
+            "demo": False,
+            **store.archive.audit_archive_completeness(
+                days=expected,
+                heat_store=store,
+                calendar_known=cal_known,
+            ),
+        }
 
     @router.get("/api/v1/market-heat/quality/schedules")
     def list_schedules():
@@ -1387,18 +1422,22 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 plan=plan,
                 state=cur_state,
             )
-        state = bf_store.confirm_plan(
-            symbols=target_symbols,
-            start_date=start_date,
-            end_date=end_date,
-            batch_size=batch_size,
-            target_days=target_days,
-            mode=mode,
-        )
+        try:
+            state = bf_store.confirm_plan(
+                symbols=target_symbols,
+                start_date=start_date,
+                end_date=end_date,
+                batch_size=batch_size,
+                target_days=target_days,
+                mode=mode,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
         mode_text = "重新同步（全量）" if mode == "resync" else "增量补齐（仅缺口）"
         return dict(
             status="planned",
             executed=False,
+            background_running=bf_store.is_background_running(),
             message=(
                 f"已确认并保存{mode_text}断点（窗口 {start_date} ~ {end_date}，每批 {batch_size} 只，共 {state['total_symbols']} 只，预计 {state['remaining_batches']} 批）。"
                 "未立即发起联网下载；确认网络窗口后可按批次执行。"

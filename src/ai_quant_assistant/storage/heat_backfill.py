@@ -75,6 +75,8 @@ class HeatBackfillStore:
             completed_symbols=[],
             skipped_symbols={},
             failed_symbols={},
+            exhausted_symbols={},
+            symbol_retry_counts={},
             failed_partitions={},
             batches=[],
             current_batch=None,
@@ -82,6 +84,7 @@ class HeatBackfillStore:
             paused_at=None,
             pause_seconds=0.25,
             max_retries=2,
+            max_symbol_retries=3,
             updated_at=None,
         )
 
@@ -115,6 +118,9 @@ class HeatBackfillStore:
         except RuntimeError:
             return True
 
+    def is_background_running(self) -> bool:
+        return self._bg_thread is not None and self._bg_thread.is_alive()
+
     def recover_interrupted(self) -> dict[str, Any]:
         """Recover a stale `running` state left behind after a process crash/restart."""
         state = self._read_unlocked()
@@ -128,7 +134,14 @@ class HeatBackfillStore:
             with lock.hold(timeout_seconds=0):
                 state = self._read_unlocked()
                 if state.get("status") == "running":
-                    state["status"] = "paused" if state.get("pending_symbols") or state.get("failed_symbols") else "complete"
+                    has_work = bool(state.get("pending_symbols") or state.get("failed_symbols"))
+                    has_unresolved = bool(has_work or state.get("exhausted_symbols"))
+                    if has_work:
+                        state["status"] = "paused"
+                    elif has_unresolved:
+                        state["status"] = "partial"
+                    else:
+                        state["status"] = "complete"
                     state["paused_at"] = _now_iso()
                     state["current_batch"] = None
                     self._write_unlocked(state)
@@ -146,7 +159,7 @@ class HeatBackfillStore:
         return self._public_view(state)
 
     def background_status(self) -> dict[str, Any]:
-        alive = self._bg_thread is not None and self._bg_thread.is_alive()
+        alive = self.is_background_running()
         return {
             "background_running": alive,
             "pause_requested": self.pause_flag_path.exists() or self._bg_stop.is_set(),
@@ -161,6 +174,10 @@ class HeatBackfillStore:
         pending = len(state.get("pending_symbols") or [])
         skipped_map = dict(state.get("skipped_symbols") or {})
         failed_map = dict(state.get("failed_symbols") or {})
+        exhausted_map = dict(state.get("exhausted_symbols") or {})
+        retry_counts = {
+            str(k): int(v) for k, v in (state.get("symbol_retry_counts") or {}).items()
+        }
         failed = len(failed_map)
         failed_parts = dict(state.get("failed_partitions") or {})
         batch_size = max(1, int(state.get("batch_size") or 50))
@@ -175,8 +192,25 @@ class HeatBackfillStore:
                 "error": str(err),
                 "classification": classify_backfill_skip(str(err)),
                 "retryable": classify_backfill_skip(str(err)) == "api_failure",
+                "exhausted": False,
+                "attempts": retry_counts.get(sym, 0),
             }
             for sym, err in sorted(failed_map.items())
+        ] + [
+            {
+                "symbol": sym,
+                "error": str(info.get("error") if isinstance(info, dict) else info),
+                "classification": str(
+                    (info.get("classification") if isinstance(info, dict) else None) or "api_failure"
+                ),
+                "retryable": False,
+                "exhausted": True,
+                "attempts": int(
+                    (info.get("attempts") if isinstance(info, dict) else None)
+                    or retry_counts.get(sym, 0)
+                ),
+            }
+            for sym, info in sorted(exhausted_map.items())
         ]
         batches = list(state.get("batches") or [])
         last_batch = batches[-1] if batches else None
@@ -198,6 +232,10 @@ class HeatBackfillStore:
             skipped_symbols=sorted(skipped_map.keys()),
             failed_count=failed,
             failed_symbols=sorted(failed_map.keys()),
+            exhausted_count=len(exhausted_map),
+            exhausted_symbols=sorted(exhausted_map.keys()),
+            symbol_retry_counts=retry_counts,
+            max_symbol_retries=max(1, int(state.get("max_symbol_retries") or 3)),
             failed_details=failed_details[:200],
             failed_partition_count=len(failed_parts),
             failed_partitions=failed_parts,
@@ -222,12 +260,17 @@ class HeatBackfillStore:
         batch_size: int = 50,
         target_days: int = 252,
         mode: str = "incremental",
+        max_symbol_retries: int = 3,
     ) -> dict[str, Any]:
         """Save an explicit, confirmed backfill checkpoint without initiating network calls."""
+        if self.is_background_running():
+            raise RuntimeError("后台历史补齐任务正在运行中，请先暂停后再覆盖补齐计划")
         if not (10 <= batch_size <= 200):
             raise ValueError("每批数量必须在 10 到 200 之间")
         if mode not in ("incremental", "resync"):
             raise ValueError("同步模式仅支持 incremental（增量补齐）或 resync（重新同步）")
+        if not (1 <= max_symbol_retries <= 10):
+            raise ValueError("单只股票最大重试次数必须在 1 到 10 之间")
         deduped = list(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
         if not deduped:
             raise ValueError("待补齐证券范围为空，未覆盖已有补齐计划")
@@ -253,6 +296,8 @@ class HeatBackfillStore:
                 completed_symbols=[],
                 skipped_symbols={},
                 failed_symbols={},
+                exhausted_symbols={},
+                symbol_retry_counts={},
                 failed_partitions={},
                 batches=[],
                 current_batch=None,
@@ -260,6 +305,7 @@ class HeatBackfillStore:
                 paused_at=None,
                 pause_seconds=0.25,
                 max_retries=2,
+                max_symbol_retries=int(max_symbol_retries),
                 updated_at=_now_iso(),
             )
             self._write_unlocked(state)
@@ -296,10 +342,11 @@ class HeatBackfillStore:
         disk_check: Callable[[], dict[str, Any]] | None = None,
         pause_seconds: float = 0.25,
         max_retries: int = 2,
+        max_symbol_retries: int | None = None,
         backoff_base_seconds: float = 0.5,
     ) -> dict[str, Any]:
         """Launch a bounded background backfill loop on a daemon thread."""
-        if self._bg_thread is not None and self._bg_thread.is_alive():
+        if self.is_background_running():
             raise RuntimeError("后台历史补齐任务已在运行中")
         state = self._read_unlocked()
         if not state.get("confirmed"):
@@ -315,6 +362,15 @@ class HeatBackfillStore:
         def _worker() -> None:
             try:
                 while not self._bg_stop.is_set() and not self.pause_flag_path.exists():
+                    prev_done = self._read_unlocked()
+                    if retry_only and not (prev_done.get("failed_symbols") or {}):
+                        break
+                    if (
+                        not retry_only
+                        and not (prev_done.get("pending_symbols") or [])
+                        and not (prev_done.get("failed_symbols") or {})
+                    ):
+                        break
                     cur = self.run_next_batch(
                         executor=executor,
                         max_batches=1,
@@ -323,6 +379,7 @@ class HeatBackfillStore:
                         disk_check=disk_check,
                         pause_seconds=pause_seconds,
                         max_retries=max_retries,
+                        max_symbol_retries=max_symbol_retries,
                         backoff_base_seconds=backoff_base_seconds,
                         stop_event=self._bg_stop,
                     )
@@ -330,7 +387,11 @@ class HeatBackfillStore:
                         break
                     if retry_only and cur.get("failed_count", 0) == 0:
                         break
-                    if not retry_only and cur.get("pending_count", 0) == 0 and cur.get("failed_count", 0) == 0:
+                    if (
+                        not retry_only
+                        and cur.get("pending_count", 0) == 0
+                        and cur.get("failed_count", 0) == 0
+                    ):
                         break
                     if pause_seconds > 0 and self._bg_stop.wait(pause_seconds):
                         break
@@ -351,18 +412,19 @@ class HeatBackfillStore:
         disk_check: Callable[[], dict[str, Any]] | None = None,
         pause_seconds: float = 0.0,
         max_retries: int = 0,
+        max_symbol_retries: int | None = None,
         backoff_base_seconds: float = 0.25,
         stop_event: Event | None = None,
     ) -> dict[str, Any]:
         """Execute up to `max_batches` bounded incremental batches, persisting after each.
 
-        Queue separation guarantee:
+        Queue separation & bounded retry guarantees:
         - Normal execution (`retry_only=False`) ALWAYS prioritizes unattempted `pending_symbols`.
-        - Failed symbols stay strictly inside the independent `failed_symbols` / `failed_partitions`
-          retry queue and are NEVER prepended back onto `pending_symbols`.
-        - Permanently skipped symbols (`new_ipo_insufficient`, `suspended`, `no_data`) move into
-          `skipped_symbols` so they are never retried infinitely.
-        - `status` is NEVER `complete` while any symbol or partition remains unresolved.
+        - Non-retryable symbols (`new_ipo_insufficient`, `suspended`, `no_data`) move into
+          `skipped_symbols` and NEVER re-enter automatic execution.
+        - Retryable failures increment persistent `symbol_retry_counts[sym]`. Once a symbol
+          reaches `max_symbol_retries`, it moves into `exhausted_symbols` and stops auto-retrying.
+        - `status` is NEVER `complete` while any symbol remains failed or exhausted.
         """
         if max_batches < 1 or max_batches > 10:
             raise ValueError("单次执行批次数必须在 1 到 10 之间")
@@ -386,11 +448,32 @@ class HeatBackfillStore:
             completed_set = set(completed)
             skipped: dict[str, dict[str, Any]] = dict(state.get("skipped_symbols") or {})
             failed: dict[str, str] = dict(state.get("failed_symbols") or {})
+            exhausted: dict[str, dict[str, Any]] = dict(state.get("exhausted_symbols") or {})
+            retry_counts: dict[str, int] = {
+                str(k): int(v) for k, v in (state.get("symbol_retry_counts") or {}).items()
+            }
             failed_parts: dict[str, dict[str, Any]] = dict(state.get("failed_partitions") or {})
             batches: list[dict[str, Any]] = list(state.get("batches") or [])
+            sym_retry_limit = max(
+                1,
+                int(
+                    max_symbol_retries
+                    if max_symbol_retries is not None
+                    else (state.get("max_symbol_retries") or 3)
+                ),
+            )
+            state["max_symbol_retries"] = sym_retry_limit
+
+            # Drop any non-retryable or exhausted entries mistakenly sitting in pending/failed.
+            pending = [s for s in pending if s not in skipped and s not in exhausted]
+            for s in list(failed.keys()):
+                if s in skipped or s in exhausted:
+                    failed.pop(s, None)
 
             if not pending and not failed and not failed_parts:
-                state["status"] = "complete"
+                state["pending_symbols"] = pending
+                state["failed_symbols"] = failed
+                state["status"] = "partial" if exhausted else "complete"
                 state["current_batch"] = None
                 self._write_unlocked(state)
                 return self._public_view(state)
@@ -459,11 +542,9 @@ class HeatBackfillStore:
                         batch_failed_parts: dict[str, dict[str, Any]] = {}
                     else:
                         rows_written = int((outcome or {}).get("rows_written") or 0)
-                        batch_failed = {
-                            str(k): str(v) for k, v in ((outcome or {}).get("failed") or {}).items()
-                        }
                         raw_skip = (outcome or {}).get("skipped") or {}
                         batch_skipped = {}
+                        batch_failed = {}
                         for sk_sym, sk_val in raw_skip.items():
                             sk_str = str(sk_sym)
                             if isinstance(sk_val, dict):
@@ -487,6 +568,22 @@ class HeatBackfillStore:
                                     "reason": reason_text,
                                     "recorded_at": _now_iso(),
                                 }
+                        for k, v in ((outcome or {}).get("failed") or {}).items():
+                            k_str = str(k)
+                            v_str = str(v)
+                            cls = classify_backfill_skip(v_str, target_days=int(state.get("target_days") or 252))
+                            if cls != "api_failure":
+                                # Non-retryable classification MUST NOT enter retry queue.
+                                batch_skipped.setdefault(
+                                    k_str,
+                                    {
+                                        "classification": cls,
+                                        "reason": v_str,
+                                        "recorded_at": _now_iso(),
+                                    },
+                                )
+                            else:
+                                batch_failed[k_str] = v_str
                         raw_fp = (outcome or {}).get("failed_partitions") or {}
                         batch_failed_parts = {
                             str(pk): (
@@ -497,15 +594,23 @@ class HeatBackfillStore:
                         for pk, info in batch_failed_parts.items():
                             psym = str(info.get("symbol") or "").strip()
                             if psym and psym not in batch_failed and psym not in batch_skipped:
-                                batch_failed[psym] = str(
-                                    info.get("error") or f"partition failed: {pk}"
-                                )
+                                err_txt = str(info.get("error") or f"partition failed: {pk}")
+                                cls = classify_backfill_skip(err_txt, target_days=int(state.get("target_days") or 252))
+                                if cls != "api_failure":
+                                    batch_skipped[psym] = {
+                                        "classification": cls,
+                                        "reason": err_txt,
+                                        "recorded_at": _now_iso(),
+                                    }
+                                else:
+                                    batch_failed[psym] = err_txt
 
                     succeeded = [
                         s for s in chunk if s not in batch_failed and s not in batch_skipped
                     ]
                     for sym in succeeded:
                         failed.pop(sym, None)
+                        exhausted.pop(sym, None)
                         skipped.pop(sym, None)
                         for pk in [
                             k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
@@ -516,6 +621,7 @@ class HeatBackfillStore:
                             completed_set.add(sym)
                     for sym, sk_info in batch_skipped.items():
                         failed.pop(sym, None)
+                        exhausted.pop(sym, None)
                         for pk in [
                             k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
                         ]:
@@ -525,24 +631,41 @@ class HeatBackfillStore:
                             completed = [s for s in completed if s != sym]
                             completed_set.discard(sym)
                     for sym, err in batch_failed.items():
-                        failed[sym] = err
                         skipped.pop(sym, None)
                         for pk in [
                             k for k, v in failed_parts.items() if str(v.get("symbol") or "") == sym
                         ]:
                             failed_parts.pop(pk, None)
+                        count = retry_counts.get(sym, 0) + 1
+                        retry_counts[sym] = count
+                        if count >= sym_retry_limit:
+                            failed.pop(sym, None)
+                            exhausted[sym] = {
+                                "classification": "api_failure",
+                                "error": f"{err}（已达重试上限 {count}/{sym_retry_limit}）",
+                                "attempts": count,
+                                "exhausted_at": _now_iso(),
+                            }
+                        else:
+                            failed[sym] = err
                     for pk, info in batch_failed_parts.items():
-                        failed_parts[pk] = info
+                        psym = str(info.get("symbol") or "").strip()
+                        if psym not in skipped:
+                            failed_parts[pk] = info
                     if batch_failed:
                         failed_set = set(batch_failed.keys())
                         completed = [s for s in completed if s not in failed_set]
                         completed_set = set(completed)
 
-                    # Keep failed symbols ONLY in the independent retry queue; never prepend to pending.
+                    # Keep failed/exhausted/skipped strictly out of pending_symbols.
                     pending = [
                         s
                         for s in rest
-                        if s not in batch_failed and s not in batch_skipped and s not in chunk_set
+                        if s not in batch_failed
+                        and s not in batch_skipped
+                        and s not in exhausted
+                        and s not in skipped
+                        and s not in chunk_set
                     ]
 
                     b_status = "partial" if batch_failed else "ok"
@@ -566,7 +689,18 @@ class HeatBackfillStore:
                     )
                 except Exception as exc:
                     for sym in chunk:
-                        failed[sym] = str(exc)
+                        count = retry_counts.get(sym, 0) + 1
+                        retry_counts[sym] = count
+                        if count >= sym_retry_limit:
+                            failed.pop(sym, None)
+                            exhausted[sym] = {
+                                "classification": "api_failure",
+                                "error": f"{exc}（已达重试上限 {count}/{sym_retry_limit}）",
+                                "attempts": count,
+                                "exhausted_at": _now_iso(),
+                            }
+                        else:
+                            failed[sym] = str(exc)
                         failed_parts[f"{sym}:batch"] = {
                             "symbol": sym,
                             "status": "batch_failed",
@@ -574,8 +708,7 @@ class HeatBackfillStore:
                         }
                     failed_set = set(chunk)
                     completed = [s for s in completed if s not in failed_set]
-                    # Do NOT put failed chunk back into pending; keep unattempted symbols in order.
-                    pending = [s for s in rest if s not in failed_set]
+                    pending = [s for s in rest if s not in failed_set and s not in exhausted and s not in skipped]
                     finished_at = _now_iso()
                     batches.append(
                         dict(
@@ -597,6 +730,8 @@ class HeatBackfillStore:
                     state["completed_symbols"] = completed
                     state["skipped_symbols"] = skipped
                     state["failed_symbols"] = failed
+                    state["exhausted_symbols"] = exhausted
+                    state["symbol_retry_counts"] = retry_counts
                     state["failed_partitions"] = failed_parts
                     state["batches"] = batches
                     state["current_batch"] = None
@@ -609,6 +744,8 @@ class HeatBackfillStore:
                 state["completed_symbols"] = completed
                 state["skipped_symbols"] = skipped
                 state["failed_symbols"] = failed
+                state["exhausted_symbols"] = exhausted
+                state["symbol_retry_counts"] = retry_counts
                 state["failed_partitions"] = failed_parts
                 state["batches"] = batches
                 state["last_run_at"] = finished_at
@@ -616,8 +753,8 @@ class HeatBackfillStore:
                 if (stop_event is not None and stop_event.is_set()) or self.pause_flag_path.exists():
                     state["status"] = "paused"
                     state["paused_at"] = finished_at
-                elif failed or failed_parts or pending:
-                    state["status"] = "partial" if (completed or skipped or not failed) else "failed"
+                elif failed or failed_parts or exhausted or pending:
+                    state["status"] = "partial" if (completed or skipped or pending or not failed) else "failed"
                 else:
                     state["status"] = "complete"
                 self._write_unlocked(state)
@@ -763,9 +900,29 @@ def build_market_sync_executor(
             raise RuntimeError("重新同步意外复用了历史批次，已中止以避免误计新增写入")
         reused_published = resumed and res.get("status") == "published"
         failed: dict[str, str] = {}
+        skipped: dict[str, dict[str, Any]] = {}
         failed_partitions: dict[str, dict[str, Any]] = {}
         rows_written = 0
         seen_symbols: set[str] = set()
+        sym_rows_published: dict[str, int] = {}
+        sym_meta: dict[str, dict[str, Any]] = {}
+
+        if symbols:
+            try:
+                with database.connect(read_only=True) as conn:
+                    placeholders = ",".join("?" for _ in symbols)
+                    meta_rows = conn.execute(
+                        f"""
+                        SELECT symbol, status, list_date, delist_date
+                        FROM security_master
+                        WHERE symbol IN ({placeholders})
+                        """,
+                        list(symbols),
+                    ).fetchall()
+                for sym, st, ld, dd in meta_rows:
+                    sym_meta[str(sym)] = {"status": str(st or ""), "list_date": ld, "delist_date": dd}
+            except Exception:  # noqa: BLE001
+                sym_meta = {}
 
         if batch_id:
             with database.connect(read_only=True) as conn:
@@ -785,10 +942,26 @@ def build_market_sync_executor(
                 sym_str = str(sym)
                 seen_symbols.add(sym_str)
                 if pstatus == "published":
+                    rc = int(prow_cnt or 0)
+                    sym_rows_published[sym_str] = sym_rows_published.get(sym_str, 0) + rc
                     if not reused_published:
-                        rows_written += int(prow_cnt or 0)
+                        rows_written += rc
                 else:
                     msg = str(perr or f"partition status={pstatus}")
+                    cls = classify_backfill_skip(msg, status=str(pstatus))
+                    meta = sym_meta.get(sym_str) or {}
+                    if meta.get("status") == "suspended":
+                        skipped[sym_str] = {
+                            "classification": "suspended",
+                            "reason": f"证券主表状态为停牌（{msg}）",
+                        }
+                        continue
+                    if cls in ("new_ipo_insufficient", "suspended", "no_data"):
+                        skipped[sym_str] = {
+                            "classification": cls,
+                            "reason": msg,
+                        }
+                        continue
                     failed_partitions[str(pkey)] = {
                         "symbol": sym_str,
                         "partition_key": str(pkey),
@@ -802,20 +975,54 @@ def build_market_sync_executor(
                     }
                     sym_errors.setdefault(sym_str, []).append(f"{pkey}: {msg}")
             for sym_str, errs in sym_errors.items():
-                failed[sym_str] = "; ".join(errs)
+                if sym_str not in skipped:
+                    failed[sym_str] = "; ".join(errs)
 
-        for sym in symbols:
-            if sym not in seen_symbols and sym not in failed:
-                err_msg = str(res.get("error") or "sync_partition missing for symbol")
-                failed[sym] = err_msg
-                failed_partitions[f"{sym}:missing"] = {
-                    "symbol": sym,
-                    "partition_key": f"{sym}:missing",
-                    "status": "missing",
-                    "error": err_msg,
+        # Classify published symbols with missing/short rows vs new IPO / suspended / no_data.
+        for sym in seen_symbols:
+            if sym in failed or sym in skipped:
+                continue
+            meta = sym_meta.get(sym) or {}
+            pub_rows = sym_rows_published.get(sym, 0)
+            if meta.get("status") == "suspended":
+                skipped[sym] = {"classification": "suspended", "reason": "证券主表状态为停牌"}
+                continue
+            ld = meta.get("list_date")
+            if ld is not None and ld > sd:
+                listing_days = max(0, (ed - ld).days)
+                if pub_rows == 0 or ld > sd:
+                    skipped[sym] = {
+                        "classification": "new_ipo_insufficient",
+                        "reason": f"新股上市日 {ld.isoformat()} 晚于目标窗口起点 {sd.isoformat()}",
+                        "listing_days": listing_days,
+                    }
+                    continue
+            if pub_rows == 0 and not reused_published:
+                skipped[sym] = {
+                    "classification": "no_data",
+                    "reason": "同步分区已发布但无有效行情记录（空数据）",
                 }
 
-        if res.get("status") != "published" and not failed:
+        for sym in symbols:
+            if sym not in seen_symbols and sym not in failed and sym not in skipped:
+                meta = sym_meta.get(sym) or {}
+                if meta.get("status") == "suspended":
+                    skipped[sym] = {"classification": "suspended", "reason": "证券主表状态为停牌"}
+                    continue
+                err_msg = str(res.get("error") or "sync_partition missing for symbol")
+                cls = classify_backfill_skip(err_msg)
+                if cls in ("new_ipo_insufficient", "suspended", "no_data"):
+                    skipped[sym] = {"classification": cls, "reason": err_msg}
+                else:
+                    failed[sym] = err_msg
+                    failed_partitions[f"{sym}:missing"] = {
+                        "symbol": sym,
+                        "partition_key": f"{sym}:missing",
+                        "status": "missing",
+                        "error": err_msg,
+                    }
+
+        if res.get("status") != "published" and not failed and not skipped:
             err_msg = str(res.get("error") or f"sync batch status={res.get('status')}")
             for sym in symbols:
                 failed[sym] = err_msg
@@ -831,6 +1038,7 @@ def build_market_sync_executor(
             "resumed": resumed,
             "rows_written": rows_written,
             "failed": failed,
+            "skipped": skipped,
             "failed_partitions": failed_partitions,
         }
 

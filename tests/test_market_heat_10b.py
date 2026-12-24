@@ -512,3 +512,325 @@ def test_p1_2_monitor_quality_dedup_recovered_and_financial_conflict(tmp_path: P
     assert q_fin["cumulative_failed_count"] == 1
     assert q_fin["active_failed_count"] == 1
     assert q_fin["recovered_failed_count"] == 0
+
+
+def test_round1_p0_1_bounded_symbol_retries_exhaustion_and_real_executor_classification(
+    tmp_path: Path,
+) -> None:
+    bf = HeatBackfillStore(tmp_path / "bf_r1")
+    syms = [f"{600000 + i:06d}" for i in range(4)]
+    bf.confirm_plan(
+        symbols=syms,
+        start_date="2026-01-01",
+        end_date="2026-12-23",
+        batch_size=10,
+        target_days=252,
+        max_symbol_retries=2,
+    )
+
+    # First run: sym[0] succeeds, sym[1] non-retryable suspended, sym[2] permanent API error.
+    calls: list[list[str]] = []
+
+    def exec_fn(chunk, sd, ed):
+        calls.append(list(chunk))
+        out_failed = {}
+        out_skipped = {}
+        if syms[1] in chunk:
+            out_skipped[syms[1]] = "停牌"
+        if syms[2] in chunk:
+            out_failed[syms[2]] = "HTTP 503 upstream error"
+        if syms[3] in chunk:
+            out_failed[syms[3]] = "新股上市时间不足"
+        return {"rows_written": 100, "failed": out_failed, "skipped": out_skipped}
+
+    st1 = bf.run_next_batch(executor=exec_fn, max_batches=1)
+    assert st1["completed_count"] == 1
+    assert st1["skipped_count"] == 2  # sym[1] suspended + sym[3] non-retryable from failed
+    assert st1["failed_count"] == 1
+    assert st1["failed_symbols"] == [syms[2]]
+    assert st1["symbol_retry_counts"][syms[2]] == 1
+    assert st1["exhausted_count"] == 0
+
+    # Simulate restart by creating a brand-new HeatBackfillStore pointing to same root.
+    bf_restarted = HeatBackfillStore(tmp_path / "bf_r1")
+    assert bf_restarted.read()["symbol_retry_counts"][syms[2]] == 1
+
+    # Second run hits max_symbol_retries=2 -> moves sym[2] to exhausted_symbols, stops auto-retry!
+    st2 = bf_restarted.run_next_batch(executor=exec_fn, max_batches=1, retry_only=True)
+    assert st2["failed_count"] == 0
+    assert st2["exhausted_count"] == 1
+    assert st2["exhausted_symbols"] == [syms[2]]
+    assert st2["status"] == "partial"  # NEVER complete while exhausted remains!
+    assert any(d["symbol"] == syms[2] and d["exhausted"] and not d["retryable"] for d in st2["failed_details"])
+
+    # Background loop must exit cleanly immediately (0 extra calls) because nothing retryable left!
+    prev_calls = len(calls)
+    bf_restarted.start_background(executor=exec_fn, retry_only=True, pause_seconds=0.01)
+    bf_restarted._bg_thread.join(timeout=3)
+    assert len(calls) == prev_calls
+
+    # Verify real build_market_sync_executor classification path.
+    from ai_quant_assistant.storage.heat_backfill import build_market_sync_executor
+
+    settings = _settings(tmp_path / "real_cls")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO security_master (security_id, symbol, name, exchange, status, list_date, source, source_batch_id)
+            VALUES
+                ('SSE.600001', '600001', '正常', 'SSE', 'active', '2020-01-01', 'test', 'b0'),
+                ('SSE.600002', '600002', '停牌', 'SSE', 'suspended', '2020-01-01', 'test', 'b0'),
+                ('SSE.600003', '600003', '次新', 'SSE', 'active', '2026-12-01', 'test', 'b0')
+            """
+        )
+
+    import pandas as pd
+    from test_heat_breadth import _fake_calendar
+
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO security_master (security_id, symbol, name, exchange, status, list_date, source, source_batch_id)
+            VALUES
+                ('SSE.600004', '600004', '空数据', 'SSE', 'active', '2020-01-01', 'test', 'b0')
+            """
+        )
+
+    class _FakeSyncProvider:
+        name = "fake_akshare"
+
+        def get_trading_calendar(self):
+            return _fake_calendar(date(2026, 1, 2), date(2026, 12, 23))
+
+        def get_daily_bars(self, symbol, start_date, end_date, adjustment="qfq"):
+            if symbol == "600001":
+                raise RuntimeError("HTTP 503 timeout")
+            return pd.DataFrame(
+                columns=["trade_date", "open", "high", "low", "close", "volume", "amount"]
+            )
+
+    real_exec = build_market_sync_executor(
+        db, settings=settings, provider_factory=_FakeSyncProvider, mode="incremental"
+    )
+    out = real_exec(["600001", "600002", "600003", "600004"], "2026-01-01", "2026-12-23")
+    assert "600001" in out["failed"]
+    assert out["skipped"]["600002"]["classification"] == "suspended"
+    assert out["skipped"]["600003"]["classification"] == "new_ipo_insufficient"
+    assert out["skipped"]["600004"]["classification"] == "no_data"
+
+
+def test_round1_p0_2_prune_fail_closed_unverified_and_token_conflict(tmp_path: Path) -> None:
+    from ai_quant_assistant.storage.operations import BackupPruneConflictError
+
+    settings = _settings(tmp_path / "prune_r1")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(settings.data_dir / ".operations.lock")
+    bdir = settings.backup_dir or (settings.data_dir / "backups")
+    bdir.mkdir(parents=True, exist_ok=True)
+    backups = DatabaseBackupService(
+        database=db, backup_dir=bdir, tasks=tasks, operation_lock=op_lock, audit=audit, minimum_count=1, retention_days=1
+    )
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    with db.connect() as conn:
+        for i in range(4):
+            bid = f"bkp-{i}"
+            bp = bdir / f"{bid}.duckdb"
+            bp.write_bytes(b"z" * 1024)
+            conn.execute(
+                """INSERT INTO database_backup (backup_id, database_path, backup_path, size_bytes, sha256, created_at)
+                   VALUES (?, ?, ?, 1024, 'sha', ?)""",
+                [bid, str(db.path), str(bp), now - timedelta(days=10 * i)],
+            )
+
+    # No backup_verified audit row -> latest_verified_backup_id MUST be None (never fake verified!).
+    assert backups.latest_verified_backup_id() is None
+    preview = backups.prune(dry_run=True, now=now)
+    assert preview["protected_verified_backup_id"] is None
+    assert preview["latest_backup_id"] == "bkp-0"
+    assert preview["preview_token"]
+
+    # Legacy age policy apply without confirm/preview_token MUST fail!
+    with pytest.raises(ValueError, match="preview_token"):
+        backups.prune(dry_run=False, now=now)
+
+    # Changing candidate/protected state after preview MUST raise BackupPruneConflictError!
+    audit.record("backup_verified", actor="admin", outcome="success", object_type="database_backup", object_id="bkp-3")
+    with pytest.raises(BackupPruneConflictError, match="重新预览"):
+        backups.prune(
+            dry_run=False,
+            confirm=True,
+            preview_token=preview["preview_token"],
+            now=now,
+        )
+
+    # Audit query failure on dry_run=False MUST fail closed!
+    with db.connect() as conn:
+        conn.execute("DROP TABLE operation_audit")
+    with pytest.raises(RuntimeError, match="禁止执行清理"):
+        backups.prune(
+            dry_run=False,
+            confirm=True,
+            preview_token=preview["preview_token"],
+            now=now,
+        )
+
+
+def test_round1_p0_3_real_heat_store_industry_members_and_no_stale_date(tmp_path: Path) -> None:
+    from ai_quant_assistant.providers.industry_classification import (
+        read_industry_snapshot_from_heat_parquet,
+    )
+
+    cache = tmp_path / "cache"
+    heat = HeatStore(cache)
+    # Build a REAL snapshot via HeatStore.save() -> writes market-heat-v1 AND market-boards-v1!
+    snap_day = "2026-12-22"
+    snapshot = {
+        "date": snap_day,
+        "source": "eastmoney",
+        "benchmark": 0.5,
+        "count": 2,
+        "warnings": [],
+        "stocks": {
+            "600000": {"name": "浦发银行", "industry": "银行", "change": 1.2, "amount": 100000.0, "turnover": 1.5, "close": 10.0},
+            "000001": {"name": "平安银行", "industry": "银行", "change": -0.3, "amount": 80000.0, "turnover": 1.1, "close": 12.0},
+        },
+        "concepts": {},
+        "up": {},
+        "down": {},
+        "zb": {},
+        "ranks": {},
+        "board_quotes": [
+            {"code": "BK0475", "kind": "industry", "name": "银行", "change": 0.45, "amount": 180000.0, "turnover": 1.3, "members": ["600000", "000001"]},
+        ],
+    }
+    heat.save(snapshot)
+
+    mapping, note, src_date = read_industry_snapshot_from_heat_parquet(heat.path(snap_day))
+    assert src_date == snap_day
+    assert mapping["600000"]["industry_name"] == "银行"
+    assert mapping["000001"]["industry_name"] == "银行"
+    assert note is not None
+
+    settings = _settings(tmp_path / "ind_real")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    _seed_security_and_bars(db, ["600000", "000001"], [date(2026, 12, 22), date(2026, 12, 23)])
+
+    svc = IndustrySnapshotService(db, cache_dir=cache)
+    # Matching date succeeds!
+    ok = svc.refresh(as_of=date(2026, 12, 22), source="local")
+    assert ok["matched_securities"] == 2
+    assert ok["source_date"] == snap_day
+
+    # Requesting a newer date with only stale local snapshot MUST fail (forbid impersonation)!
+    with pytest.raises(ValueError, match="禁止旧快照冒充当日数据"):
+        svc.refresh(as_of=date(2026, 12, 23), source="local")
+
+
+def test_round1_p0_5_archive_audit_uses_trading_calendar_scope(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "aud_cal")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    today = datetime.now().date()
+    # Seed 5 recent open trading days (ending yesterday so all are due!).
+    open_days = [today - timedelta(days=i) for i in range(5, 0, -1)]
+    with db.connect() as conn:
+        for idx, d in enumerate(open_days):
+            prev_d = open_days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, TRUE, ?, ?, 'test', 'b0')""",
+                [d, prev_d, idx + 1],
+            )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        res = client.get("/api/v1/market-heat/quality/archive-audit?days=5")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["calendar_known"] is True
+        # No archive files exist -> MUST report ALL 5 open trading days as missing!
+        assert body["checked_days"] == 5
+        assert body["summary"]["missing"] == 5
+
+
+def test_round1_p1_1_cross_source_dedup_and_force_semantics(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "dedup_r1")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(settings.data_dir / ".operations.lock")
+    from ai_quant_assistant.storage.operations import IncrementalSyncService
+
+    as_of_day = date(2026, 12, 23)
+    # Seed a completed standalone systemd IncrementalSyncService task on 2026-12-23.
+    t = tasks.create("sync", spec={"as_of": as_of_day.isoformat()}, message="standalone")
+    tasks.update(
+        t["task_id"],
+        status="succeeded",
+        progress=100,
+        result_json={"status": "succeeded", "as_of": as_of_day.isoformat()},
+        completed_at=f"{as_of_day.isoformat()}T10:30:00+00:00",
+    )
+
+    class _NoCallSync:
+        calls = 0
+
+        def run(self, *, as_of):
+            self.calls += 1
+            return {"status": "succeeded", "task_id": "new"}
+
+    sync_stub = _NoCallSync()
+    svc = DailySyncScheduleService(database=db, tasks=tasks, audit=audit, sync_service=sync_stub)
+    svc.update(enabled=True, run_time="16:00", cadence="weekdays", targets=["incremental_sync"], confirm=True)
+    # Non-forced manual run MUST deduplicate against standalone systemd sync!
+    assert svc.has_succeeded_dataset_today("incremental_sync", as_of_day) is True
+    tm, _ = svc.request_manual_run(
+        confirm=True,
+        now=datetime(2026, 12, 23, 8, 5, tzinfo=UTC),
+        targets=["incremental_sync"],
+        force=False,
+    )
+    done = svc.run(tm["task_id"])
+    assert sync_stub.calls == 0
+    assert done["result"]["deduplicated_targets"] == ["incremental_sync"]
+
+    # Standalone IncrementalSyncService with force=False also skips!
+    inc = IncrementalSyncService(database=db, settings=settings, provider=None, tasks=tasks, operation_lock=op_lock)
+    res_skip = inc.run(as_of=as_of_day, force=False)
+    assert res_skip.get("deduplicated") is True
+
+
+def test_round1_p1_2_intermediate_status_not_recovered(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "mon_r1")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    mon = PlatformMonitor(db, settings, OperationAlertRepository(db), OperationAuditRepository(db))
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO security_master (security_id, symbol, name, exchange, status, source, source_batch_id, updated_at)
+               VALUES ('SEC.600000', '600000', '浦发', 'SSE', 'active', 'test', 'b0', CURRENT_TIMESTAMP)"""
+        )
+        conn.execute(
+            """INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+               VALUES ('b1', 'daily_bar', 'failed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                      ('b2', 'daily_bar', 'planned', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                      ('b3', 'daily_bar', 'fetching', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+        )
+        conn.execute(
+            """INSERT INTO sync_partition (batch_id, partition_key, security_id, adjustment, start_date, end_date, status, error, updated_at)
+               VALUES
+                   ('b1', '600000:qfq:planned', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'failed', 'timeout', '2026-12-20 10:00:00'),
+                   ('b2', '600000:qfq:planned', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'planned', NULL, '2026-12-21 10:00:00'),
+                   ('b1', '600000:qfq:fetching', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'failed', 'timeout', '2026-12-20 10:00:00'),
+                   ('b3', '600000:qfq:fetching', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'fetching', NULL, '2026-12-21 10:00:00')"""
+        )
+    q = mon.quality()
+    assert q["active_failed_count"] == 2
+    assert q["recovered_failed_count"] == 0

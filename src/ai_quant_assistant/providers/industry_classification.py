@@ -21,44 +21,104 @@ LOCAL_HEAT_INDUSTRY_SOURCE = "local:market-heat-v1"
 AKSHARE_INDUSTRY_SOURCE = "akshare:stock_board_industry_em"
 
 
-def extract_industries_from_heat_snapshot(
+def read_industry_snapshot_from_heat_parquet(
     parquet_path,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read current industry tags already collected in a local `market-heat-v1/*.parquet` file.
+) -> tuple[dict[str, dict[str, Any]], str | None, str | None]:
+    """Read industry classifications from real `market-heat-v1` or `market-boards-v1` parquet.
 
-    Returns `(mapping_by_symbol, source_note)` where each entry has
-    `{"industry_name": str, "industry_code": None, "source": str}`.
+    Prefers real `kind='industry'` board member relationships (`payload.members`), and falls
+    back to `kind='stock'` `payload.industry` when present. Also extracts the snapshot's actual
+    trading date from parquet metadata (`b'heat'` / `b'boards'`) so stale snapshots can never
+    impersonate today's date.
     """
     import json
     from pathlib import Path
 
     path = Path(parquet_path)
     if not path.is_file():
-        return {}, None
-    table = pq.read_table(
-        path,
-        columns=["key", "kind", "payload"],
-        filters=[("kind", "=", "stock")],
-        use_threads=False,
-    )
+        return {}, None, None
+
+    meta_raw = pq.read_metadata(path).metadata or {}
+    source_date: str | None = None
+    meta_key = b"heat" if b"heat" in meta_raw else (b"boards" if b"boards" in meta_raw else None)
+    if meta_key is not None:
+        try:
+            meta = json.loads(meta_raw[meta_key])
+            raw_date = meta.get("date")
+            if isinstance(raw_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date.strip()):
+                source_date = raw_date.strip()
+        except (TypeError, ValueError):
+            source_date = None
+    if source_date is None and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem):
+        source_date = path.stem
+
+    schema_names = set(pq.read_schema(path).names)
+    cols = [c for c in ("key", "kind", "name", "code", "payload") if c in schema_names]
+    if "kind" not in cols or "payload" not in cols:
+        return {}, None, source_date
+
+    table = pq.read_table(path, columns=cols, use_threads=False)
     out: dict[str, dict[str, Any]] = {}
-    for row in table.to_pylist():
-        code = str(row.get("key") or "").strip()
-        if not re.fullmatch(r"[0-9]{6}", code):
+    rows = table.to_pylist()
+
+    # Pass 1: Real HeatStore/BoardStore industry board -> members mapping.
+    for row in rows:
+        if row.get("kind") != "industry":
             continue
+        ind_name = str(row.get("name") or "").strip()
+        if not ind_name:
+            raw_key = str(row.get("key") or "")
+            if raw_key.startswith("i:"):
+                ind_name = raw_key[2:].strip()
+        if not ind_name or ind_name in ("-", "--"):
+            continue
+        ind_code = str(row.get("code") or "").strip() or None
         try:
             payload = json.loads(row.get("payload") or "{}")
         except (TypeError, ValueError):
             continue
-        ind = str(payload.get("industry") or "").strip()
-        if not ind or ind in ("-", "--"):
-            continue
-        out[code] = {
-            "industry_name": ind,
-            "industry_code": None,
-            "source": LOCAL_HEAT_INDUSTRY_SOURCE,
-        }
-    return out, f"{LOCAL_HEAT_INDUSTRY_SOURCE}:{path.stem}"
+        members = payload.get("members") or []
+        for member in members:
+            code = str(member.get("code") if isinstance(member, dict) else member or "").strip()
+            if not re.fullmatch(r"[0-9]{6}", code):
+                continue
+            out[code] = {
+                "industry_name": ind_name,
+                "industry_code": ind_code,
+                "source": LOCAL_HEAT_INDUSTRY_SOURCE,
+            }
+
+    # Pass 2: Fallback to stock-level `payload.industry` when industry rows had no members.
+    if not out:
+        for row in rows:
+            if row.get("kind") != "stock":
+                continue
+            code = str(row.get("key") or "").strip()
+            if not re.fullmatch(r"[0-9]{6}", code):
+                continue
+            try:
+                payload = json.loads(row.get("payload") or "{}")
+            except (TypeError, ValueError):
+                continue
+            ind = str(payload.get("industry") or "").strip()
+            if not ind or ind in ("-", "--"):
+                continue
+            out[code] = {
+                "industry_name": ind,
+                "industry_code": None,
+                "source": LOCAL_HEAT_INDUSTRY_SOURCE,
+            }
+
+    note = f"{LOCAL_HEAT_INDUSTRY_SOURCE}:{source_date or path.stem}" if out else None
+    return out, note, source_date
+
+
+def extract_industries_from_heat_snapshot(
+    parquet_path,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Backward-compatible wrapper returning `(mapping_by_symbol, source_note)`."""
+    out, note, _ = read_industry_snapshot_from_heat_parquet(parquet_path)
+    return out, note
 
 
 class FreeIndustryProvider:

@@ -332,9 +332,13 @@
         $("capacity-kpis").innerHTML = cards.map(([k, v, sub]) =>
           `<div><span>${esc(k)}</span><strong>${esc(v)}</strong><small>${esc(sub)}</small></div>`
         ).join("");
+        const protectedNote = cap.latest_verified_backup_id
+          ? ` 受保护最近已校验备份：${cap.latest_verified_backup_id}。`
+          : (cap.latest_backup_id
+              ? ` 当前无已校验备份记录；暂保护最新未校验备份：${cap.latest_backup_id}。`
+              : "");
         $("capacity-note").textContent =
-          `默认建议保留最近 7 份日备份与 4 份周备份，绝不自动删除生产备份。` +
-          (cap.latest_verified_backup_id ? ` 受保护最近已校验备份：${cap.latest_verified_backup_id}。` : "");
+          `默认建议保留最近 7 份日备份与 4 份周备份，绝不自动删除生产备份。` + protectedNote;
       }
     } catch (_) {
       /* ignore optional ops card failures */
@@ -355,8 +359,9 @@
       if ($("audit-card")) {
         $("audit-card").hidden = false;
         const s = aud.summary || {};
-        $("audit-body").innerHTML = `<p>已核查 <strong>${aud.checked_days ?? 0}</strong> 日：完整 <strong>${s.complete ?? 0}</strong> · 可修复缺项 <strong>${s.partial_repairable ?? 0}</strong> · 历史不可恢复缺项 <strong>${s.partial_unrecoverable ?? 0}</strong> · 缺失 <strong>${s.missing ?? 0}</strong>。</p>` +
-          `<p class="heat-note">必需六域：${esc((aud.required_domains || []).join("、"))}。</p>`;
+        const calText = aud.calendar_known === false ? "（交易日历未知，仅核查本地文件）" : "";
+        $("audit-body").innerHTML = `<p>已核查 <strong>${aud.checked_days ?? 0}</strong> 日${calText}：完整 <strong>${s.complete ?? 0}</strong> · 可修复缺项 <strong>${s.partial_repairable ?? 0}</strong> · 历史不可恢复缺项 <strong>${s.partial_unrecoverable ?? 0}</strong> · 缺失 <strong>${s.missing ?? 0}</strong>。</p>` +
+          `<p class="heat-note">${esc(aud.note || `必需六域：${(aud.required_domains || []).join("、")}。`)}</p>`;
       }
     } catch (_) {
       /* ignore */
@@ -377,10 +382,13 @@
         lastPrunePreview = res;
         $("status").textContent = "";
         $("prune-result").hidden = false;
-        $("prune-apply").hidden = !(res.candidate_count > 0);
-        const keptHtml = (res.kept_backups || []).slice(0, 10).map(b =>
-          `<li>${esc(b.backup_id)}（${fmtBytes(b.size_bytes)}）${b.backup_id === res.protected_verified_backup_id ? " [受保护已校验]" : ""}</li>`
-        ).join("");
+        $("prune-apply").hidden = !(res.candidate_count > 0 && res.preview_token);
+        const keptHtml = (res.kept_backups || []).slice(0, 10).map(b => {
+          const tag = b.backup_id === res.protected_verified_backup_id
+            ? " [受保护已校验]"
+            : (b.backup_id === res.latest_backup_id ? " [最新未校验]" : "");
+          return `<li>${esc(b.backup_id)}（${fmtBytes(b.size_bytes)}）${tag}</li>`;
+        }).join("");
         $("prune-result").innerHTML =
           `<p>保留 <strong>${res.kept_count ?? 0}</strong> 份，待清理 <strong>${res.candidate_count ?? 0}</strong> 份，预计释放 <strong>${fmtBytes(res.reclaimable_bytes)}</strong>。</p>` +
           (keptHtml ? `<details><summary>查看保留清单（前 10 份）</summary><ul>${keptHtml}</ul></details>` : "");
@@ -392,19 +400,27 @@
   }
   if (!demo && $("prune-apply")) {
     $("prune-apply").onclick = async () => {
-      if (!lastPrunePreview || !lastPrunePreview.candidate_count) return;
-      if (!confirm(`二次确认：将永久清理 ${lastPrunePreview.candidate_count} 份旧备份并预计释放 ${fmtBytes(lastPrunePreview.reclaimable_bytes)}（最近已校验备份受保护）。确认执行？`)) return;
+      if (!lastPrunePreview || !lastPrunePreview.candidate_count || !lastPrunePreview.preview_token) return;
+      if (!confirm(`二次确认：将永久清理 ${lastPrunePreview.candidate_count} 份旧备份并预计释放 ${fmtBytes(lastPrunePreview.reclaimable_bytes)}（受保护备份不可删除）。确认执行？`)) return;
       try {
         const res = await api("/api/v1/ops/backups/prune", {}, {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({apply: true, confirm: true, keep_daily: 7, keep_weekly: 4}),
+          body: JSON.stringify({
+            apply: true,
+            confirm: true,
+            preview_token: lastPrunePreview.preview_token,
+            keep_daily: 7,
+            keep_weekly: 4,
+          }),
         });
         $("status").textContent = `已清理 ${res.removed_count ?? 0} 份旧备份，释放 ${fmtBytes(res.removed_bytes)}。`;
         $("prune-apply").hidden = true;
         lastPrunePreview = null;
         await loadExtras();
       } catch (e) {
+        $("prune-apply").hidden = true;
+        lastPrunePreview = null;
         $("error").textContent = e.message;
       }
     };

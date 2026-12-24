@@ -402,7 +402,7 @@ class PlatformMonitor:
             )
             if key not in deduped:
                 latest_st = latest_by_key.get(key, "failed")
-                is_active = latest_st == "failed"
+                is_recovered = latest_st in ("published", "succeeded")
                 deduped[key] = {
                     "dataset": ds_str,
                     "partition_key": pk_str,
@@ -410,7 +410,7 @@ class PlatformMonitor:
                     "error": err,
                     "updated_at": _iso(updated_at),
                     "latest_status": latest_st,
-                    "failure_state": "active" if is_active else "recovered",
+                    "failure_state": "recovered" if is_recovered else "active",
                     "occurrences": 1,
                     "is_financial_version_conflict": is_fin_conflict,
                 }

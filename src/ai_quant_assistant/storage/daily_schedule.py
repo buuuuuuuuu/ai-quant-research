@@ -50,6 +50,11 @@ SCHEDULE_TARGETS: tuple[dict[str, str], ...] = (
         "description": "采集东方财富当日收盘市场热度快照（建议将更新时间设在 15:30 之后）。",
     },
     {
+        "code": "industry_snapshot",
+        "label": "行业分类快照",
+        "description": "按当日时点追加行业归属 observed_snapshot 快照（优先当日东财接口或同日板块成员，禁止旧快照冒充当日）。",
+    },
+    {
         "code": "market_vote",
         "label": "上证指数投票",
         "description": "百度股市通今日看涨和看跌票数，仅供参考。",
@@ -78,6 +83,7 @@ SCHEDULE_TARGET_EXECUTION_ORDER: tuple[str, ...] = (
     "security_master",
     "incremental_sync",
     "market_heat",
+    "industry_snapshot",
     "market_vote",
     "market_forum",
     "gold_price",
@@ -650,7 +656,12 @@ class DailySyncScheduleService:
                 raise
 
     def has_succeeded_dataset_today(self, target_code: str, as_of: date) -> bool:
-        """Return True if `target_code` already completed with status='succeeded' on `as_of`."""
+        """Return True if `target_code` already completed successfully on `as_of`.
+
+        Checks BOTH `daily_scheduled_sync` (app scheduled + manual) AND standalone
+        `IncrementalSyncService` (`systemd` `ai-quant ops sync`) task completions so the same
+        dataset is never executed twice on the same trading day unless `force=True`.
+        """
         if not self.database.path.is_file():
             return False
         as_of_str = as_of.isoformat()
@@ -668,6 +679,23 @@ class DailySyncScheduleService:
                 """,
                 [self.dataset, as_of_str],
             ).fetchall()
+            standalone_sync = False
+            if target_code == "incremental_sync":
+                s_row = connection.execute(
+                    """
+                    SELECT 1 FROM operation_task
+                    WHERE task_type = 'sync'
+                      AND status = 'succeeded'
+                      AND result_json IS NOT NULL
+                      AND COALESCE(json_extract_string(result_json, '$.dataset'), '') != ?
+                      AND CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
+                    LIMIT 1
+                    """,
+                    [self.dataset, as_of_str],
+                ).fetchone()
+                standalone_sync = s_row is not None
+        if standalone_sync:
+            return True
         for (raw,) in rows:
             try:
                 payload = json.loads(raw) if isinstance(raw, str) else raw
@@ -883,11 +911,7 @@ class DailySyncScheduleService:
                 label = SCHEDULE_TARGET_LABELS.get(code, code)
                 base_progress = 5 + int(90 * index / total)
                 report(base_progress, f"正在更新（{index + 1}/{total}）：{label}")
-                if (
-                    trigger == "schedule"
-                    and not force
-                    and self.has_succeeded_dataset_today(code, as_of)
-                ):
+                if not force and self.has_succeeded_dataset_today(code, as_of):
                     deduplicated_targets.append(code)
                     stage_results[code] = dict(
                         code=code,
@@ -895,7 +919,7 @@ class DailySyncScheduleService:
                         status="succeeded",
                         deduplicated=True,
                         duration_ms=0,
-                        message="今日已完成该数据集同步，跳过重复执行",
+                        message="今日已完成该数据集同步（含定时/手动/systemd 独立任务），跳过重复执行；如需强制重跑请传 force=true",
                         error=None,
                     )
                     continue
@@ -1112,6 +1136,28 @@ class DailySyncScheduleService:
                     "archive_status": arch_status,
                     "archive_version": arch.get("version"),
                     "error": None,
+                }
+
+            if code == "industry_snapshot":
+                from ai_quant_assistant.storage.industry_refresh import IndustrySnapshotService
+
+                cache_dir = self.heat_store.root.parent if self.heat_store is not None else None
+                svc = IndustrySnapshotService(self.database, cache_dir=cache_dir)
+                res = svc.refresh(as_of=as_of, source="auto")
+                matched = int(res.get("matched_securities") or 0)
+                return {
+                    "code": code,
+                    "label": label,
+                    "status": "succeeded" if matched > 0 else "partial",
+                    "message": (
+                        f"已追加 {as_of.isoformat()} 行业快照（{matched} 只，来源 {res.get('source')}）"
+                        if matched > 0
+                        else f"未匹配到任何证券的 {as_of.isoformat()} 行业归属"
+                    ),
+                    "source": res.get("source"),
+                    "source_date": res.get("source_date"),
+                    "matched_securities": matched,
+                    "error": None if matched > 0 else "未获取到有效行业分类",
                 }
 
             if code in ("market_vote", "market_forum"):

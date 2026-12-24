@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -97,8 +98,54 @@ class IncrementalSyncService:
         task_id: str | None = None,
         owner_id: str | None = None,
         symbols: tuple[str, ...] | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         today = as_of or date.today()
+        if not force and task_id is None and symbols is None and self.database.path.is_file():
+            try:
+                with self.database.connect(read_only=True) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT result_json FROM operation_task
+                        WHERE task_type = 'sync'
+                          AND status = 'succeeded'
+                          AND result_json IS NOT NULL
+                          AND (
+                              (json_extract_string(result_json, '$.dataset') = 'daily_scheduled_sync'
+                               AND json_extract_string(result_json, '$.as_of') = ?)
+                              OR CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
+                          )
+                        ORDER BY completed_at DESC
+                        LIMIT 20
+                        """,
+                        [today.isoformat(), today.isoformat()],
+                    ).fetchall()
+                for (raw,) in rows:
+                    try:
+                        payload = json.loads(raw) if isinstance(raw, str) else raw
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    if payload.get("dataset") == "daily_scheduled_sync":
+                        if "incremental_sync" in (payload.get("succeeded_targets") or []):
+                            return {
+                                "status": "succeeded",
+                                "deduplicated": True,
+                                "as_of": today.isoformat(),
+                                "message": "今日应用内调度已完成 incremental_sync，独立同步自动跳过（force=true 可强制重跑）",
+                                "failed_datasets": [],
+                            }
+                    elif payload.get("status") == "succeeded" and payload.get("as_of") == today.isoformat():
+                        return {
+                            "status": "succeeded",
+                            "deduplicated": True,
+                            "as_of": today.isoformat(),
+                            "message": "今日已完成增量同步，自动跳过重复执行（force=true 可强制重跑）",
+                            "failed_datasets": [],
+                        }
+            except Exception:  # noqa: BLE001
+                logger.warning("dedup pre-check failed; continuing incremental sync", exc_info=True)
         task = (
             self.tasks.get(task_id)
             if task_id is not None
@@ -455,6 +502,10 @@ def check_backfill_disk_budget(
     }
 
 
+class BackupPruneConflictError(RuntimeError):
+    """Raised when backup preview state changed before applying a prune confirmation."""
+
+
 class DatabaseBackupService:
     def __init__(
         self,
@@ -679,7 +730,12 @@ class DatabaseBackupService:
                     continue
         return total
 
-    def latest_verified_backup_id(self) -> str | None:
+    def latest_verified_backup_id(self, *, strict: bool = False) -> str | None:
+        """Return the newest existing backup explicitly recorded as verified in `operation_audit`.
+
+        NEVER treats an unverified backup as verified. When `strict=True`, raises RuntimeError
+        if the audit query fails so callers fail closed instead of deleting backups blindly.
+        """
         backups = [b for b in self.list(limit=200) if b["exists"]]
         if not backups:
             return None
@@ -691,15 +747,17 @@ class DatabaseBackupService:
                     SELECT object_id FROM operation_audit
                     WHERE action = 'backup_verified' AND outcome = 'success'
                       AND object_type = 'database_backup' AND object_id IS NOT NULL
-                    ORDER BY created_at DESC LIMIT 50
+                    ORDER BY created_at DESC LIMIT 200
                     """
                 ).fetchall()
-            for (bid,) in rows:
-                if bid in existing_ids:
-                    return str(bid)
-        except Exception:  # noqa: BLE001
-            pass
-        return backups[0]["backup_id"]
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"无法查询备份校验记录，已禁止执行清理：{exc}") from exc
+            return None
+        for (bid,) in rows:
+            if bid in existing_ids:
+                return str(bid)
+        return None
 
     def capacity_summary(
         self,
@@ -727,7 +785,7 @@ class DatabaseBackupService:
         existing_backups = [b for b in backups if b["exists"]]
         backup_bytes = sum(int(b["size_bytes"]) for b in existing_backups)
         heat_backup_bytes = self._dir_bytes(heat_backup_dir)
-        latest_verified = self.latest_verified_backup_id()
+        latest_verified = self.latest_verified_backup_id(strict=False)
         return {
             "disk": {
                 "path": str(target_dir),
@@ -743,61 +801,120 @@ class DatabaseBackupService:
             "backup_bytes": int(backup_bytes),
             "heat_archive_backup_bytes": int(heat_backup_bytes),
             "latest_verified_backup_id": latest_verified,
+            "latest_backup_id": existing_backups[0]["backup_id"] if existing_backups else None,
             "recommended_policy": {"keep_daily": 7, "keep_weekly": 4},
         }
+
+    @staticmethod
+    def _prune_preview_token(
+        *,
+        policy: str,
+        keep_daily: int | None,
+        keep_weekly: int | None,
+        retention_days: int,
+        minimum_count: int,
+        verified_id: str | None,
+        protected_ids: set[str],
+        candidate_ids: list[str],
+    ) -> str:
+        payload = json.dumps(
+            {
+                "policy": policy,
+                "keep_daily": keep_daily,
+                "keep_weekly": keep_weekly,
+                "retention_days": retention_days,
+                "minimum_count": minimum_count,
+                "verified_id": verified_id,
+                "protected_ids": sorted(protected_ids),
+                "candidate_ids": sorted(candidate_ids),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
     def prune(
         self,
         *,
         dry_run: bool = True,
+        confirm: bool = False,
+        preview_token: str | None = None,
         keep_daily: int | None = None,
         keep_weekly: int | None = None,
         now: datetime | None = None,
         actor: str = "system",
     ) -> dict[str, Any]:
         reference = now or datetime.now(UTC)
-        backups = self.list(limit=200)
-        verified_id = self.latest_verified_backup_id()
-        protected_ids: set[str] = {verified_id} if verified_id else set()
 
-        if keep_daily is not None or keep_weekly is not None:
-            policy = "gfs"
-            kd = max(1, int(keep_daily if keep_daily is not None else 7))
-            kw = max(0, int(keep_weekly if keep_weekly is not None else 4))
-            daily_seen: set[str] = set()
-            weekly_seen: set[str] = set()
-            for item in backups:
-                dt = datetime.fromisoformat(item["created_at"]).astimezone(UTC)
-                day_key = dt.date().isoformat()
-                iso = dt.isocalendar()
-                week_key = f"{iso.year}-W{iso.week:02d}"
-                if len(daily_seen) < kd and day_key not in daily_seen:
-                    daily_seen.add(day_key)
-                    protected_ids.add(item["backup_id"])
-                if len(weekly_seen) < kw and week_key not in weekly_seen:
-                    weekly_seen.add(week_key)
-                    protected_ids.add(item["backup_id"])
-            candidates = [item for item in backups if item["backup_id"] not in protected_ids]
-        else:
-            policy = "age"
-            kd = None
-            kw = None
-            for item in backups[: self.minimum_count]:
-                protected_ids.add(item["backup_id"])
-            candidates = [
-                item
-                for item in backups[self.minimum_count :]
-                if item["backup_id"] not in protected_ids
-                and datetime.fromisoformat(item["created_at"])
-                <= reference - timedelta(days=self.retention_days)
-            ]
+        def _plan_unlocked() -> tuple[
+            str, int | None, int | None, str | None, str | None, set[str], list[dict[str, Any]], list[dict[str, Any]], str
+        ]:
+            backups = self.list(limit=200)
+            verified_id = self.latest_verified_backup_id(strict=not dry_run)
+            newest_id = next((b["backup_id"] for b in backups if b["exists"]), None)
+            protected_ids: set[str] = set()
+            if verified_id:
+                protected_ids.add(verified_id)
+            if newest_id:
+                protected_ids.add(newest_id)
 
-        kept_backups = [item for item in backups if item["backup_id"] not in {c["backup_id"] for c in candidates}]
-        reclaimable_bytes = sum(int(c["size_bytes"]) for c in candidates if c["exists"])
-        removed: list[str] = []
-        removed_bytes = 0
-        if not dry_run and candidates:
+            if keep_daily is not None or keep_weekly is not None:
+                policy = "gfs"
+                kd = max(1, int(keep_daily if keep_daily is not None else 7))
+                kw = max(0, int(keep_weekly if keep_weekly is not None else 4))
+                daily_seen: set[str] = set()
+                weekly_seen: set[str] = set()
+                for item in backups:
+                    dt = datetime.fromisoformat(item["created_at"]).astimezone(UTC)
+                    day_key = dt.date().isoformat()
+                    iso = dt.isocalendar()
+                    week_key = f"{iso.year}-W{iso.week:02d}"
+                    if len(daily_seen) < kd and day_key not in daily_seen:
+                        daily_seen.add(day_key)
+                        protected_ids.add(item["backup_id"])
+                    if len(weekly_seen) < kw and week_key not in weekly_seen:
+                        weekly_seen.add(week_key)
+                        protected_ids.add(item["backup_id"])
+                candidates = [item for item in backups if item["backup_id"] not in protected_ids]
+            else:
+                policy = "age"
+                kd = None
+                kw = None
+                for item in backups[: self.minimum_count]:
+                    protected_ids.add(item["backup_id"])
+                candidates = [
+                    item
+                    for item in backups[self.minimum_count :]
+                    if item["backup_id"] not in protected_ids
+                    and datetime.fromisoformat(item["created_at"])
+                    <= reference - timedelta(days=self.retention_days)
+                ]
+            candidate_ids = [c["backup_id"] for c in candidates]
+            kept = [item for item in backups if item["backup_id"] not in set(candidate_ids)]
+            token = self._prune_preview_token(
+                policy=policy,
+                keep_daily=kd,
+                keep_weekly=kw,
+                retention_days=self.retention_days,
+                minimum_count=self.minimum_count,
+                verified_id=verified_id,
+                protected_ids=protected_ids,
+                candidate_ids=candidate_ids,
+            )
+            return policy, kd, kw, verified_id, newest_id, protected_ids, kept, candidates, token
+
+        if not dry_run:
+            if not confirm or not preview_token:
+                raise ValueError("执行备份清理前必须先预览并完成二次确认（confirm=true 且携带 preview_token）")
             with self.operation_lock.hold():
+                policy, kd, kw, verified_id, newest_id, protected_ids, kept_backups, candidates, current_token = _plan_unlocked()
+                if preview_token != current_token:
+                    raise BackupPruneConflictError(
+                        "备份预览清单或受保护备份已发生变化，请重新预览并确认后再执行清理"
+                    )
+                reclaimable_bytes = sum(int(c["size_bytes"]) for c in candidates if c["exists"])
+                removed: list[str] = []
+                removed_bytes = 0
                 for candidate in candidates:
                     path = Path(candidate["backup_path"])
                     if path.is_symlink() or path.resolve().parent != self.backup_dir.resolve():
@@ -817,20 +934,28 @@ class DatabaseBackupService:
                         )
                     removed.append(candidate["backup_id"])
                     removed_bytes += sz
-            if self.audit is not None:
-                self.audit.record(
-                    "backup_pruned",
-                    actor=actor,
-                    details={
-                        "policy": policy,
-                        "keep_daily": kd,
-                        "keep_weekly": kw,
-                        "removed_count": len(removed),
-                        "removed_bytes": removed_bytes,
-                        "backup_ids": removed,
-                        "protected_verified_id": verified_id,
-                    },
-                )
+                if self.audit is not None and removed:
+                    self.audit.record(
+                        "backup_pruned",
+                        actor=actor,
+                        details={
+                            "policy": policy,
+                            "keep_daily": kd,
+                            "keep_weekly": kw,
+                            "removed_count": len(removed),
+                            "removed_bytes": removed_bytes,
+                            "backup_ids": removed,
+                            "protected_verified_id": verified_id,
+                            "latest_backup_id": newest_id,
+                            "preview_token": current_token,
+                        },
+                    )
+        else:
+            policy, kd, kw, verified_id, newest_id, protected_ids, kept_backups, candidates, current_token = _plan_unlocked()
+            reclaimable_bytes = sum(int(c["size_bytes"]) for c in candidates if c["exists"])
+            removed = []
+            removed_bytes = 0
+
         return {
             "status": "preview" if dry_run else "completed",
             "dry_run": dry_run,
@@ -839,7 +964,9 @@ class DatabaseBackupService:
             "keep_weekly": kw,
             "retention_days": self.retention_days,
             "minimum_count": self.minimum_count,
+            "preview_token": current_token,
             "protected_verified_backup_id": verified_id,
+            "latest_backup_id": newest_id,
             "protected_backup_ids": sorted(protected_ids),
             "kept_count": len(kept_backups),
             "kept_backups": kept_backups,

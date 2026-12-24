@@ -646,17 +646,22 @@ class HeatArchiveStore:
         days: list[str] | None = None,
         *,
         heat_store=None,
+        calendar_known: bool = True,
     ) -> dict:
-        """Audit close archive completeness across all 6 required domains.
+        """Audit close archive completeness across all 6 required domains over expected dates.
 
-        Never overwrites snapshots and never fabricates missing data. Explicitly distinguishes
-        repairable gaps from unrecoverable historical fields (e.g. live-only pools in legacy-v1).
+        When `calendar_known=False` and no explicit `days` are provided, explicitly reports
+        `calendar_known=False` instead of claiming zero missing trading days. Never overwrites
+        snapshots and never fabricates missing data.
         """
         from ai_quant_assistant.research.heat_quality import resolve_missing_codes
 
-        arch_days = set(self.dates("close"))
-        legacy_days = set(heat_store.dates()) if heat_store is not None else set()
-        target_days = sorted(set(days) if days is not None else (arch_days | legacy_days))
+        if days is not None:
+            target_days = sorted(dict.fromkeys(days))
+        else:
+            arch_days = set(self.dates("close"))
+            legacy_days = set(heat_store.dates()) if heat_store is not None else set()
+            target_days = sorted(arch_days | legacy_days)
         unrecoverable_codes = {
             "yesterday_zt",
             "close_price",
@@ -741,6 +746,7 @@ class HeatArchiveStore:
                     )
                 )
         return dict(
+            calendar_known=bool(calendar_known),
             checked_days=len(target_days),
             summary=counts,
             required_domains=[
@@ -751,6 +757,11 @@ class HeatArchiveStore:
                 "zb_pool",
                 "yesterday_zt",
             ],
+            note=(
+                None
+                if calendar_known
+                else "交易日历未知或存在断链，仅核查本地已有文件，无法统计应采缺失天数。"
+            ),
             days=items,
         )
 

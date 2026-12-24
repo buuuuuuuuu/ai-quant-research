@@ -216,15 +216,22 @@
       )
     );
     if ($("backfill-progress") && st) {
-      const label = {idle:"未确认", planned:"已确认待执行", running:"执行中", paused:"已暂停", partial:"队列部分完成/有未覆盖项", failed:"失败待重试", complete:"已完成"}[st.status] || st.status;
+      const labelMap = {idle:"未确认", planned:"已确认待执行", running:"执行中", paused:"已暂停", partial:"队列部分完成/有未覆盖项", failed:"失败待重试", complete:"已完成"};
       const stMode = {incremental:"增量补齐", resync:"重新同步"}[st.mode] || "增量补齐";
       const partInfo = st.failed_partition_count ? `（失败分区 ${st.failed_partition_count} 个）` : "";
       const skipInfo = st.skipped_count ? ` · 跳过 ${st.skipped_count} 只` : "";
       const exCount = Number(st.exhausted_count || 0);
       const exInfo = exCount ? ` · 重试耗尽 ${exCount} 只` : "";
-      const uncovCount = Number(plan.uncovered_security_count ?? 0);
-      const queueDone = (st.pending_count ?? 0) === 0 && (st.failed_count ?? 0) === 0;
-      const uncovInfo = (queueDone && (uncovCount > 0 || st.skipped_count > 0 || exCount > 0))
+      const uncovCount = Number(st.uncovered_security_count ?? plan.uncovered_security_count ?? 0);
+      const queueDone = Boolean(
+        st.queue_done ?? ((st.pending_count ?? 0) === 0 && (st.failed_count ?? 0) === 0 && (st.failed_partition_count ?? 0) === 0)
+      );
+      const hasGap = uncovCount > 0 || Number(st.skipped_count || 0) > 0 || exCount > 0;
+      const effectiveStatus = (st.status === "complete" && (st.all_covered === false || hasGap))
+        ? "partial"
+        : st.status;
+      const label = labelMap[effectiveStatus] || effectiveStatus;
+      const uncovInfo = (queueDone && hasGap)
         ? ` · 队列已执行完毕，但仍有未覆盖项（实际未覆盖 ${uncovCount} 只）`
         : "";
       const retryInfo = st.retry_batches ? ` · 重试队列 ${st.retry_batches} 批` : "";
@@ -255,10 +262,10 @@
     const hasWork = Boolean(st && ((st.pending_count ?? 0) > 0 || (st.failed_count ?? 0) > 0));
     const hasExhausted = Boolean(st && Number(st.exhausted_count || 0) > 0);
     const hasSkipped = Boolean(st && Number(st.skipped_count || 0) > 0);
-    const hasUncovered = Number(plan.uncovered_security_count ?? 0) > 0;
+    const hasUncovered = Number(st?.uncovered_security_count ?? plan.uncovered_security_count ?? 0) > 0;
+    const isAllCovered = Boolean(st && st.status === "complete" && st.all_covered !== false && !hasWork && !hasExhausted && !hasSkipped && !hasUncovered);
     const noWork = selMode === "incremental" && (
-      (plan.status === "complete" && !hasUncovered) ||
-      (isConfirmed && st.status === "complete" && !hasWork && !hasExhausted && !hasSkipped && !hasUncovered)
+      (plan.status === "complete" && !hasUncovered) || isAllCovered
     );
     if ($("backfill-run") && plan) {
       $("backfill-run").disabled = !isConfirmed || winMismatch || noWork || diskBlocked || bgRunning;

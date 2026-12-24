@@ -1050,8 +1050,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         if bf_store is None:
             bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
             request.app.state.heat_backfill_store = bf_store
-        backfill_state = bf_store.read()
+        backfill_state = _apply_live_coverage_view(db, bf_store.read())
         bg_status = bf_store.background_status()
+        if bg_status.get("state"):
+            bg_status["state"] = _apply_live_coverage_view(db, bg_status["state"])
         db_bytes = (
             db.path.stat().st_size
             if (db and getattr(db, "path", None) and db.path.is_file())
@@ -1090,6 +1092,54 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             **current,
         )
 
+    def _apply_live_coverage_view(db, state: dict) -> dict:
+        if (
+            db is None
+            or not getattr(db, "path", None)
+            or not db.path.is_file()
+            or not isinstance(state, dict)
+            or not state.get("confirmed")
+            or not state.get("start_date")
+            or not state.get("end_date")
+        ):
+            return state
+        try:
+            from datetime import datetime as _dt
+
+            from ai_quant_assistant.providers.market_heat import SHANGHAI
+            from ai_quant_assistant.research.heat_breadth import inspect_backfill_coverage
+
+            with db.connect(read_only=True) as conn:
+                cov = inspect_backfill_coverage(
+                    conn,
+                    target_days=int(state.get("target_days") or 252),
+                    start_date=str(state["start_date"]),
+                    end_date=str(state["end_date"]),
+                    today=_dt.now(SHANGHAI).date().isoformat(),
+                )
+            uncov = max(0, int(cov.get("uncovered_security_count") or 0))
+            out = dict(state)
+            out["uncovered_security_count"] = uncov
+            q_done = (
+                int(out.get("pending_count") or 0) == 0
+                and int(out.get("failed_count") or 0) == 0
+                and int(out.get("failed_partition_count") or 0) == 0
+            )
+            out["queue_done"] = q_done
+            out["all_covered"] = (
+                q_done
+                and int(out.get("exhausted_count") or 0) == 0
+                and int(out.get("skipped_count") or 0) == 0
+                and uncov == 0
+            )
+            if out.get("status") == "complete" and not out["all_covered"]:
+                out["status"] = "partial"
+            elif out.get("status") == "partial" and out["all_covered"]:
+                out["status"] = "complete"
+            return out
+        except Exception:  # noqa: BLE001
+            return state
+
     def _get_bf_store(request: Request):
         from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
 
@@ -1116,11 +1166,16 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
 
     @router.get("/api/v1/market-heat/breadth/backfill")
     def breadth_backfill_status(request: Request):
-        return _get_bf_store(request).read()
+        db = getattr(request.app.state, "database", None)
+        return _apply_live_coverage_view(db, _get_bf_store(request).read())
 
     @router.get("/api/v1/market-heat/breadth/backfill/status")
     def breadth_backfill_background_status(request: Request):
-        return _get_bf_store(request).background_status()
+        db = getattr(request.app.state, "database", None)
+        bg = _get_bf_store(request).background_status()
+        if bg.get("state"):
+            bg["state"] = _apply_live_coverage_view(db, bg["state"])
+        return bg
 
     @router.post("/api/v1/market-heat/breadth/backfill/pause")
     def breadth_backfill_pause(request: Request, body: dict | None = None, demo: bool = False):
@@ -1303,10 +1358,22 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 raise HTTPException(507, disk_budget["reason"] or "磁盘可用空间不足，已阻止补齐")
 
             skipped_covered = 0
+            def _live_coverage_check() -> dict:
+                with db.connect(read_only=True) as conn:
+                    return inspect_backfill_coverage(
+                        conn,
+                        target_days=target_days,
+                        start_date=start_date,
+                        end_date=end_date,
+                        today=today_str,
+                    )
             if mode == "incremental":
                 # Re-verify current DB coverage against saved checkpoint so externally completed
                 # symbols (pending/failed/exhausted/skipped) are moved to completed and NEVER re-downloaded.
-                cur_state, skipped_covered = bf_store.reconcile_covered(set(cov["covered_symbols"]))
+                cur_state, skipped_covered = bf_store.reconcile_covered(
+                    set(cov["covered_symbols"]),
+                    uncovered_count=int(cov.get("uncovered_security_count") or 0),
+                )
                 if (
                     not retry_only
                     and cur_state["pending_count"] == 0
@@ -1400,7 +1467,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         "如需执行真实日线同步，请在页面明确勾选并确认允许联网。"
                     ),
                     plan=plan,
-                    state=bf_store.read(),
+                    state=_apply_live_coverage_view(db, bf_store.read()),
                 )
             op_lock = getattr(request.app.state, "operation_lock", None)
             if start_bg:
@@ -1412,6 +1479,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                         disk_check=lambda: _compute_disk_budget(
                             request, db, float(plan.get("estimated_disk_mb") or 0.0)
                         ),
+                        coverage_check=_live_coverage_check,
                         pause_seconds=float(body.get("pause_seconds") or 0.25),
                         max_retries=int(body.get("max_retries") or 2),
                     )
@@ -1424,7 +1492,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     skipped_covered_count=skipped_covered,
                     message="已启动后台分批历史日线补齐任务，可随时点击「暂停」。",
                     plan=plan,
-                    state=bg["state"],
+                    state=_apply_live_coverage_view(db, bg["state"]),
                 )
             try:
                 state = bf_store.run_next_batch(
@@ -1435,6 +1503,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     disk_check=lambda: _compute_disk_budget(
                         request, db, float(plan.get("estimated_disk_mb") or 0.0)
                     ),
+                    coverage_check=_live_coverage_check,
                     pause_seconds=float(body.get("pause_seconds") or 0.0),
                     max_retries=int(body.get("max_retries") or 0),
                 )
@@ -1444,14 +1513,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             # final status/plan never equate "queue finished" with "all data covered".
             after_cov = cov
             try:
-                with db.connect(read_only=True) as conn:
-                    after_cov = inspect_backfill_coverage(
-                        conn,
-                        target_days=target_days,
-                        start_date=start_date,
-                        end_date=end_date,
-                        today=today_str,
-                    )
+                after_cov = _live_coverage_check()
                 plan = build_backfill_plan(
                     price_basis="qfq",
                     source="本地 published_daily_bar JOIN security_master",
@@ -1471,11 +1533,14 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 plan["disk_budget"] = disk_budget
             except Exception:  # noqa: BLE001
                 after_cov = cov
-            if mode == "incremental" and after_cov.get("covered_symbols"):
+            if mode == "incremental":
                 state, extra_reconciled = bf_store.reconcile_covered(
-                    set(after_cov["covered_symbols"])
+                    set(after_cov.get("covered_symbols") or ()),
+                    uncovered_count=int(after_cov.get("uncovered_security_count") or 0),
                 )
                 skipped_covered += extra_reconciled
+            else:
+                state = _apply_live_coverage_view(db, state)
             ex_cnt = int(state.get("exhausted_count") or 0)
             sk_cnt = int(state.get("skipped_count") or 0)
             uncovered_cnt = int(after_cov.get("uncovered_security_count") or 0)
@@ -1522,7 +1587,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
 
         # Plan confirmation only: save checkpoint without hitting network.
         if mode == "incremental" and not target_symbols:
-            cur_state, reconciled_now = bf_store.reconcile_covered(set(cov["covered_symbols"]))
+            cur_state, reconciled_now = bf_store.reconcile_covered(
+                set(cov["covered_symbols"]),
+                uncovered_count=0,
+            )
             ex_cnt = int(cur_state.get("exhausted_count") or 0)
             sk_cnt = int(cur_state.get("skipped_count") or 0)
             fl_cnt = int(cur_state.get("failed_count") or 0)

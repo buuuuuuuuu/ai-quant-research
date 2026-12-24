@@ -79,6 +79,7 @@ class HeatBackfillStore:
             symbol_retry_counts={},
             failed_classifications={},
             failed_partitions={},
+            uncovered_security_count=None,
             batches=[],
             current_batch=None,
             last_run_at=None,
@@ -229,11 +230,21 @@ class HeatBackfillStore:
         last_batch = batches[-1] if batches else None
         last_run_at = state.get("last_run_at") or (last_batch.get("finished_at") if last_batch else None)
         queue_done = pending == 0 and failed == 0 and len(failed_parts) == 0
-        all_covered = queue_done and len(exhausted_map) == 0 and len(skipped_map) == 0
+        raw_uncov = state.get("uncovered_security_count")
+        uncov_cnt = max(0, int(raw_uncov)) if raw_uncov is not None else None
+        all_covered = (
+            queue_done
+            and len(exhausted_map) == 0
+            and len(skipped_map) == 0
+            and (uncov_cnt is None or uncov_cnt == 0)
+        )
+        raw_status = str(state.get("status", "idle"))
+        pub_status = "partial" if (raw_status == "complete" and not all_covered) else raw_status
         return dict(
-            status=state.get("status", "idle"),
+            status=pub_status,
             queue_done=queue_done,
             all_covered=all_covered,
+            uncovered_security_count=uncov_cnt,
             confirmed=bool(state.get("confirmed")),
             mode=str(state.get("mode") or "incremental"),
             price_basis=state.get("price_basis", "qfq"),
@@ -317,6 +328,7 @@ class HeatBackfillStore:
                 symbol_retry_counts={},
                 failed_classifications={},
                 failed_partitions={},
+                uncovered_security_count=None,
                 batches=[],
                 current_batch=None,
                 last_run_at=None,
@@ -358,6 +370,7 @@ class HeatBackfillStore:
         retry_only: bool = False,
         operation_lock=None,
         disk_check: Callable[[], dict[str, Any]] | None = None,
+        coverage_check: Callable[[], dict[str, Any]] | None = None,
         pause_seconds: float = 0.25,
         max_retries: int = 2,
         max_symbol_retries: int | None = None,
@@ -395,6 +408,7 @@ class HeatBackfillStore:
                         retry_only=retry_only,
                         operation_lock=operation_lock,
                         disk_check=disk_check,
+                        coverage_check=coverage_check,
                         pause_seconds=pause_seconds,
                         max_retries=max_retries,
                         max_symbol_retries=max_symbol_retries,
@@ -428,6 +442,7 @@ class HeatBackfillStore:
         retry_only: bool = False,
         operation_lock=None,
         disk_check: Callable[[], dict[str, Any]] | None = None,
+        coverage_check: Callable[[], dict[str, Any]] | None = None,
         pause_seconds: float = 0.0,
         max_retries: int = 0,
         max_symbol_retries: int | None = None,
@@ -495,7 +510,17 @@ class HeatBackfillStore:
             if not pending and not failed and not failed_parts:
                 state["pending_symbols"] = pending
                 state["failed_symbols"] = failed
-                state["status"] = "partial" if (exhausted or skipped) else "complete"
+                uncov = state.get("uncovered_security_count")
+                if coverage_check is not None:
+                    try:
+                        cov_res = coverage_check() or {}
+                        if cov_res.get("uncovered_security_count") is not None:
+                            uncov = max(0, int(cov_res["uncovered_security_count"]))
+                            state["uncovered_security_count"] = uncov
+                    except Exception:  # noqa: BLE001
+                        pass
+                has_uncov = uncov is not None and int(uncov) > 0
+                state["status"] = "partial" if (exhausted or skipped or has_uncov) else "complete"
                 state["current_batch"] = None
                 self._write_unlocked(state)
                 return self._public_view(state)
@@ -812,10 +837,65 @@ class HeatBackfillStore:
                 if (stop_event is not None and stop_event.is_set()) or self.pause_flag_path.exists():
                     state["status"] = "paused"
                     state["paused_at"] = finished_at
-                elif failed or failed_parts or exhausted or skipped or pending:
-                    state["status"] = "partial" if (completed or skipped or not failed) else "failed"
                 else:
-                    state["status"] = "complete"
+                    uncov = state.get("uncovered_security_count")
+                    if coverage_check is not None:
+                        try:
+                            cov_res = coverage_check() or {}
+                            if cov_res.get("uncovered_security_count") is not None:
+                                uncov = max(0, int(cov_res["uncovered_security_count"]))
+                                state["uncovered_security_count"] = uncov
+                            cov_syms = {
+                                str(s).strip()
+                                for s in (cov_res.get("covered_symbols") or ())
+                                if str(s).strip()
+                            }
+                            if cov_syms and str(state.get("mode") or "incremental") == "incremental":
+                                reconciled_now: set[str] = set()
+                                pending = [
+                                    s for s in pending if not (s in cov_syms and not reconciled_now.add(s))
+                                ]
+                                for s in list(failed.keys()):
+                                    if s in cov_syms:
+                                        reconciled_now.add(s)
+                                        failed.pop(s, None)
+                                for s in list(exhausted.keys()):
+                                    if s in cov_syms:
+                                        reconciled_now.add(s)
+                                        exhausted.pop(s, None)
+                                for s in list(skipped.keys()):
+                                    if s in cov_syms:
+                                        reconciled_now.add(s)
+                                        skipped.pop(s, None)
+                                for pk in [
+                                    k
+                                    for k, v in failed_parts.items()
+                                    if str(v.get("symbol") or "").strip() in cov_syms
+                                ]:
+                                    failed_parts.pop(pk, None)
+                                for s in sorted(reconciled_now):
+                                    retry_counts.pop(s, None)
+                                    failed_cls.pop(s, None)
+                                    if s not in completed_set:
+                                        completed.append(s)
+                                        completed_set.add(s)
+                                state["pending_symbols"] = pending
+                                state["completed_symbols"] = completed
+                                state["failed_symbols"] = failed
+                                state["exhausted_symbols"] = exhausted
+                                state["skipped_symbols"] = skipped
+                                state["symbol_retry_counts"] = retry_counts
+                                state["failed_classifications"] = failed_cls
+                                state["failed_partitions"] = failed_parts
+                        except Exception:  # noqa: BLE001
+                            pass
+                    has_uncov = uncov is not None and int(uncov) > 0
+                    if failed or failed_parts or exhausted or skipped or pending or has_uncov:
+                        state["status"] = (
+                            "partial" if (completed or skipped or not failed) else "failed"
+                        )
+                    else:
+                        state["status"] = "complete"
                 self._write_unlocked(state)
 
                 if state["status"] == "paused":
@@ -834,13 +914,19 @@ class HeatBackfillStore:
                     return _execute_locked()
             return _execute_locked()
 
-    def reconcile_covered(self, covered_symbols: set[str]) -> tuple[dict[str, Any], int]:
+    def reconcile_covered(
+        self,
+        covered_symbols: set[str],
+        *,
+        uncovered_count: int | None = None,
+    ) -> tuple[dict[str, Any], int]:
         """Reconcile an incremental checkpoint against fresh DB coverage before/after execution.
 
         Moves symbols already covered in the target window out of `pending_symbols`,
         `failed_symbols`, `exhausted_symbols`, and `skipped_symbols` (along with their
         `failed_partitions`, `failed_classifications`, and `symbol_retry_counts`) into
-        `completed_symbols`. Leaves `resync` plans untouched. Returns `(public_state, reconciled_count)`.
+        `completed_symbols`. Persists `uncovered_security_count` when provided and leaves
+        `resync` plans untouched. Returns `(public_state, reconciled_count)`.
         """
         self.root.mkdir(parents=True, exist_ok=True)
         lock = InterProcessFileLock(
@@ -877,18 +963,14 @@ class HeatBackfillStore:
                 if sym in covered:
                     reconciled.add(sym)
                     failed.pop(sym, None)
-                    failed_cls.pop(sym, None)
             for sym in list(exhausted.keys()):
                 if sym in covered:
                     reconciled.add(sym)
                     exhausted.pop(sym, None)
-                    retry_counts.pop(sym, None)
-                    failed_cls.pop(sym, None)
             for sym in list(skipped_map.keys()):
                 if sym in covered:
                     reconciled.add(sym)
                     skipped_map.pop(sym, None)
-                    failed_cls.pop(sym, None)
 
             removed_parts = 0
             for pk in [
@@ -896,6 +978,24 @@ class HeatBackfillStore:
             ]:
                 failed_parts.pop(pk, None)
                 removed_parts += 1
+
+            # Also clear lingering retry counts/classifications for any covered symbol
+            # reconciled from pending, failed, exhausted, or skipped.
+            retry_cleared = False
+            for sym in sorted(reconciled):
+                if sym in retry_counts:
+                    retry_counts.pop(sym, None)
+                    retry_cleared = True
+                if sym in failed_cls:
+                    failed_cls.pop(sym, None)
+                if sym not in completed_set:
+                    completed.append(sym)
+                    completed_set.add(sym)
+
+            prev_uncov = state.get("uncovered_security_count")
+            new_uncov = max(0, int(uncovered_count)) if uncovered_count is not None else prev_uncov
+            uncov_changed = new_uncov != prev_uncov
+            has_uncov = new_uncov is not None and int(new_uncov) > 0
 
             target_status = (
                 "complete"
@@ -905,18 +1005,21 @@ class HeatBackfillStore:
                     and not failed_parts
                     and not exhausted
                     and not skipped_map
+                    and not has_uncov
                 )
                 else "partial"
-                if (completed or reconciled or skipped_map or exhausted)
+                if (completed or reconciled or skipped_map or exhausted or has_uncov)
                 else state.get("status", "planned")
             )
-            if not reconciled and not removed_parts and target_status == state.get("status"):
+            if (
+                not reconciled
+                and not removed_parts
+                and not retry_cleared
+                and not uncov_changed
+                and target_status == state.get("status")
+            ):
                 return self._public_view(state), 0
 
-            for sym in sorted(reconciled):
-                if sym not in completed_set:
-                    completed.append(sym)
-                    completed_set.add(sym)
             state["pending_symbols"] = new_pending
             state["completed_symbols"] = completed
             state["failed_symbols"] = failed
@@ -925,6 +1028,7 @@ class HeatBackfillStore:
             state["symbol_retry_counts"] = retry_counts
             state["failed_classifications"] = failed_cls
             state["failed_partitions"] = failed_parts
+            state["uncovered_security_count"] = new_uncov
             state["status"] = target_status
             self._write_unlocked(state)
             return self._public_view(state), len(reconciled)

@@ -1295,3 +1295,231 @@ def test_round3_backfill_final_state_consistency(tmp_path: Path) -> None:
         assert "全部 3 只证券已满足覆盖要求" in r_done["message"]
 
 
+def test_round4_p1_partial_bar_coverage_sync_bg_and_reread(tmp_path: Path) -> None:
+    """Round-4 P1: A=252d, B=251d with error-free sync MUST persist partial/all_covered=False."""
+    import time
+    from datetime import timedelta
+
+    from fastapi.testclient import TestClient
+
+    from ai_quant_assistant.api.app import create_app
+
+    # Build 252 consecutive weekday trading days ending 2026-12-18.
+    days: list[date] = []
+    cur = date(2026, 12, 18)
+    while len(days) < 252:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur -= timedelta(days=1)
+    days.reverse()
+    start_s, end_s = days[0].isoformat(), days[-1].isoformat()
+
+    s = _settings(tmp_path / "r4_252_251")
+    app = create_app(settings=s)
+    db = app.state.database
+    db.initialize()
+    with db.connect() as conn:
+        cal_rows = [
+            (d, days[i - 1] if i > 0 else None, i + 1) for i, d in enumerate(days)
+        ]
+        conn.executemany(
+            """INSERT INTO trading_calendar
+               (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', ?, TRUE, ?, ?, 'test', 'c0')""",
+            cal_rows,
+        )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, name, exchange, status, list_date, source, source_batch_id, updated_at)
+               VALUES (?, ?, ?, 'SSE', 'active', '2020-01-01', 'test', 'b0', CURRENT_TIMESTAMP)""",
+            [("SEC.600001", "600001", "股A"), ("SEC.600002", "600002", "股B")],
+        )
+        conn.execute(
+            """INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+               VALUES ('r4-b1', 'daily_bar', 'published', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+        )
+        # Stock A: 252 days (full). Stock B: 251 days (missing days[0] -> uncovered!).
+        bars = [
+            ("SEC.600001", d, "qfq", 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, "r4-b1", "published")
+            for d in days
+        ] + [
+            ("SEC.600002", d, "qfq", 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, "r4-b1", "published")
+            for d in days[1:]
+        ]
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            bars,
+        )
+
+    # Executor reports zero errors even though B still has only 251 days in DB.
+    app.state.breadth_backfill_executor = lambda chunk, sd, ed: {
+        "rows_written": 503,
+        "failed": {},
+        "skipped": {},
+    }
+    req_base = {
+        "confirm": True,
+        "batch_size": 10,
+        "start_date": start_s,
+        "end_date": end_s,
+        "target_days": 252,
+        "mode": "incremental",
+    }
+    store_dir = s.cache_dir / "market-archive-v1"
+    with TestClient(app) as client:
+        assert client.post("/api/v1/market-heat/breadth/backfill", json=req_base).status_code == 200
+
+        # 1. Single-batch sync execution.
+        r_sync = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**req_base, "execute": True, "allow_network": True},
+        ).json()
+        assert r_sync["status"] == "partial"
+        assert r_sync["queue_done"] is True
+        assert r_sync["all_covered"] is False
+        assert r_sync["uncovered_security_count"] == 1
+        assert r_sync["state"]["status"] == "partial"
+        assert r_sync["state"]["queue_done"] is True
+        assert r_sync["state"]["all_covered"] is False
+        assert r_sync["state"]["uncovered_security_count"] == 1
+
+        # Fresh disk reread MUST match (never complete / all_covered=True)!
+        reread1 = HeatBackfillStore(store_dir).read()
+        assert reread1["status"] == "partial"
+        assert reread1["queue_done"] is True
+        assert reread1["all_covered"] is False
+        assert reread1["uncovered_security_count"] == 1
+
+        # All GET endpoints MUST agree.
+        g_bf = client.get("/api/v1/market-heat/breadth/backfill").json()
+        assert g_bf["status"] == "partial"
+        assert g_bf["queue_done"] is True
+        assert g_bf["all_covered"] is False
+        assert g_bf["uncovered_security_count"] == 1
+        g_bg = client.get("/api/v1/market-heat/breadth/backfill/status").json()
+        assert g_bg["state"]["status"] == "partial"
+        assert g_bg["state"]["all_covered"] is False
+        assert g_bg["state"]["uncovered_security_count"] == 1
+        g_main = client.get(f"/api/v1/market-heat/breadth?day={end_s}").json()
+        assert g_main["backfill_state"]["status"] == "partial"
+        assert g_main["backfill_state"]["all_covered"] is False
+        assert g_main["backfill_state"]["uncovered_security_count"] == 1
+
+        # 2. Background execution with fresh plan -> MUST also persist partial/all_covered=False.
+        assert client.post("/api/v1/market-heat/breadth/backfill", json=req_base).status_code == 200
+        r_start = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={
+                **req_base,
+                "action": "start_background",
+                "execute": True,
+                "allow_network": True,
+                "pause_seconds": 0.0,
+            },
+        )
+        assert r_start.status_code == 200
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            bg_now = client.get("/api/v1/market-heat/breadth/backfill/status").json()
+            if not bg_now["background_running"]:
+                break
+            time.sleep(0.05)
+        assert bg_now["background_running"] is False
+        assert bg_now["state"]["status"] == "partial"
+        assert bg_now["state"]["queue_done"] is True
+        assert bg_now["state"]["all_covered"] is False
+        assert bg_now["state"]["uncovered_security_count"] == 1
+
+        reread2 = HeatBackfillStore(store_dir).read()
+        assert reread2["status"] == "partial"
+        assert reread2["queue_done"] is True
+        assert reread2["all_covered"] is False
+        assert reread2["uncovered_security_count"] == 1
+
+        # 3. Once stock B gets its missing 252nd bar, live GET + reconcile flip cleanly to complete.
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO daily_bar
+                   (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                   VALUES ('SEC.600002', ?, 'qfq', 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, 'r4-b1', 'published')""",
+                [days[0]],
+            )
+        g_done = client.get("/api/v1/market-heat/breadth/backfill").json()
+        assert g_done["status"] == "complete"
+        assert g_done["all_covered"] is True
+        assert g_done["uncovered_security_count"] == 0
+        persisted, _ = app.state.heat_backfill_store.reconcile_covered(
+            {"600001", "600002"}, uncovered_count=0
+        )
+        assert persisted["status"] == "complete"
+        assert persisted["all_covered"] is True
+        assert persisted["uncovered_security_count"] == 0
+
+
+def test_round4_p2_reconcile_covered_clears_retry_counts_for_all_queues(tmp_path: Path) -> None:
+    """Round-4 P2: reconcile_covered MUST clear symbol_retry_counts for failed/skipped/exhausted/pending."""
+    bf = HeatBackfillStore(tmp_path / "r4_p2")
+    syms = ["600001", "600002", "600003", "600004"]
+    bf.confirm_plan(
+        symbols=syms,
+        start_date="2026-01-01",
+        end_date="2026-12-18",
+        batch_size=10,
+        target_days=252,
+        mode="incremental",
+        max_symbol_retries=3,
+    )
+    # Seed all 4 queues with lingering retry counts, classifications, and partitions.
+    raw = bf._read_unlocked()
+    raw["pending_symbols"] = ["600004"]
+    raw["failed_symbols"] = {"600001": "upstream 502"}
+    raw["skipped_symbols"] = {"600002": {"classification": "no_data", "reason": "empty"}}
+    raw["exhausted_symbols"] = {
+        "600003": {"classification": "api_failure", "error": "timeout (3/3)", "attempts": 3}
+    }
+    raw["symbol_retry_counts"] = {
+        "600001": 2,
+        "600002": 1,
+        "600003": 3,
+        "600004": 1,
+    }
+    raw["failed_classifications"] = {"600001": "api_failure", "600002": "no_data"}
+    raw["failed_partitions"] = {
+        "600001:qfq:2026": {"symbol": "600001", "status": "failed", "error": "502"},
+        "600003:qfq:2026": {"symbol": "600003", "status": "failed", "error": "timeout"},
+    }
+    raw["status"] = "partial"
+    bf._write_unlocked(raw)
+
+    # First reconcile only 600001 (failed) & 600002 (skipped) while 600003/600004 remain.
+    st1, n1 = bf.reconcile_covered({"600001", "600002"}, uncovered_count=2)
+    assert n1 == 2
+    assert st1["status"] == "partial"
+    assert st1["all_covered"] is False
+    assert "600001" not in st1["symbol_retry_counts"]
+    assert "600002" not in st1["symbol_retry_counts"]
+    assert st1["symbol_retry_counts"] == {"600003": 3, "600004": 1}
+    assert "600001:qfq:2026" not in st1["failed_partitions"]
+
+    # Then reconcile remaining 600003 (exhausted) & 600004 (pending).
+    st2, n2 = bf.reconcile_covered({"600003", "600004"}, uncovered_count=0)
+    assert n2 == 2
+    assert st2["status"] == "complete"
+    assert st2["queue_done"] is True
+    assert st2["all_covered"] is True
+    assert st2["completed_count"] == 4
+    assert st2["symbol_retry_counts"] == {}
+    assert st2["failed_partitions"] == {}
+    assert st2["failed_count"] == 0
+    assert st2["skipped_count"] == 0
+    assert st2["exhausted_count"] == 0
+
+    reread = HeatBackfillStore(tmp_path / "r4_p2").read()
+    assert reread["symbol_retry_counts"] == {}
+    assert reread["status"] == "complete"
+    assert reread["all_covered"] is True
+
+
+

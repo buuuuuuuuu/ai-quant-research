@@ -614,3 +614,52 @@ test("queue done with skipped or uncovered securities never displays complete", 
   assert.doesNotMatch(get("backfill-progress").textContent, /断点状态：已完成/);
 });
 
+test("page never displays 已完成 alongside 仍有未覆盖项 even if checkpoint status is stale complete", async () => {
+  const {get} = harness(async () => ({
+    ok: true,
+    json: async () => ({
+      date: "2026-12-18",
+      dates: ["2026-12-18"],
+      history: [],
+      samples: [],
+      industry_breadth: {rows: [], up_count: 0, total_count: 0},
+      backfill_plan: {
+        mode: "incremental",
+        price_basis: "qfq",
+        available_days: 252,
+        target_days: 252,
+        security_count: 2,
+        covered_security_count: 1,
+        uncovered_security_count: 1,
+        window_start: "2025-12-01",
+        window_end: "2026-12-18",
+        status: "ready",
+        can_execute: true,
+      },
+      backfill_state: {
+        status: "complete",
+        queue_done: true,
+        all_covered: false,
+        uncovered_security_count: 1,
+        confirmed: true,
+        mode: "incremental",
+        batch_size: 10,
+        total_symbols: 2,
+        completed_count: 2,
+        pending_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        exhausted_count: 0,
+        remaining_batches: 0,
+      },
+    }),
+  }));
+  await new Promise(r => setImmediate(r));
+  const txt = get("backfill-progress").textContent;
+  assert.match(txt, /队列部分完成\/有未覆盖项/);
+  assert.match(txt, /仍有未覆盖项（实际未覆盖 1 只）/);
+  assert.doesNotMatch(txt, /断点状态：已完成/);
+  assert.equal(get("backfill-run").disabled, false);
+});
+
+

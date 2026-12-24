@@ -641,6 +641,119 @@ class HeatArchiveStore:
             failures_count=len(self.read_failures()),
         )
 
+    def audit_archive_completeness(
+        self,
+        days: list[str] | None = None,
+        *,
+        heat_store=None,
+    ) -> dict:
+        """Audit close archive completeness across all 6 required domains.
+
+        Never overwrites snapshots and never fabricates missing data. Explicitly distinguishes
+        repairable gaps from unrecoverable historical fields (e.g. live-only pools in legacy-v1).
+        """
+        from ai_quant_assistant.research.heat_quality import resolve_missing_codes
+
+        arch_days = set(self.dates("close"))
+        legacy_days = set(heat_store.dates()) if heat_store is not None else set()
+        target_days = sorted(set(days) if days is not None else (arch_days | legacy_days))
+        unrecoverable_codes = {
+            "yesterday_zt",
+            "close_price",
+            "trade_status",
+            "dt_detail",
+            "zt_pool",
+            "zb_pool",
+        }
+        items = []
+        counts = dict(complete=0, partial_repairable=0, partial_unrecoverable=0, missing=0)
+        for d in target_days:
+            meta = self.read_meta(d, "close")
+            if meta is not None:
+                miss_codes = sorted(resolve_missing_codes(meta))
+                req_miss = [c for c in miss_codes if c != "reason_text"]
+                conflicts = int(meta.get("conflict_count") or 0)
+                if not req_miss and conflicts == 0:
+                    st = "complete"
+                    counts["complete"] += 1
+                else:
+                    st = "partial_repairable"
+                    counts["partial_repairable"] += 1
+                items.append(
+                    dict(
+                        date=d,
+                        archive_status=st,
+                        version=meta.get("version"),
+                        row_count=int(meta.get("row_count") or 0),
+                        missing_codes=miss_codes,
+                        required_missing_codes=req_miss,
+                        conflict_count=conflicts,
+                        unrecoverable_fields=[],
+                        can_repair=(st != "complete"),
+                    )
+                )
+            elif heat_store is not None and heat_store.path(d).exists():
+                has_sent = heat_store.sentiment.path(d).exists()
+                srow: dict = {}
+                if has_sent:
+                    try:
+                        _, srow = heat_store.sentiment.read(d)
+                    except Exception:
+                        srow = {}
+                unrec = ["close_price", "trade_status", "yesterday_zt"]
+                if not has_sent or srow.get("up_meta") is None:
+                    unrec.append("zt_pool")
+                if not has_sent or srow.get("down_codes") is None:
+                    unrec.append("dt_pool")
+                else:
+                    unrec.append("dt_detail")
+                if not has_sent or srow.get("zb") is None:
+                    unrec.append("zb_pool")
+                counts["partial_unrecoverable"] += 1
+                items.append(
+                    dict(
+                        date=d,
+                        archive_status="partial_unrecoverable",
+                        version="legacy-v1",
+                        row_count=None,
+                        missing_codes=sorted(set(unrec)),
+                        required_missing_codes=sorted(set(unrec)),
+                        conflict_count=0,
+                        unrecoverable_fields=sorted(set(unrec) & unrecoverable_codes),
+                        can_repair=True,
+                        note="旧版快照未落盘逐股收盘价/交易状态/昨日涨停池明细，仅可生成独立新版归档记录，历史实时榜不可回补。",
+                    )
+                )
+            else:
+                counts["missing"] += 1
+                items.append(
+                    dict(
+                        date=d,
+                        archive_status="missing",
+                        version=None,
+                        row_count=0,
+                        missing_codes=["all_required"],
+                        required_missing_codes=["all_required"],
+                        conflict_count=0,
+                        unrecoverable_fields=["all_required"],
+                        can_repair=False,
+                        note="本地无该日收盘归档或旧版快照，历史实时榜不可回补。",
+                    )
+                )
+        return dict(
+            checked_days=len(target_days),
+            summary=counts,
+            required_domains=[
+                "stocks",
+                "trade_status",
+                "zt_pool",
+                "dt_pool",
+                "zb_pool",
+                "yesterday_zt",
+            ],
+            days=items,
+        )
+
     def backup_archive(self, backup_root: Path | None = None) -> dict:
         """Create a true content-addressed incremental backup of all archive directories (P1-5).
 

@@ -344,6 +344,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.operation_tasks = operation_manager
     app.state.task_repository = task_repository
     app.state.backup_service = backup_service
+    app.state.operation_lock = operation_lock
     app.state.sync_service = sync_service
     app.state.daily_schedule_service = daily_schedule_service
     app.state.daily_sync_scheduler = daily_sync_scheduler
@@ -1615,9 +1616,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return daily_sync_scheduler.submit_manual(
                 confirm=request.confirm,
                 actor=resolved_settings.web_username,
+                targets=request.targets,
+                force=request.force,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/ops/capacity")
+    def operations_capacity() -> dict[str, Any]:
+        return backup_service.capacity_summary(
+            cache_dir=resolved_settings.cache_dir,
+            heat_backup_dir=resolved_settings.cache_dir / "market-archive-v1-backups",
+        )
 
     @app.post("/api/v1/ops/backup", status_code=202)
     def create_database_backup() -> dict[str, Any]:
@@ -1658,7 +1668,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/ops/backups/prune")
     def prune_database_backups(request: BackupPruneRequest) -> dict[str, Any]:
-        return backup_service.prune(dry_run=not request.apply, actor=resolved_settings.web_username)
+        if (
+            request.apply
+            and (request.keep_daily is not None or request.keep_weekly is not None)
+            and not request.confirm
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="执行备份清理前请先预览并完成二次确认（confirm=true）",
+            )
+        return backup_service.prune(
+            dry_run=not request.apply,
+            keep_daily=request.keep_daily,
+            keep_weekly=request.keep_weekly,
+            actor=resolved_settings.web_username,
+        )
 
     @app.get("/api/v1/ops/alerts")
     def list_operation_alerts(active_only: bool = True) -> list[dict[str, Any]]:
@@ -1687,8 +1711,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return audit_repository.list(limit=limit)
 
     @app.get("/api/v1/ops/quality")
-    def data_quality_status() -> dict[str, Any]:
-        return monitor.quality()
+    def data_quality_status(dataset: str | None = None) -> dict[str, Any]:
+        return monitor.quality(dataset=dataset)
+
+    @app.get("/api/v1/ops/industry/status")
+    def industry_snapshot_status() -> dict[str, Any]:
+        from ai_quant_assistant.storage.industry_refresh import IndustrySnapshotService
+
+        return IndustrySnapshotService(database, cache_dir=resolved_settings.cache_dir).status()
+
+    @app.post("/api/v1/ops/industry/refresh")
+    def industry_snapshot_refresh(body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            raise HTTPException(status_code=422, detail="请先确认更新行业分类快照")
+        source = str(body.get("source") or "auto").strip()
+        if source not in ("auto", "local", "eastmoney", "akshare"):
+            raise HTTPException(status_code=422, detail=f"不支持的行业数据源：{source}")
+        from ai_quant_assistant.storage.industry_refresh import IndustrySnapshotService
+
+        svc = IndustrySnapshotService(database, cache_dir=resolved_settings.cache_dir)
+        try:
+            res = svc.refresh(source=source)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"行业快照刷新失败：{exc}") from exc
+        audit_repository.record(
+            "industry_snapshot_refreshed",
+            actor=resolved_settings.web_username,
+            object_type="security_industry_history",
+            object_id=res.get("batch_id"),
+            details={
+                "source": res.get("source"),
+                "as_of": res.get("as_of"),
+                "matched_securities": res.get("matched_securities"),
+            },
+        )
+        return res
 
     @app.post("/api/v1/backtests", status_code=202)
     def create_backtest(request: FactorBacktestRequest) -> dict[str, Any]:

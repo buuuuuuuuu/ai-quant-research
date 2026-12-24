@@ -1,0 +1,514 @@
+"""Comprehensive MARKET-HEAT-10B verification tests (P0-1..P0-5, P1-1..P1-2)."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from test_web_workbench import _settings
+
+from ai_quant_assistant.api.app import create_app
+from ai_quant_assistant.providers.industry_classification import (
+    extract_industries_from_heat_snapshot,
+)
+from ai_quant_assistant.storage.daily_schedule import DailySyncScheduleService
+from ai_quant_assistant.storage.database import DataLayout, LocalDatabase
+from ai_quant_assistant.storage.heat_archive import HeatArchiveStore
+from ai_quant_assistant.storage.heat_backfill import (
+    HeatBackfillStore,
+    classify_backfill_skip,
+)
+from ai_quant_assistant.storage.industry_refresh import IndustrySnapshotService
+from ai_quant_assistant.storage.market_heat import HeatStore
+from ai_quant_assistant.storage.monitoring import (
+    OperationAlertRepository,
+    OperationAuditRepository,
+    PlatformMonitor,
+)
+from ai_quant_assistant.storage.operations import (
+    DatabaseBackupService,
+    ExclusiveOperationLock,
+    check_backfill_disk_budget,
+)
+from ai_quant_assistant.storage.task_repository import OperationTaskRepository
+
+
+def _seed_security_and_bars(db: LocalDatabase, symbols: list[str], trade_dates: list[date]) -> None:
+    with db.connect() as conn:
+        for idx, sym in enumerate(symbols):
+            sid = f"SEC.{sym}"
+            conn.execute(
+                """
+                INSERT INTO security_master (
+                    security_id, symbol, name, exchange, status, source, source_batch_id, updated_at
+                ) VALUES (?, ?, ?, 'SSE', 'active', 'test', 'batch-10b', CURRENT_TIMESTAMP)
+                ON CONFLICT (security_id) DO NOTHING
+                """,
+                [sid, sym, f"股票{idx}"],
+            )
+        conn.execute(
+            """
+            INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+            VALUES ('batch-10b', 'daily_bar', 'published', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (batch_id) DO NOTHING
+            """
+        )
+        for d in trade_dates:
+            conn.execute(
+                """
+                INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
+                VALUES ('SSE', ?, TRUE, 'test', 'batch-10b')
+                ON CONFLICT (exchange, trade_date) DO NOTHING
+                """,
+                [d],
+            )
+        rows = []
+        for sym in symbols:
+            sid = f"SEC.{sym}"
+            for i, d in enumerate(trade_dates):
+                c = 10.0 + i * 0.1
+                rows.append((sid, d, "qfq", c, c, c, c, 1000.0, 10000.0, "batch-10b", "published"))
+        conn.executemany(
+            """
+            INSERT INTO daily_bar (
+                security_id, trade_date, adjustment, open, high, low, close, volume, amount,
+                source_batch_id, quality_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+
+def test_p0_1_capacity_gfs_prune_and_disk_budget(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "cap")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(settings.data_dir / ".operations.lock")
+    bdir = settings.backup_dir or (settings.data_dir / "backups")
+    backups = DatabaseBackupService(
+        database=db,
+        backup_dir=bdir,
+        tasks=tasks,
+        operation_lock=op_lock,
+        audit=audit,
+    )
+
+    # Seed 10 synthetic backups across 10 consecutive days so GFS keeps 7 daily + weekly anchors.
+    bdir.mkdir(parents=True, exist_ok=True)
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    created_ids = []
+    with db.connect() as conn:
+        for i in range(10):
+            bid = f"bkp-202612{23 - i:02d}"
+            created_ids.append(bid)
+            bpath = bdir / f"{bid}.duckdb"
+            bpath.write_bytes(b"x" * 2048)
+            ts = now - timedelta(days=i * 3)
+            conn.execute(
+                """
+                INSERT INTO database_backup (backup_id, database_path, backup_path, size_bytes, sha256, created_at)
+                VALUES (?, ?, ?, ?, 'abc', ?)
+                """,
+                [bid, str(db.path), str(bpath), 2048, ts],
+            )
+    # Mark oldest backup as the latest verified backup — MUST be protected from prune!
+    verified_id = created_ids[-1]
+    audit.record(
+        "backup_verified",
+        actor="admin",
+        outcome="success",
+        object_type="database_backup",
+        object_id=verified_id,
+    )
+
+    cap = backups.capacity_summary(cache_dir=settings.cache_dir)
+    assert cap["backup_count"] == 10
+    assert cap["latest_verified_backup_id"] == verified_id
+    assert cap["database_bytes"] > 0
+
+    preview = backups.prune(dry_run=True, keep_daily=3, keep_weekly=1, now=now)
+    assert preview["policy"] == "gfs"
+    assert preview["protected_verified_backup_id"] == verified_id
+    assert verified_id in preview["protected_backup_ids"]
+    assert all(c["backup_id"] != verified_id for c in preview["candidates"])
+    assert preview["reclaimable_bytes"] == preview["candidate_count"] * 2048
+
+    # Disk budget blocks backfill when free space is below required floor.
+    low = check_backfill_disk_budget(
+        settings.data_dir,
+        estimated_disk_mb=300,
+        database_bytes=500 * 1024 * 1024,
+        min_free_mb=1024,
+        free_bytes_override=100 * 1024 * 1024,
+    )
+    assert low["ok"] is False
+    assert "磁盘可用空间不足" in low["reason"]
+
+    ok = check_backfill_disk_budget(
+        settings.data_dir,
+        estimated_disk_mb=50,
+        database_bytes=10 * 1024 * 1024,
+        min_free_mb=128,
+        free_bytes_override=10 * 1024 * 1024 * 1024,
+    )
+    assert ok["ok"] is True
+
+    # Verify API double-confirm guard for GFS prune.
+    app = create_app(settings)
+    with TestClient(app) as client:
+        r_cap = client.get("/api/v1/ops/capacity")
+        assert r_cap.status_code == 200
+        assert r_cap.json()["backup_count"] == 10
+
+        r_no_confirm = client.post(
+            "/api/v1/ops/backups/prune",
+            json={"apply": True, "confirm": False, "keep_daily": 7, "keep_weekly": 4},
+        )
+        assert r_no_confirm.status_code == 422
+
+        r_preview = client.post(
+            "/api/v1/ops/backups/prune",
+            json={"apply": False, "keep_daily": 3, "keep_weekly": 1},
+        )
+        assert r_preview.status_code == 200
+        assert r_preview.json()["protected_verified_backup_id"] == verified_id
+
+
+def test_p0_2_backfill_recovery_skip_backoff_lock_and_guards(tmp_path: Path) -> None:
+    bf = HeatBackfillStore(tmp_path / "bf")
+    symbols = [f"{600000 + i:06d}" for i in range(12)]
+    bf.confirm_plan(
+        symbols=symbols,
+        start_date="2026-01-01",
+        end_date="2026-12-23",
+        batch_size=10,
+        target_days=252,
+    )
+
+    # Simulate stale running state left after process crash/restart.
+    raw = json.loads(bf.state_path.read_text(encoding="utf-8"))
+    raw["status"] = "running"
+    raw["current_batch"] = 1
+    bf.state_path.write_text(json.dumps(raw), encoding="utf-8")
+    recovered = bf.read()
+    assert recovered["status"] == "paused"
+    assert recovered["current_batch"] is None
+
+    # Skip classification helper.
+    assert classify_backfill_skip("listing_days too short", listing_days=40, target_days=252) == "new_ipo_insufficient"
+    assert classify_backfill_skip("停牌") == "suspended"
+    assert classify_backfill_skip("no_data") == "no_data"
+    assert classify_backfill_skip("HTTP 429 rate limit") == "api_failure"
+
+    # Backoff retry succeeds on 2nd attempt + records skipped symbols without queueing retries.
+    attempts = {"n": 0}
+
+    def flaky_exec(chunk, sd, ed):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("transient upstream timeout")
+        return {
+            "rows_written": 200,
+            "skipped": {
+                chunk[0]: {"reason": "新股上市时间不足", "listing_days": 30},
+                chunk[1]: "停牌",
+            },
+            "failed": {chunk[2]: "HTTP 503 upstream error"},
+        }
+
+    st = bf.run_next_batch(
+        executor=flaky_exec,
+        max_batches=1,
+        max_retries=2,
+        backoff_base_seconds=0.01,
+    )
+    assert attempts["n"] == 2
+    assert st["skipped_count"] == 2
+    assert st["skipped_reason_counts"]["new_ipo_insufficient"] == 1
+    assert st["skipped_reason_counts"]["suspended"] == 1
+    assert st["failed_count"] == 1
+    assert st["failed_details"][0]["symbol"] == symbols[2]
+    assert st["failed_details"][0]["retryable"] is True
+    assert st["completed_count"] == 7
+
+    # Operation lock contention guard prevents running backfill alongside daily sync/backup.
+    op_lock = ExclusiveOperationLock(tmp_path / ".ops.lock")
+    with op_lock.hold():
+        with pytest.raises(RuntimeError):
+            bf.run_next_batch(
+                executor=lambda c, s, e: {"rows_written": 0},
+                operation_lock=op_lock,
+            )
+
+    # API strictly rejects unconfirmed execute=True (HTTP 409) and disk-low (HTTP 507).
+    settings = _settings(tmp_path / "bfapi")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    _seed_security_and_bars(db, [f"{600000 + i:06d}" for i in range(10)], [date(2026, 12, 22), date(2026, 12, 23)])
+    app = create_app(settings)
+    with TestClient(app) as client:
+        r_unconf = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True, "allow_network": True},
+        )
+        assert r_unconf.status_code == 409
+        assert "尚未确认" in r_unconf.json()["detail"]
+
+        # Confirm plan first, then verify HTTP 507 when disk space override is tiny.
+        r_conf = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "batch_size": 10},
+        )
+        assert r_conf.status_code == 200
+        app.state.disk_free_bytes_override = 1024 * 1024
+        r_low = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "execute": True, "allow_network": True},
+        )
+        assert r_low.status_code == 507
+
+        # Background start & pause endpoints.
+        app.state.disk_free_bytes_override = 10 * 1024 * 1024 * 1024
+        app.state.breadth_backfill_executor = lambda c, s, e: (time.sleep(0.05) or {"rows_written": 10})
+        r_bg = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={"confirm": True, "action": "start_background", "allow_network": True, "batch_size": 10},
+        )
+        assert r_bg.status_code == 200
+        assert r_bg.json()["status"] == "running"
+        r_pause = client.post("/api/v1/market-heat/breadth/backfill/pause", json={"confirm": True})
+        assert r_pause.status_code == 200
+        r_stat = client.get("/api/v1/market-heat/breadth/backfill/status")
+        assert r_stat.status_code == 200
+
+
+def test_p0_4_industry_observed_snapshot_no_backdate(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "ind")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    _seed_security_and_bars(db, ["600000", "000001"], [date(2026, 12, 23)])
+
+    svc = IndustrySnapshotService(db, cache_dir=settings.cache_dir)
+    assert svc.status()["history_rows"] == 0
+    assert svc.status()["history_sufficient"] is False
+
+    # Backdating fetched_at < as_of MUST be rejected.
+    with pytest.raises(ValueError, match="禁止回填"):
+        svc.save_observed_snapshot(
+            {"600000": {"industry_name": "银行", "industry_code": "BK0475"}},
+            as_of=date(2026, 12, 23),
+            fetched_at=datetime(2026, 12, 22, 16, 0),
+        )
+
+    res = svc.save_observed_snapshot(
+        {
+            "600000": {"industry_name": "银行", "industry_code": "BK0475"},
+            "000001": {"industry_name": "银行", "industry_code": "BK0475"},
+        },
+        as_of=date(2026, 12, 23),
+        fetched_at=datetime(2026, 12, 23, 16, 0),
+    )
+    assert res["status"] == "succeeded"
+    assert res["history_mode"] == "observed_snapshot"
+    assert res["matched_securities"] == 2
+    st = svc.status()
+    assert st["current_industry_count"] == 2
+    assert st["history_rows"] == 2
+
+    # Helper reads industry tags from local market-heat-v1 parquet file.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    hp = tmp_path / "heat_sample.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "key": ["600000", "000001"],
+                "kind": ["stock", "stock"],
+                "payload": [json.dumps({"industry": "银行"}), json.dumps({"industry": "半导体"})],
+            }
+        ),
+        hp,
+    )
+    extracted, src_note = extract_industries_from_heat_snapshot(hp)
+    assert extracted["600000"]["industry_name"] == "银行"
+    assert extracted["000001"]["industry_name"] == "半导体"
+    assert src_note is not None
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/api/v1/ops/industry/status").status_code == 200
+        assert client.post("/api/v1/ops/industry/refresh", json={"confirm": False}).status_code == 422
+
+
+def test_p0_5_archive_six_domain_audit(tmp_path: Path) -> None:
+    heat = HeatStore(tmp_path / "market-heat-v1")
+    arch = HeatArchiveStore(tmp_path / "market-archive-v1")
+    # Write a minimal legacy-v1 parquet snapshot without close archive.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    p = heat.path("2026-12-22")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tbl = pa.table({"kind": ["stock"], "key": ["600000"], "name": ["浦发银行"], "change": [1.2], "amount": [1000.0]})
+    pq.write_table(tbl, p)
+    audit = arch.audit_archive_completeness(days=["2026-12-21", "2026-12-22"], heat_store=heat)
+    assert audit["checked_days"] == 2
+    assert audit["summary"]["missing"] == 1
+    assert audit["summary"]["partial_unrecoverable"] == 1
+    assert len(audit["required_domains"]) == 6
+    by_day = {d["date"]: d for d in audit["days"]}
+    assert by_day["2026-12-22"]["version"] == "legacy-v1"
+    assert "close_price" in by_day["2026-12-22"]["unrecoverable_fields"]
+    assert "yesterday_zt" in by_day["2026-12-22"]["unrecoverable_fields"]
+
+
+def test_p1_1_schedule_disjoint_partial_failed_dedup_and_benchmark(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "sched")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+
+    # Seed benchmark CSI 300 lagging 1 trading day.
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO benchmark_master (benchmark_id, symbol, name, source, source_batch_id)
+            VALUES ('BM.CSI300', 'INDEX.csi000300', '沪深300', 'test', 'b0')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
+            VALUES ('SSE', '2026-12-22', TRUE, 'test', 'b0'), ('SSE', '2026-12-23', TRUE, 'test', 'b0')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO benchmark_daily_bar (
+                benchmark_id, trade_date, close, source, source_batch_id, quality_status
+            ) VALUES ('BM.CSI300', '2026-12-22', 4005, 'test', 'b0', 'published')
+            """
+        )
+
+    class StubHeat:
+        last_archive_result = {"status": "partial", "missing_fields": ["封单金额"]}
+
+        def refresh(self, report):
+            return "2026-12-23"
+
+    class StubSync:
+        calls = 0
+
+        def run(self, *, as_of):
+            self.calls += 1
+            return {"status": "succeeded", "task_id": "sync-1"}
+
+    sync_stub = StubSync()
+    svc = DailySyncScheduleService(
+        database=db,
+        tasks=tasks,
+        audit=audit,
+        heat_store=StubHeat(),
+        sync_service=sync_stub,
+    )
+    svc.update(
+        enabled=True,
+        run_time="16:00",
+        cadence="weekdays",
+        targets=["incremental_sync", "market_heat"],
+        confirm=True,
+    )
+
+    bm = svc.check_benchmark_timeliness(date(2026, 12, 23))
+    assert bm["timely"] is False
+    assert bm["lag_trading_days"] == 1
+
+    t1, _ = svc.request_manual_run(
+        confirm=True,
+        actor="admin",
+        now=datetime(2026, 12, 23, 8, 5, tzinfo=UTC),
+        targets=["incremental_sync", "market_heat"],
+    )
+    done1 = svc.run(t1["task_id"])
+    res1 = done1["result"]
+    assert res1["status"] == "partial"
+    assert res1["partial_targets"] == ["market_heat"]
+    assert res1["failed_targets"] == []
+    assert set(res1["partial_targets"]).isdisjoint(set(res1["failed_targets"]))
+    assert res1["succeeded_targets"] == ["incremental_sync"]
+    assert res1["benchmark_timeliness"]["lag_trading_days"] == 1
+    assert "duration_ms" in res1["stages"]["market_heat"]
+
+    # Scheduled dedup skips incremental_sync already succeeded today!
+    assert svc.has_succeeded_dataset_today("incremental_sync", date(2026, 12, 23)) is True
+    assert svc.has_succeeded_dataset_today("market_heat", date(2026, 12, 23)) is False
+
+
+def test_p1_2_monitor_quality_dedup_recovered_and_financial_conflict(tmp_path: Path) -> None:
+    settings = _settings(tmp_path / "mon")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    alerts = OperationAlertRepository(db)
+    audit = OperationAuditRepository(db)
+    mon = PlatformMonitor(db, settings, alerts, audit)
+
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO security_master (
+                security_id, symbol, name, exchange, status, source, source_batch_id, updated_at
+            ) VALUES ('SEC.600000', '600000', '浦发', 'SSE', 'active', 'test', 'b-new', CURRENT_TIMESTAMP)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+            VALUES ('b-old1', 'daily_bar', 'failed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                   ('b-old2', 'daily_bar', 'failed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                   ('b-new', 'daily_bar', 'published', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                   ('f-1', 'financial_metric', 'failed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """
+        )
+        # Partition failed twice then recovered -> cumulative=2, distinct=1, active=0, recovered=1!
+        conn.execute(
+            """
+            INSERT INTO sync_partition (
+                batch_id, partition_key, security_id, adjustment, start_date, end_date, status, error, updated_at
+            ) VALUES
+                ('b-old1', '600000:qfq:2026', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'failed', 'timeout 1', '2026-12-20 10:00:00'),
+                ('b-old2', '600000:qfq:2026', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'failed', 'timeout 2', '2026-12-21 10:00:00'),
+                ('b-new', '600000:qfq:2026', 'SEC.600000', 'qfq', '2026-01-01', '2026-06-01', 'published', NULL, '2026-12-22 10:00:00')
+            """
+        )
+        # Financial version conflict stays isolated & active.
+        conn.execute(
+            """
+            INSERT INTO financial_sync_partition (
+                batch_id, partition_key, security_id, start_date, end_date, status, error, updated_at
+            ) VALUES (
+                'f-1', '600000:fin:2025', 'SEC.600000', '2025-01-01', '2026-01-01', 'failed',
+                'financial version conflict: immutable report revision', '2026-12-23 10:00:00'
+            )
+            """
+        )
+
+    q_all = mon.quality()
+    assert q_all["cumulative_failed_count"] == 3
+    assert q_all["distinct_failed_count"] == 2
+    assert q_all["active_failed_count"] == 1
+    assert q_all["recovered_failed_count"] == 1
+    assert q_all["financial_version_conflict_count"] == 1
+    assert q_all["financial_version_conflicts"][0]["partition_key"] == "600000:fin:2025"
+
+    q_fin = mon.quality(dataset="financial_metric")
+    assert q_fin["cumulative_failed_count"] == 1
+    assert q_fin["active_failed_count"] == 1
+    assert q_fin["recovered_failed_count"] == 0

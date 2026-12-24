@@ -73,6 +73,33 @@
     <div id="hq-templates" class="heat-scroll"></div>
   </section>
 
+  <section class="zt-box hq-section" id="hq-capacity-card" hidden>
+    <header>
+      <h2>服务器容量与备份保留（推荐 7 日备 / 4 周备）</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" id="hq-prune-preview">预览旧备份清理</button>
+        <button type="button" id="hq-prune-apply" hidden>确认执行清理</button>
+      </div>
+    </header>
+    <div id="hq-capacity-kpis" class="hq-kpis" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))"></div>
+    <p id="hq-capacity-note" class="heat-note"></p>
+    <div id="hq-prune-result" class="heat-scroll" hidden></div>
+  </section>
+
+  <div class="hq-grid">
+    <section class="zt-box hq-section" id="hq-industry-card" hidden>
+      <header>
+        <h2>行业分类快照状态</h2>
+        <button type="button" id="hq-industry-refresh">更新今日行业快照</button>
+      </header>
+      <div id="hq-industry-body"><p class="heat-note">正在读取行业快照状态…</p></div>
+    </section>
+    <section class="zt-box hq-section" id="hq-audit-card" hidden>
+      <header><h2>收盘归档六域完整性审计</h2><span class="heat-muted">只读核查 · 不伪造历史</span></header>
+      <div id="hq-audit-body"><p class="heat-note">正在读取归档审计…</p></div>
+    </section>
+  </div>
+
   <section class="zt-box hq-section" id="hq-drill-card" hidden>
     <header><h2>备份 / 隔离恢复校验结果</h2><span id="hq-drill-badge" class="heat-badge"></span></header>
     <div id="hq-drill-body"></div>

@@ -415,6 +415,46 @@ class IncrementalSyncService:
         return f"{dataset}: {len(errors)} failure(s) recorded, first: {message}"
 
 
+def check_backfill_disk_budget(
+    path: Path,
+    *,
+    estimated_disk_mb: float = 0.0,
+    database_bytes: int = 0,
+    min_free_mb: float = 1024.0,
+    free_bytes_override: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate free disk capacity before historical backfill starts."""
+    target = Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    usage = shutil.disk_usage(target)
+    free_bytes = int(free_bytes_override if free_bytes_override is not None else usage.free)
+    estimated_new_bytes = int(max(0.0, float(estimated_disk_mb)) * 1024 * 1024)
+    safety_backup_bytes = int(max(0, database_bytes) + estimated_new_bytes)
+    headroom_bytes = int(max(0.0, float(min_free_mb)) * 1024 * 1024)
+    required_bytes = estimated_new_bytes + safety_backup_bytes + headroom_bytes
+    ok = free_bytes >= required_bytes
+    return {
+        "ok": ok,
+        "path": str(target),
+        "total_bytes": int(usage.total),
+        "free_bytes": free_bytes,
+        "free_mb": round(free_bytes / (1024 * 1024), 1),
+        "estimated_new_bytes": estimated_new_bytes,
+        "safety_backup_bytes": safety_backup_bytes,
+        "headroom_bytes": headroom_bytes,
+        "required_bytes": required_bytes,
+        "required_mb": round(required_bytes / (1024 * 1024), 1),
+        "reason": None
+        if ok
+        else (
+            f"磁盘可用空间不足：当前剩余 {free_bytes / (1024 * 1024):.1f} MB，"
+            f"预计补齐与安全备份共需至少 {required_bytes / (1024 * 1024):.1f} MB；"
+            "请先预览并清理旧备份或扩容磁盘。"
+        ),
+    }
+
+
 class DatabaseBackupService:
     def __init__(
         self,
@@ -624,22 +664,138 @@ class DatabaseBackupService:
             )
         return result
 
+    @staticmethod
+    def _dir_bytes(path: Path | None) -> int:
+        if path is None or not path.exists():
+            return 0
+        total = 0
+        for root, _, files in os.walk(path, followlinks=False):
+            for name in files:
+                fp = Path(root) / name
+                try:
+                    if not fp.is_symlink() and fp.is_file():
+                        total += fp.stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def latest_verified_backup_id(self) -> str | None:
+        backups = [b for b in self.list(limit=200) if b["exists"]]
+        if not backups:
+            return None
+        existing_ids = {b["backup_id"] for b in backups}
+        try:
+            with self.database.connect(read_only=True) as connection:
+                rows = connection.execute(
+                    """
+                    SELECT object_id FROM operation_audit
+                    WHERE action = 'backup_verified' AND outcome = 'success'
+                      AND object_type = 'database_backup' AND object_id IS NOT NULL
+                    ORDER BY created_at DESC LIMIT 50
+                    """
+                ).fetchall()
+            for (bid,) in rows:
+                if bid in existing_ids:
+                    return str(bid)
+        except Exception:  # noqa: BLE001
+            pass
+        return backups[0]["backup_id"]
+
+    def capacity_summary(
+        self,
+        *,
+        cache_dir: Path | None = None,
+        heat_backup_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        target_dir = self.database.path.parent if self.database.path.parent.exists() else Path("/")
+        usage = shutil.disk_usage(target_dir)
+        wal_path = Path(f"{self.database.path}.wal")
+        db_bytes = (self.database.path.stat().st_size if self.database.path.is_file() else 0) + (
+            wal_path.stat().st_size if wal_path.is_file() else 0
+        )
+        cache_breakdown: dict[str, int] = {}
+        cache_bytes = 0
+        if cache_dir is not None and cache_dir.exists():
+            for child in sorted(cache_dir.iterdir()):
+                if child.is_symlink():
+                    continue
+                size = self._dir_bytes(child) if child.is_dir() else (child.stat().st_size if child.is_file() else 0)
+                if size > 0:
+                    cache_breakdown[child.name] = size
+                    cache_bytes += size
+        backups = self.list(limit=200)
+        existing_backups = [b for b in backups if b["exists"]]
+        backup_bytes = sum(int(b["size_bytes"]) for b in existing_backups)
+        heat_backup_bytes = self._dir_bytes(heat_backup_dir)
+        latest_verified = self.latest_verified_backup_id()
+        return {
+            "disk": {
+                "path": str(target_dir),
+                "total_bytes": int(usage.total),
+                "used_bytes": int(usage.used),
+                "free_bytes": int(usage.free),
+                "free_percent": round(usage.free * 100.0 / usage.total, 1) if usage.total else 0.0,
+            },
+            "database_bytes": int(db_bytes),
+            "cache_bytes": int(cache_bytes),
+            "cache_breakdown": cache_breakdown,
+            "backup_count": len(existing_backups),
+            "backup_bytes": int(backup_bytes),
+            "heat_archive_backup_bytes": int(heat_backup_bytes),
+            "latest_verified_backup_id": latest_verified,
+            "recommended_policy": {"keep_daily": 7, "keep_weekly": 4},
+        }
+
     def prune(
         self,
         *,
         dry_run: bool = True,
+        keep_daily: int | None = None,
+        keep_weekly: int | None = None,
         now: datetime | None = None,
         actor: str = "system",
     ) -> dict[str, Any]:
         reference = now or datetime.now(UTC)
         backups = self.list(limit=200)
-        candidates = [
-            item
-            for item in backups[self.minimum_count :]
-            if datetime.fromisoformat(item["created_at"])
-            <= reference - timedelta(days=self.retention_days)
-        ]
+        verified_id = self.latest_verified_backup_id()
+        protected_ids: set[str] = {verified_id} if verified_id else set()
+
+        if keep_daily is not None or keep_weekly is not None:
+            policy = "gfs"
+            kd = max(1, int(keep_daily if keep_daily is not None else 7))
+            kw = max(0, int(keep_weekly if keep_weekly is not None else 4))
+            daily_seen: set[str] = set()
+            weekly_seen: set[str] = set()
+            for item in backups:
+                dt = datetime.fromisoformat(item["created_at"]).astimezone(UTC)
+                day_key = dt.date().isoformat()
+                iso = dt.isocalendar()
+                week_key = f"{iso.year}-W{iso.week:02d}"
+                if len(daily_seen) < kd and day_key not in daily_seen:
+                    daily_seen.add(day_key)
+                    protected_ids.add(item["backup_id"])
+                if len(weekly_seen) < kw and week_key not in weekly_seen:
+                    weekly_seen.add(week_key)
+                    protected_ids.add(item["backup_id"])
+            candidates = [item for item in backups if item["backup_id"] not in protected_ids]
+        else:
+            policy = "age"
+            kd = None
+            kw = None
+            for item in backups[: self.minimum_count]:
+                protected_ids.add(item["backup_id"])
+            candidates = [
+                item
+                for item in backups[self.minimum_count :]
+                if item["backup_id"] not in protected_ids
+                and datetime.fromisoformat(item["created_at"])
+                <= reference - timedelta(days=self.retention_days)
+            ]
+
+        kept_backups = [item for item in backups if item["backup_id"] not in {c["backup_id"] for c in candidates}]
+        reclaimable_bytes = sum(int(c["size_bytes"]) for c in candidates if c["exists"])
         removed: list[str] = []
+        removed_bytes = 0
         if not dry_run and candidates:
             with self.operation_lock.hold():
                 for candidate in candidates:
@@ -648,31 +804,50 @@ class DatabaseBackupService:
                         raise ValueError("refusing to remove a backup outside the configured directory")
                     if not path.is_file():
                         continue
+                    sz = path.stat().st_size
                     path.unlink()
                     with self.database.connect() as connection:
                         connection.execute(
                             """
                             UPDATE database_backup
-                            SET deleted_at = CURRENT_TIMESTAMP, deletion_reason = 'retention'
+                            SET deleted_at = CURRENT_TIMESTAMP, deletion_reason = ?
                             WHERE backup_id = ?
                             """,
-                            [candidate["backup_id"]],
+                            [f"retention:{policy}", candidate["backup_id"]],
                         )
                     removed.append(candidate["backup_id"])
+                    removed_bytes += sz
             if self.audit is not None:
                 self.audit.record(
                     "backup_pruned",
                     actor=actor,
-                    details={"removed_count": len(removed), "backup_ids": removed},
+                    details={
+                        "policy": policy,
+                        "keep_daily": kd,
+                        "keep_weekly": kw,
+                        "removed_count": len(removed),
+                        "removed_bytes": removed_bytes,
+                        "backup_ids": removed,
+                        "protected_verified_id": verified_id,
+                    },
                 )
         return {
             "status": "preview" if dry_run else "completed",
             "dry_run": dry_run,
+            "policy": policy,
+            "keep_daily": kd,
+            "keep_weekly": kw,
             "retention_days": self.retention_days,
             "minimum_count": self.minimum_count,
+            "protected_verified_backup_id": verified_id,
+            "protected_backup_ids": sorted(protected_ids),
+            "kept_count": len(kept_backups),
+            "kept_backups": kept_backups,
             "candidate_count": len(candidates),
             "candidates": candidates,
+            "reclaimable_bytes": int(reclaimable_bytes),
             "removed_count": len(removed),
+            "removed_bytes": int(removed_bytes),
             "removed_backup_ids": removed,
         }
 

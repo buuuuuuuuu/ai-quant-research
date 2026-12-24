@@ -454,11 +454,18 @@ async function loadOperations() {
     const failedTotal = quality.failed_partition_total != null ? Number(quality.failed_partition_total) : failedPartitions.length;
     const failedTruncated = Boolean(quality.failed_partitions_truncated || failedTotal > failedPartitions.length);
     const checkRows = checks.map((item) => operationRow(`${item.severity === "blocking" ? "阻断规则" : "提醒规则"} · ${formatNumber(item.total)} 项`, item.failed ? `${formatNumber(item.failed)} 项未通过` : "全部通过", Boolean(item.failed)));
-    if (failedTotal > 0) {
+    if (failedTotal > 0 || (quality.recovered_failed_count || 0) > 0) {
+      const cum = Number(quality.cumulative_failed_count ?? failedTotal);
+      const active = Number(quality.active_failed_count ?? failedTotal);
+      const rec = Number(quality.recovered_failed_count ?? 0);
+      const finConflict = Number(quality.financial_version_conflict_count ?? 0);
       const detail = failedTruncated
-        ? `累计 ${formatNumber(failedTotal)} 条失败记录（仅展示最近 ${formatNumber(failedPartitions.length)} 条）`
-        : `${formatNumber(failedTotal)} 个分区需要处理`;
-      checkRows.push(operationRow("失败同步分区", detail, true));
+        ? `累计 ${formatNumber(cum)} 条 · 当前活跃 ${formatNumber(active)} · 已恢复 ${formatNumber(rec)}（仅展示前 ${formatNumber(failedPartitions.length)} 条）`
+        : `累计 ${formatNumber(cum)} 条 · 当前活跃 ${formatNumber(active)} · 已恢复 ${formatNumber(rec)}`;
+      checkRows.push(operationRow("失败同步分区", detail, active > 0));
+      if (finConflict > 0) {
+        checkRows.push(operationRow("财务版本冲突", `${formatNumber(finConflict)} 个分区（受不可变版本保护，未绕过）`, true));
+      }
     }
     checkRows.push(operationRow("已监控股票", `${formatNumber((quality.securities || []).length)} 只`));
     $("#quality-status-list").innerHTML = checkRows.join("");

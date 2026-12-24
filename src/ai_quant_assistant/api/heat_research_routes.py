@@ -391,6 +391,30 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    @router.get("/api/v1/market-heat/quality/archive-audit")
+    def archive_audit(demo: bool = False):
+        if demo:
+            return {
+                "demo": True,
+                "checked_days": 0,
+                "summary": {
+                    "complete": 0,
+                    "partial_repairable": 0,
+                    "partial_unrecoverable": 0,
+                    "missing": 0,
+                },
+                "required_domains": [
+                    "stocks",
+                    "trade_status",
+                    "zt_pool",
+                    "dt_pool",
+                    "zb_pool",
+                    "yesterday_zt",
+                ],
+                "days": [],
+            }
+        return {"demo": False, **store.archive.audit_archive_completeness(heat_store=store)}
+
     @router.get("/api/v1/market-heat/quality/schedules")
     def list_schedules():
         return {"tasks": store.schedules.list_tasks()}
@@ -985,8 +1009,26 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             mode="incremental",
         )
         from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
+        from ai_quant_assistant.storage.operations import check_backfill_disk_budget
 
-        backfill_state = HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+        bf_store = getattr(request.app.state, "heat_backfill_store", None)
+        if bf_store is None:
+            bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
+            request.app.state.heat_backfill_store = bf_store
+        backfill_state = bf_store.read()
+        bg_status = bf_store.background_status()
+        db_bytes = (
+            db.path.stat().st_size
+            if (db and getattr(db, "path", None) and db.path.is_file())
+            else 0
+        )
+        disk_budget = check_backfill_disk_budget(
+            db.path.parent if (db and getattr(db, "path", None)) else store.root,
+            estimated_disk_mb=float(plan.get("estimated_disk_mb") or 0.0),
+            database_bytes=db_bytes,
+            free_bytes_override=getattr(request.app.state, "disk_free_bytes_override", None),
+        )
+        plan["disk_budget"] = disk_budget
         if not cal_verified:
             note = "本地交易日历缺失、存在断链或缺少所选交易日，MA20/MA60/新高/新低及涨跌对比已暂停输出。"
         else:
@@ -1006,21 +1048,64 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             note=note,
             backfill_plan=plan,
             backfill_state=backfill_state,
+            backfill_background_running=bg_status["background_running"],
+            backfill_pause_requested=bg_status["pause_requested"],
+            disk_budget=disk_budget,
             history=history,
             **current,
         )
 
-    @router.get("/api/v1/market-heat/breadth/backfill")
-    def breadth_backfill_status():
+    def _get_bf_store(request: Request):
         from ai_quant_assistant.storage.heat_backfill import HeatBackfillStore
 
-        return HeatBackfillStore(store.root.parent / "market-archive-v1").read()
+        bf_store = getattr(request.app.state, "heat_backfill_store", None)
+        if bf_store is None:
+            bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
+            request.app.state.heat_backfill_store = bf_store
+        return bf_store
+
+    def _compute_disk_budget(request: Request, db, estimated_disk_mb: float) -> dict:
+        from ai_quant_assistant.storage.operations import check_backfill_disk_budget
+
+        db_bytes = (
+            db.path.stat().st_size
+            if (db and getattr(db, "path", None) and db.path.is_file())
+            else 0
+        )
+        return check_backfill_disk_budget(
+            db.path.parent if (db and getattr(db, "path", None)) else store.root,
+            estimated_disk_mb=float(estimated_disk_mb or 0.0),
+            database_bytes=db_bytes,
+            free_bytes_override=getattr(request.app.state, "disk_free_bytes_override", None),
+        )
+
+    @router.get("/api/v1/market-heat/breadth/backfill")
+    def breadth_backfill_status(request: Request):
+        return _get_bf_store(request).read()
+
+    @router.get("/api/v1/market-heat/breadth/backfill/status")
+    def breadth_backfill_background_status(request: Request):
+        return _get_bf_store(request).background_status()
+
+    @router.post("/api/v1/market-heat/breadth/backfill/pause")
+    def breadth_backfill_pause(request: Request, body: dict | None = None, demo: bool = False):
+        if demo:
+            raise HTTPException(422, "模拟模式下不可暂停正式补齐任务")
+        bf_store = _get_bf_store(request)
+        state = bf_store.pause()
+        return {"status": state["status"], "message": "已发送暂停信号，将在当前批次完成后停止。", "state": state}
 
     @router.post("/api/v1/market-heat/breadth/backfill")
     def breadth_backfill(request: Request, body: dict, demo: bool = False):
         if demo or not isinstance(body, dict) or body.get("confirm") is not True:
             raise HTTPException(422, "请在正式页面确认历史日线补齐计划")
-        execute = bool(body.get("execute") is True)
+        action = str(body.get("action") or "").strip().lower()
+        bf_store = _get_bf_store(request)
+        if action == "pause":
+            state = bf_store.pause()
+            return {"status": state["status"], "executed": False, "message": "已发送暂停信号，将在当前批次完成后停止。", "state": state}
+        execute = bool(body.get("execute") is True) or action == "start_background"
+        start_bg = action == "start_background"
         allow_network = bool(body.get("allow_network") is True)
         retry_only = bool(body.get("retry_only") is True)
         max_batches = int(body.get("max_batches") or 1)
@@ -1031,13 +1116,15 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             build_backfill_plan,
             inspect_backfill_coverage,
         )
-        from ai_quant_assistant.storage.heat_backfill import (
-            HeatBackfillStore,
-            build_market_sync_executor,
-        )
+        from ai_quant_assistant.storage.heat_backfill import build_market_sync_executor
 
-        bf_store = HeatBackfillStore(store.root.parent / "market-archive-v1")
         cur_state = bf_store.read()
+        # Server strictly distinguishes plan confirmation from execution: unconfirmed -> HTTP 409.
+        if execute and not cur_state.get("confirmed"):
+            raise HTTPException(
+                409,
+                "补齐计划尚未确认，请先点击「确认补齐计划」再执行下载。",
+            )
         confirmed = bool(execute and cur_state.get("confirmed"))
 
         # Inherit omitted params from confirmed checkpoint; validate any explicitly supplied value.
@@ -1169,33 +1256,19 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             batch_size=batch_size,
             mode=mode,
         )
+        disk_budget = _compute_disk_budget(
+            request, db, float(plan.get("estimated_disk_mb") or 0.0)
+        )
+        plan["disk_budget"] = disk_budget
         target_symbols = cov["all_symbols"] if mode == "resync" else cov["uncovered_symbols"]
 
         # If caller explicitly requests executing the next bounded batch(es):
         if execute:
+            if not disk_budget["ok"]:
+                raise HTTPException(507, disk_budget["reason"] or "磁盘可用空间不足，已阻止补齐")
+
             skipped_covered = 0
-            if not cur_state.get("confirmed"):
-                if mode == "incremental" and not target_symbols:
-                    return dict(
-                        status="complete",
-                        executed=False,
-                        skipped_covered_count=0,
-                        message=(
-                            f"所有 {cov['security_count']} 只在库证券均已覆盖目标窗口（{start_date} ~ {end_date}）内 "
-                            f"{target_days} 个有效交易日，无需执行增量补齐；如需强制全量重新同步，请选择「重新同步」。"
-                        ),
-                        plan=plan,
-                        state=cur_state,
-                    )
-                cur_state = bf_store.confirm_plan(
-                    symbols=target_symbols,
-                    start_date=start_date,
-                    end_date=end_date,
-                    batch_size=batch_size,
-                    target_days=target_days,
-                    mode=mode,
-                )
-            elif mode == "incremental":
+            if mode == "incremental":
                 # Re-verify current DB coverage against saved checkpoint so externally completed
                 # symbols are NEVER re-downloaded.
                 cur_state, skipped_covered = bf_store.reconcile_covered(set(cov["covered_symbols"]))
@@ -1246,11 +1319,41 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     plan=plan,
                     state=bf_store.read(),
                 )
+            op_lock = getattr(request.app.state, "operation_lock", None)
+            if start_bg:
+                try:
+                    bg = bf_store.start_background(
+                        executor=executor,
+                        retry_only=retry_only,
+                        operation_lock=op_lock,
+                        disk_check=lambda: _compute_disk_budget(
+                            request, db, float(plan.get("estimated_disk_mb") or 0.0)
+                        ),
+                        pause_seconds=float(body.get("pause_seconds") or 0.25),
+                        max_retries=int(body.get("max_retries") or 2),
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                return dict(
+                    status="running",
+                    executed=True,
+                    background_running=bg["background_running"],
+                    skipped_covered_count=skipped_covered,
+                    message="已启动后台分批历史日线补齐任务，可随时点击「暂停」。",
+                    plan=plan,
+                    state=bg["state"],
+                )
             try:
                 state = bf_store.run_next_batch(
                     executor=executor,
                     max_batches=max_batches,
                     retry_only=retry_only,
+                    operation_lock=op_lock,
+                    disk_check=lambda: _compute_disk_budget(
+                        request, db, float(plan.get("estimated_disk_mb") or 0.0)
+                    ),
+                    pause_seconds=float(body.get("pause_seconds") or 0.0),
+                    max_retries=int(body.get("max_retries") or 0),
                 )
             except RuntimeError as exc:
                 raise HTTPException(409, str(exc)) from exc
@@ -1260,7 +1363,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 skipped_covered_count=skipped_covered,
                 message=(
                     f"已完成 {state['completed_batches']} 批（{state['completed_count']}/{state['total_symbols']} 只），"
-                    f"待处理 {state['pending_count']} 只，失败 {state['failed_count']} 只"
+                    f"待处理 {state['pending_count']} 只，跳过 {state.get('skipped_count', 0)} 只，失败 {state['failed_count']} 只"
                     + (
                         f"（失败分区 {state['failed_partition_count']} 个）"
                         if state.get("failed_partition_count")

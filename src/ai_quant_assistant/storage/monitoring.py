@@ -279,14 +279,23 @@ class PlatformMonitor:
             "alerts": self.alerts.list(active_only=True),
         }
 
-    def quality(self) -> dict[str, Any]:
+    def quality(self, *, dataset: str | None = None) -> dict[str, Any]:
         if not self.database.path.is_file():
             return {
                 "checks": [],
+                "dataset_filter": dataset,
                 "failed_partitions": [],
                 "failed_partition_total": 0,
                 "failed_partitions_truncated": False,
                 "failed_partition_counts": {},
+                "cumulative_failed_count": 0,
+                "distinct_failed_count": 0,
+                "active_failed_count": 0,
+                "recovered_failed_count": 0,
+                "active_failed_partitions": [],
+                "recovered_failed_partitions": [],
+                "financial_version_conflict_count": 0,
+                "financial_version_conflicts": [],
                 "securities": [],
             }
         with self.database.connect(read_only=True) as connection:
@@ -306,17 +315,38 @@ class PlatformMonitor:
                 SELECT 'financial_metric', COUNT(*) FROM financial_sync_partition WHERE status = 'failed'
                 """
             ).fetchall()
-            failures = connection.execute(
+            # Track latest status per (dataset, partition_key) across ALL rows to separate
+            # active failures from recovered ones without bypassing any protection rules.
+            all_failed_rows = connection.execute(
                 """
-                SELECT 'daily_bar', partition_key, security_id, error, updated_at
+                SELECT 'daily_bar' AS dataset, partition_key, security_id AS object_id,
+                       status, error, updated_at
                 FROM sync_partition WHERE status = 'failed'
                 UNION ALL
-                SELECT dataset, partition_key, object_id, error, updated_at
+                SELECT dataset, partition_key, object_id, status, error, updated_at
                 FROM research_sync_partition WHERE status = 'failed'
                 UNION ALL
-                SELECT 'financial_metric', partition_key, security_id, error, updated_at
+                SELECT 'financial_metric' AS dataset, partition_key, security_id AS object_id,
+                       status, error, updated_at
                 FROM financial_sync_partition WHERE status = 'failed'
-                ORDER BY 5 DESC LIMIT 50
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            latest_status_rows = connection.execute(
+                """
+                SELECT dataset, partition_key, status, updated_at FROM (
+                    SELECT 'daily_bar' AS dataset, partition_key, status, updated_at,
+                           ROW_NUMBER() OVER (PARTITION BY partition_key ORDER BY updated_at DESC) AS rn
+                    FROM sync_partition
+                    UNION ALL
+                    SELECT dataset, partition_key, status, updated_at,
+                           ROW_NUMBER() OVER (PARTITION BY dataset, partition_key ORDER BY updated_at DESC) AS rn
+                    FROM research_sync_partition
+                    UNION ALL
+                    SELECT 'financial_metric' AS dataset, partition_key, status, updated_at,
+                           ROW_NUMBER() OVER (PARTITION BY partition_key ORDER BY updated_at DESC) AS rn
+                    FROM financial_sync_partition
+                ) WHERE rn = 1
                 """
             ).fetchall()
             securities = connection.execute(
@@ -348,26 +378,77 @@ class PlatformMonitor:
                 ORDER BY security.symbol LIMIT 500
                 """
             ).fetchall()
+
+        latest_by_key = {
+            (str(ds), str(pk)): str(st) for ds, pk, st, _ in latest_status_rows
+        }
+        selected_dataset = dataset.strip() if dataset and dataset.strip() else None
+
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        cumulative_total = 0
+        for ds, pk, obj_id, _st, err, updated_at in all_failed_rows:
+            ds_str = str(ds)
+            pk_str = str(pk)
+            if selected_dataset and ds_str != selected_dataset:
+                continue
+            cumulative_total += 1
+            key = (ds_str, pk_str)
+            err_text = str(err or "")
+            is_fin_conflict = ds_str == "financial_metric" and (
+                "version conflict" in err_text.lower()
+                or "版本冲突" in err_text
+                or "immutable" in err_text.lower()
+                or "revision" in err_text.lower()
+            )
+            if key not in deduped:
+                latest_st = latest_by_key.get(key, "failed")
+                is_active = latest_st == "failed"
+                deduped[key] = {
+                    "dataset": ds_str,
+                    "partition_key": pk_str,
+                    "object_id": obj_id,
+                    "error": err,
+                    "updated_at": _iso(updated_at),
+                    "latest_status": latest_st,
+                    "failure_state": "active" if is_active else "recovered",
+                    "occurrences": 1,
+                    "is_financial_version_conflict": is_fin_conflict,
+                }
+            else:
+                deduped[key]["occurrences"] += 1
+                if is_fin_conflict:
+                    deduped[key]["is_financial_version_conflict"] = True
+
+        ordered_deduped = list(deduped.values())
+        active_items = [item for item in ordered_deduped if item["failure_state"] == "active"]
+        recovered_items = [item for item in ordered_deduped if item["failure_state"] == "recovered"]
+        conflict_items = [
+            item for item in active_items if item["is_financial_version_conflict"]
+        ]
+
         counts_map = {str(row[0]): int(row[1]) for row in failure_counts if int(row[1]) > 0}
-        failed_total = sum(counts_map.values())
+        failed_total = (
+            counts_map.get(selected_dataset, 0) if selected_dataset else sum(counts_map.values())
+        )
+        display_failures = active_items[:50]
         return {
             "checks": [
                 {"severity": row[0], "total": int(row[1]), "failed": int(row[2])}
                 for row in checks
             ],
+            "dataset_filter": selected_dataset,
             "failed_partition_total": failed_total,
-            "failed_partitions_truncated": failed_total > len(failures),
+            "failed_partitions_truncated": len(active_items) > len(display_failures),
             "failed_partition_counts": counts_map,
-            "failed_partitions": [
-                {
-                    "dataset": row[0],
-                    "partition_key": row[1],
-                    "object_id": row[2],
-                    "error": row[3],
-                    "updated_at": _iso(row[4]),
-                }
-                for row in failures
-            ],
+            "cumulative_failed_count": cumulative_total,
+            "distinct_failed_count": len(ordered_deduped),
+            "active_failed_count": len(active_items),
+            "recovered_failed_count": len(recovered_items),
+            "active_failed_partitions": display_failures,
+            "recovered_failed_partitions": recovered_items[:50],
+            "financial_version_conflict_count": len(conflict_items),
+            "financial_version_conflicts": conflict_items[:50],
+            "failed_partitions": ordered_deduped[:50],
             "securities": [
                 {
                     "symbol": row[0],

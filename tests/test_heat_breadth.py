@@ -961,8 +961,10 @@ def test_backfill_plan_per_security_coverage_and_resync_mode(tmp_path):
         r_exec_noop = client.post(
             "/api/v1/market-heat/breadth/backfill",
             json={"confirm": True, "batch_size": 10, "mode": "incremental", "execute": True},
-        ).json()
-        assert r_exec_noop["status"] == "complete" and r_exec_noop["executed"] is False
+        )
+        # MARKET-HEAT-10B P0-2 strictly forbids execute=True without a confirmed checkpoint.
+        assert r_exec_noop.status_code == 409
+        assert "尚未确认" in r_exec_noop.json()["detail"]
         assert exec_calls == []
         assert (
             HeatBackfillStore(settings.cache_dir / "market-archive-v1").read()["status"] == "idle"

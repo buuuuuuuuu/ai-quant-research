@@ -521,6 +521,9 @@ class BackupRestoreRequest(BaseModel):
 
 class BackupPruneRequest(BaseModel):
     apply: bool = False
+    confirm: bool = False
+    keep_daily: int | None = Field(default=None, ge=1, le=90)
+    keep_weekly: int | None = Field(default=None, ge=0, le=52)
 
 
 class DailySyncScheduleUpdateRequest(BaseModel):
@@ -540,6 +543,10 @@ class DailySyncScheduleRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirm: StrictBool
+    targets: list[Literal["incremental_sync", "market_heat", "market_vote", "market_forum", "gold_price", "security_master"]] | None = (
+        Field(default=None, max_length=10)
+    )
+    force: StrictBool = False
 
 
 class CopilotConversationRequest(BaseModel):

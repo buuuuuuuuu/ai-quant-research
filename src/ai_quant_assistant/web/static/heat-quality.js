@@ -307,5 +307,131 @@
       }
     };
   }
+  const fmtBytes = b => {
+    const n = Number(b || 0);
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    return (n / 1024).toFixed(1) + " KB";
+  };
+
+  async function loadExtras() {
+    if (demo) return;
+    try {
+      const cap = await api("/api/v1/ops/capacity");
+      if ($("capacity-card")) {
+        $("capacity-card").hidden = false;
+        const disk = cap.disk || {};
+        const usedPct = disk.free_percent != null ? (100 - Number(disk.free_percent)).toFixed(1) : "—";
+        const cards = [
+          ["磁盘可用", fmtBytes(disk.free_bytes), `总计 ${fmtBytes(disk.total_bytes)}（已用 ${usedPct}%）`],
+          ["主库大小", fmtBytes(cap.database_bytes), "DuckDB + WAL"],
+          ["缓存占用", fmtBytes(cap.cache_bytes), "market-heat / archive / backfill"],
+          ["数据库备份", `${cap.backup_count ?? 0} 份`, `${fmtBytes(cap.backup_bytes)}`],
+          ["归档备份", fmtBytes(cap.heat_archive_backup_bytes), "增量对象存储"],
+        ];
+        $("capacity-kpis").innerHTML = cards.map(([k, v, sub]) =>
+          `<div><span>${esc(k)}</span><strong>${esc(v)}</strong><small>${esc(sub)}</small></div>`
+        ).join("");
+        $("capacity-note").textContent =
+          `默认建议保留最近 7 份日备份与 4 份周备份，绝不自动删除生产备份。` +
+          (cap.latest_verified_backup_id ? ` 受保护最近已校验备份：${cap.latest_verified_backup_id}。` : "");
+      }
+    } catch (_) {
+      /* ignore optional ops card failures */
+    }
+    try {
+      const ind = await api("/api/v1/ops/industry/status");
+      if ($("industry-card")) {
+        $("industry-card").hidden = false;
+        $("industry-body").innerHTML = `<p><strong>当前行业覆盖</strong>：${ind.current_industry_count}/${ind.active_securities} 只（${ind.current_coverage_percent ?? 0}%）</p>` +
+          `<p><strong>历史快照</strong>：${ind.history_days} 个日期 / ${ind.history_rows} 行${ind.earliest_effective_from ? `（${esc(ind.earliest_effective_from)} ~ ${esc(ind.latest_effective_from)}）` : ""}</p>` +
+          `<p class="heat-note">${esc(ind.note || "")}</p>`;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      const aud = await api("/api/v1/market-heat/quality/archive-audit");
+      if ($("audit-card")) {
+        $("audit-card").hidden = false;
+        const s = aud.summary || {};
+        $("audit-body").innerHTML = `<p>已核查 <strong>${aud.checked_days ?? 0}</strong> 日：完整 <strong>${s.complete ?? 0}</strong> · 可修复缺项 <strong>${s.partial_repairable ?? 0}</strong> · 历史不可恢复缺项 <strong>${s.partial_unrecoverable ?? 0}</strong> · 缺失 <strong>${s.missing ?? 0}</strong>。</p>` +
+          `<p class="heat-note">必需六域：${esc((aud.required_domains || []).join("、"))}。</p>`;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  let lastPrunePreview = null;
+  if (!demo && $("prune-preview")) {
+    $("prune-preview").onclick = async () => {
+      $("error").textContent = "";
+      $("status").textContent = "正在预览备份清理清单（7 日备 / 4 周备）…";
+      try {
+        const res = await api("/api/v1/ops/backups/prune", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({apply: false, keep_daily: 7, keep_weekly: 4}),
+        });
+        lastPrunePreview = res;
+        $("status").textContent = "";
+        $("prune-result").hidden = false;
+        $("prune-apply").hidden = !(res.candidate_count > 0);
+        const keptHtml = (res.kept_backups || []).slice(0, 10).map(b =>
+          `<li>${esc(b.backup_id)}（${fmtBytes(b.size_bytes)}）${b.backup_id === res.protected_verified_backup_id ? " [受保护已校验]" : ""}</li>`
+        ).join("");
+        $("prune-result").innerHTML =
+          `<p>保留 <strong>${res.kept_count ?? 0}</strong> 份，待清理 <strong>${res.candidate_count ?? 0}</strong> 份，预计释放 <strong>${fmtBytes(res.reclaimable_bytes)}</strong>。</p>` +
+          (keptHtml ? `<details><summary>查看保留清单（前 10 份）</summary><ul>${keptHtml}</ul></details>` : "");
+      } catch (e) {
+        $("status").textContent = "";
+        $("error").textContent = e.message;
+      }
+    };
+  }
+  if (!demo && $("prune-apply")) {
+    $("prune-apply").onclick = async () => {
+      if (!lastPrunePreview || !lastPrunePreview.candidate_count) return;
+      if (!confirm(`二次确认：将永久清理 ${lastPrunePreview.candidate_count} 份旧备份并预计释放 ${fmtBytes(lastPrunePreview.reclaimable_bytes)}（最近已校验备份受保护）。确认执行？`)) return;
+      try {
+        const res = await api("/api/v1/ops/backups/prune", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({apply: true, confirm: true, keep_daily: 7, keep_weekly: 4}),
+        });
+        $("status").textContent = `已清理 ${res.removed_count ?? 0} 份旧备份，释放 ${fmtBytes(res.removed_bytes)}。`;
+        $("prune-apply").hidden = true;
+        lastPrunePreview = null;
+        await loadExtras();
+      } catch (e) {
+        $("error").textContent = e.message;
+      }
+    };
+  }
+  if (!demo && $("industry-refresh")) {
+    $("industry-refresh").onclick = async () => {
+      if (!confirm("确认采集并追加今日行业分类 observed_snapshot 快照？（不会回填伪造历史日期）")) return;
+      $("industry-refresh").disabled = true;
+      $("status").textContent = "正在更新今日行业快照…";
+      $("error").textContent = "";
+      try {
+        const res = await api("/api/v1/ops/industry/refresh", {}, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({confirm: true, source: "auto"}),
+        });
+        $("status").textContent = `行业快照已更新：来源 ${res.source}，匹配 ${res.matched_securities} 只。`;
+        await loadExtras();
+      } catch (e) {
+        $("status").textContent = "";
+        $("error").textContent = e.message;
+      } finally {
+        $("industry-refresh").disabled = false;
+      }
+    };
+  }
+
   load();
+  loadExtras();
 })();

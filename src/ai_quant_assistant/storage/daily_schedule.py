@@ -649,19 +649,117 @@ class DailySyncScheduleService:
                 connection.execute("ROLLBACK")
                 raise
 
+    def has_succeeded_dataset_today(self, target_code: str, as_of: date) -> bool:
+        """Return True if `target_code` already completed with status='succeeded' on `as_of`."""
+        if not self.database.path.is_file():
+            return False
+        as_of_str = as_of.isoformat()
+        with self.database.connect(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT result_json FROM operation_task
+                WHERE task_type = 'sync'
+                  AND status IN ('succeeded', 'failed')
+                  AND result_json IS NOT NULL
+                  AND json_extract_string(result_json, '$.dataset') = ?
+                  AND json_extract_string(result_json, '$.as_of') = ?
+                ORDER BY completed_at DESC
+                LIMIT 20
+                """,
+                [self.dataset, as_of_str],
+            ).fetchall()
+        for (raw,) in rows:
+            try:
+                payload = json.loads(raw) if isinstance(raw, str) else raw
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if target_code in (payload.get("succeeded_targets") or []):
+                return True
+        return False
+
+    def check_benchmark_timeliness(
+        self, as_of: date, *, benchmark_symbol: str = "INDEX.csi000300"
+    ) -> dict[str, Any]:
+        """Check whether CSI 300 benchmark daily bars are up to date for `as_of`."""
+        if not self.database.path.is_file():
+            return {
+                "symbol": benchmark_symbol,
+                "as_of": as_of.isoformat(),
+                "latest_trade_date": None,
+                "lag_trading_days": None,
+                "timely": False,
+                "note": "本地数据库尚未初始化，无法核查沪深300基准及时性。",
+            }
+        try:
+            with self.database.connect(read_only=True) as connection:
+                row = connection.execute(
+                    """
+                    SELECT MAX(b.trade_date)
+                    FROM benchmark_daily_bar b
+                    JOIN benchmark_master m ON m.benchmark_id = b.benchmark_id
+                    WHERE m.symbol = ? AND b.trade_date <= ?
+                    """,
+                    [benchmark_symbol, as_of],
+                ).fetchone()
+                latest = row[0] if row else None
+                if latest is None:
+                    return {
+                        "symbol": benchmark_symbol,
+                        "as_of": as_of.isoformat(),
+                        "latest_trade_date": None,
+                        "lag_trading_days": None,
+                        "timely": False,
+                        "note": f"未找到 {benchmark_symbol} 行情记录。",
+                    }
+                cal_row = connection.execute(
+                    """
+                    SELECT COUNT(*) FROM trading_calendar
+                    WHERE is_open AND trade_date > ? AND trade_date <= ?
+                    """,
+                    [latest, as_of],
+                ).fetchone()
+                lag_days = int(cal_row[0]) if cal_row else None
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "symbol": benchmark_symbol,
+                "as_of": as_of.isoformat(),
+                "latest_trade_date": None,
+                "lag_trading_days": None,
+                "timely": False,
+                "note": f"核查沪深300基准失败：{exc}",
+            }
+        timely = latest >= as_of or (lag_days == 0)
+        return {
+            "symbol": benchmark_symbol,
+            "as_of": as_of.isoformat(),
+            "latest_trade_date": latest.isoformat() if hasattr(latest, "isoformat") else str(latest),
+            "lag_trading_days": lag_days,
+            "timely": timely,
+            "note": (
+                f"沪深300基准已同步至 {latest.isoformat()}。"
+                if timely
+                else f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个交易日）。"
+            ),
+        }
+
     def request_manual_run(
         self,
         *,
         confirm: bool,
         actor: str = "system",
         now: datetime | None = None,
+        targets: Sequence[str] | None = None,
+        force: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         if confirm is not True:
             raise ValueError("请先确认按已保存配置立即执行数据更新")
         reference = _utc(now) or datetime.now(UTC)
         ref_sh = reference.astimezone(SHANGHAI)
         schedule = self.get(now=reference)
-        targets = normalize_targets(schedule["targets"], enabled=True)
+        chosen = targets if targets is not None else schedule["targets"]
+        normalized = normalize_targets(chosen, enabled=True)
         self.database.initialize()
         claim_key = f"daily-sync-manual:{uuid4().hex}"
         spec = {
@@ -672,7 +770,8 @@ class DailySyncScheduleService:
             "slot_date": ref_sh.date().isoformat(),
             "run_time": schedule["run_time"],
             "timezone": DEFAULT_TIMEZONE,
-            "targets": targets,
+            "targets": normalized,
+            "force": bool(force),
         }
         with self.database.connect() as connection:
             connection.execute("BEGIN TRANSACTION")
@@ -709,7 +808,7 @@ class DailySyncScheduleService:
                         actor,
                         task["task_id"],
                         json.dumps(
-                            {"trigger": "manual", "targets": targets},
+                            {"trigger": "manual", "targets": normalized, "force": bool(force)},
                             ensure_ascii=False,
                         ),
                     ],
@@ -768,7 +867,10 @@ class DailySyncScheduleService:
         slot_date_text = spec.get("slot_date") or datetime.now(SHANGHAI).date().isoformat()
         as_of = date.fromisoformat(str(slot_date_text))
         actor = str(spec.get("actor") or "scheduler")
+        trigger = str(spec.get("trigger") or "schedule")
+        force = bool(spec.get("force"))
         stage_results: dict[str, dict[str, Any]] = {}
+        deduplicated_targets: list[str] = []
 
         try:
             if not ordered_targets:
@@ -781,19 +883,40 @@ class DailySyncScheduleService:
                 label = SCHEDULE_TARGET_LABELS.get(code, code)
                 base_progress = 5 + int(90 * index / total)
                 report(base_progress, f"正在更新（{index + 1}/{total}）：{label}")
+                if (
+                    trigger == "schedule"
+                    and not force
+                    and self.has_succeeded_dataset_today(code, as_of)
+                ):
+                    deduplicated_targets.append(code)
+                    stage_results[code] = dict(
+                        code=code,
+                        label=label,
+                        status="succeeded",
+                        deduplicated=True,
+                        duration_ms=0,
+                        message="今日已完成该数据集同步，跳过重复执行",
+                        error=None,
+                    )
+                    continue
                 if code in ("market_vote", "market_forum") and not (
                     stage_results.get("market_heat", {}).get("status") in ("succeeded", "partial")
-                    and stage_results.get("market_heat", {}).get("day")
+                    and (
+                        stage_results.get("market_heat", {}).get("day")
+                        or stage_results.get("market_heat", {}).get("deduplicated")
+                    )
                 ):
                     stage_results[code] = dict(
                         code=code,
                         label=label,
                         status="failed",
+                        duration_ms=0,
                         message="跳过采集",
                         error="当日收盘快照未就绪",
                     )
                     continue
-                stage_results[code] = self._run_target(
+                stage_t0 = time.monotonic()
+                stage_out = self._run_target(
                     code,
                     as_of=as_of,
                     actor=actor,
@@ -801,34 +924,47 @@ class DailySyncScheduleService:
                         pct, f"{lbl}：{detail}"
                     ),
                 )
+                stage_out["duration_ms"] = int((time.monotonic() - stage_t0) * 1000)
+                stage_results[code] = stage_out
 
+            # Strictly disjoint partitions: succeeded / partial / failed never overlap.
             succeeded = [
                 code for code, item in stage_results.items() if item["status"] == "succeeded"
             ]
             partial = [
                 code for code, item in stage_results.items() if item["status"] == "partial"
             ]
-            failed = [code for code, item in stage_results.items() if item["status"] != "succeeded"]
+            failed = [
+                code for code, item in stage_results.items() if item["status"] == "failed"
+            ]
             overall_status = (
                 "succeeded"
-                if not failed
+                if (not failed and not partial)
                 else "partial"
                 if (partial or succeeded)
                 else "failed"
+            )
+            benchmark_timeliness = (
+                self.check_benchmark_timeliness(as_of)
+                if "incremental_sync" in ordered_targets
+                else None
             )
             result = {
                 "dataset": self.dataset,
                 "status": overall_status,
                 "as_of": as_of.isoformat(),
-                "trigger": spec.get("trigger", "schedule"),
+                "trigger": trigger,
+                "force": force,
                 "slot_key": spec.get("slot_key"),
                 "targets": ordered_targets,
                 "stages": stage_results,
                 "succeeded_targets": succeeded,
                 "partial_targets": partial,
                 "failed_targets": failed,
+                "deduplicated_targets": deduplicated_targets,
+                "benchmark_timeliness": benchmark_timeliness,
             }
-            if not failed:
+            if overall_status == "succeeded":
                 message = f"每日定时更新完成（{len(succeeded)}/{total} 项成功）"
                 self.tasks.succeed(
                     task_id, owner_id=owner_id, message=message, result=result
@@ -836,9 +972,10 @@ class DailySyncScheduleService:
                 self._update_schedule_status(task_id, status="succeeded", error=None)
                 self._record_completion_audit(task_id, actor, "success", result)
             else:
+                issue_codes = partial + failed
                 error_summary = "；".join(
                     f"{stage_results[code]['label']}：{stage_results[code].get('error') or stage_results[code]['message']}"
-                    for code in failed
+                    for code in issue_codes
                 )[:2000]
                 if overall_status == "partial":
                     if partial:

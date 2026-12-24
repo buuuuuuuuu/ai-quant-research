@@ -736,10 +736,13 @@ def test_real_app_backfill_executor_and_partition_failures(tmp_path, monkeypatch
                 "retry_only": True,
             },
         ).json()["state"]
-        assert r_retry["status"] == "complete"
+        assert r_retry["status"] == "partial"
+        assert r_retry["queue_done"] is True
+        assert r_retry["all_covered"] is False
         assert r_retry["completed_count"] == 10
         assert r_retry["failed_count"] == 0
         assert r_retry["failed_partition_count"] == 0
+        assert r_retry["symbol_retry_counts"] == {}
 
     def _fresh_db(name: str, syms: list[str]) -> LocalDatabase:
         s = _settings(tmp_path / name)
@@ -1254,7 +1257,10 @@ def test_backfill_incremental_reconciles_external_completion(tmp_path):
         assert r_run["executed"] is True
         assert r_run["skipped_covered_count"] == 2
         assert exec_calls == [["600004"]]
-        assert r_run["state"]["status"] == "complete"
+        assert r_run["state"]["status"] == "partial"
+        assert r_run["state"]["queue_done"] is True
+        assert r_run["state"]["all_covered"] is False
+        assert r_run["state"]["uncovered_security_count"] == 1
 
         # Scenario B: Confirm a fresh checkpoint on 600004, then fill 600004 externally too.
         exec_calls.clear()

@@ -666,3 +666,92 @@ def test_schedule_windows_lock_and_refuses_lockless(tmp_path, monkeypatch):
     monkeypatch.setattr(builtins, "__import__", import_neither)
     with pytest.raises(RuntimeError, match="拒绝无锁运行"):
         sched._acquire_exec_fd("archive_close")
+
+
+def test_archive_structured_codes_and_legacy_v1_reconciliation(tmp_path):
+    """MARKET-HEAT-10A P0-2 & P0-4: structured missing_codes reconcile accurately with legacy-v1 snapshots."""
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    # 1) New archive records emit structured missing_codes/required_missing_codes/optional_missing_codes
+    arch = HeatArchiveStore(tmp_path / "arch")
+    snap = _archive_snapshot("2026-12-22", partial=True)
+    snap["stocks"]["600003"]["price"] = None
+    meta = arch.save_close(snap)
+    assert "zb_pool" in meta["missing_codes"]
+    assert "close_price" in meta["missing_codes"]
+    assert "reason_text" in meta["optional_missing_codes"]
+    assert "reason_text" not in meta["required_missing_codes"]
+    assert meta["status"] == "partial"
+
+    # 2) Legacy-v1 snapshot (market-heat-v1 + market-sentiment-v1 with up_meta/zb/down_codes, no raw yzt pool)
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', DATE '2026-12-22', TRUE, DATE '2026-12-21', 1, 'akshare:test', 'b-0'),
+                      ('SSE', DATE '2026-12-23', TRUE, DATE '2026-12-22', 2, 'akshare:test', 'b-0')"""
+        )
+
+    hs = HeatStore(settings.cache_dir)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for d in ("2026-12-22", "2026-12-23"):
+        hs.root.mkdir(parents=True, exist_ok=True)
+        row = dict(
+            key="600001",
+            kind="stock",
+            name="甲股",
+            score=60.0,
+            weight=100,
+            amount=1e7,
+            change=1.5,
+            excess=0.5,
+            up=1,
+            count=1,
+            day=d,
+            payload=json.dumps({"key": "600001", "kind": "stock", "name": "甲股", "change": 1.5}),
+        )
+        tbl = pa.Table.from_pylist([row]).replace_schema_metadata(
+            {b"heat": json.dumps({"date": d, "source": "test", "observed": f"{d}T16:00:00+08:00", "warnings": []}).encode()}
+        )
+        pq.write_table(tbl, hs.path(d))
+        hs.sentiment.save(
+            dict(
+                date=d,
+                source="test",
+                benchmark=0.0,
+                stocks={"600001": dict(name="甲股", change=1.5, amount=1e7, turnover=2.0)},
+                up={"600001": 1},
+                up_meta={"600001": dict(lbc=1, fbt="09:35:00", lbt="09:35:00", zbc=0)},
+                zb={},
+                down={},
+                yesterday_zt_change=1.85,
+            )
+        )
+
+    with TestClient(create_app(settings)) as client:
+        q = client.get("/api/v1/market-heat/quality?days=7").json()
+        by_src = {s["code"]: s for s in q["by_source"]}
+        assert by_src["zt_pool"]["completeness_rate"] == 100.0
+        assert by_src["zb_pool"]["completeness_rate"] == 100.0
+        # Legacy-v1 lacks raw yesterday_zt pool, dt detail fields, and per-stock close/trade_status!
+        assert by_src["yesterday_zt"]["missing_days"] >= 2
+        assert by_src["yesterday_zt"]["completeness_rate"] == 0.0
+        assert by_src["dt_pool"]["partial_days"] >= 2
+        assert by_src["dt_pool"]["completeness_rate"] == 0.0
+        assert by_src["stocks"]["partial_days"] >= 2
+        assert by_src["stocks"]["completeness_rate"] == 0.0
+
+        # P0-4: Historical date switch tags quality summary explicitly as latest_ops
+        hist_sum = client.get("/api/v1/market-heat/summary?day=2026-12-22").json()
+        qs = hist_sum["quality"]
+        assert qs["as_of_mode"] == "latest_ops"
+        assert qs["selected_day"] == "2026-12-22"
+        assert qs["selected_day_status"] == "partial"
+        if qs["latest_date"] and qs["latest_date"] != "2026-12-22":
+            assert qs["cutoff_differs_from_selected"] is True
+

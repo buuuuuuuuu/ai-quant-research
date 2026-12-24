@@ -45,6 +45,9 @@
   function renderKpis(d, prevPoint) {
     const p = d.promotions || {};
     const yzt = d.yesterday_zt_summary || {};
+    const yztSub = yzt.discrepancy_note
+      ? `可比 ${yzt.comparable_valid_count} 家均值 ${pct(yzt.comparable_mean)}（原始 ${yzt.raw_valid_count} 家 ${pct(yzt.raw_mean)}）`
+      : (yzt.reason || pp(yzt.median, prevPoint?.yzt_median));
     const cards = [
       ["一进二", p.one_to_two?.rate != null ? fmt(p.one_to_two.rate) + "%" : "—",
         p.one_to_two?.denominator != null ? `${p.one_to_two.numerator}/${p.one_to_two.denominator}` : "不可计算",
@@ -57,7 +60,7 @@
         p.high_promotion?.reason || pp(p.high_promotion?.rate, prevPoint?.high_promotion)],
       ["昨日涨停收益中位数", yzt.median != null ? pct(yzt.median) : "—",
         yzt.valid_count != null ? `有效 ${yzt.valid_count}/${yzt.target_count}` : "缺失",
-        yzt.reason || pp(yzt.median, prevPoint?.yzt_median)],
+        yztSub],
     ];
     $("kpis").innerHTML = cards.map(([k, v, frac, sub]) =>
       `<div><span>${esc(k)}</span><strong>${esc(v)}</strong><small>${esc(frac)} · ${esc(sub)}</small></div>`
@@ -66,12 +69,17 @@
 
   function renderConflicts(d) {
     const items = d.conflict_evidence || [];
-    $("conflicts-card").hidden = !items.length;
-    if (!items.length) return;
-    $("conflicts-count").textContent = `${items.length} 条冲突`;
-    $("conflicts").innerHTML = `<table><thead><tr><th>日期</th><th>股票</th><th>冲突标记</th></tr></thead><tbody>` +
-      items.map(c => `<tr><td>${esc(c.day)}</td><td>${esc(c.name)} <small class="heat-muted">${esc(c.code)}</small></td><td>${esc((c.flags||[]).join("、"))}</td></tr>`).join("") +
-      `</tbody></table>`;
+    const anomalies = d.anomaly_evidence || [];
+    $("conflicts-card").hidden = !items.length && !anomalies.length;
+    if (!items.length && !anomalies.length) return;
+    const total = items.length + anomalies.length;
+    $("conflicts-count").textContent = `${total} 条证据`;
+    const rows = [
+      ...items.map(c => `<tr><td>${esc(c.day)}</td><td>${esc(c.name)} <small class="heat-muted">${esc(c.code)}</small></td><td>跨池冲突：${esc((c.flags||[]).join("、"))}</td></tr>`),
+      ...anomalies.map(a => `<tr><td>${esc(a.day)}</td><td>${esc(a.name)} <small class="heat-muted">${esc(a.code)}</small></td><td>结转异常：${esc((a.flags||[]).join("、"))}${a.today_change != null ? `（今日 ${pct(a.today_change)}）` : ""}</td></tr>`),
+    ];
+    $("conflicts").innerHTML = `<table><thead><tr><th>日期</th><th>股票</th><th>冲突 / 异常证据</th></tr></thead><tbody>` +
+      rows.join("") + `</tbody></table>`;
   }
 
   function renderLadder(d) {

@@ -281,13 +281,29 @@ class PlatformMonitor:
 
     def quality(self) -> dict[str, Any]:
         if not self.database.path.is_file():
-            return {"checks": [], "failed_partitions": [], "securities": []}
+            return {
+                "checks": [],
+                "failed_partitions": [],
+                "failed_partition_total": 0,
+                "failed_partitions_truncated": False,
+                "failed_partition_counts": {},
+                "securities": [],
+            }
         with self.database.connect(read_only=True) as connection:
             checks = connection.execute(
                 """
                 SELECT severity, COUNT(*) AS total,
                        COUNT(*) FILTER (WHERE NOT passed) AS failed
                 FROM dq_result GROUP BY severity ORDER BY severity
+                """
+            ).fetchall()
+            failure_counts = connection.execute(
+                """
+                SELECT 'daily_bar', COUNT(*) FROM sync_partition WHERE status = 'failed'
+                UNION ALL
+                SELECT dataset, COUNT(*) FROM research_sync_partition WHERE status = 'failed' GROUP BY dataset
+                UNION ALL
+                SELECT 'financial_metric', COUNT(*) FROM financial_sync_partition WHERE status = 'failed'
                 """
             ).fetchall()
             failures = connection.execute(
@@ -332,11 +348,16 @@ class PlatformMonitor:
                 ORDER BY security.symbol LIMIT 500
                 """
             ).fetchall()
+        counts_map = {str(row[0]): int(row[1]) for row in failure_counts if int(row[1]) > 0}
+        failed_total = sum(counts_map.values())
         return {
             "checks": [
                 {"severity": row[0], "total": int(row[1]), "failed": int(row[2])}
                 for row in checks
             ],
+            "failed_partition_total": failed_total,
+            "failed_partitions_truncated": failed_total > len(failures),
+            "failed_partition_counts": counts_map,
             "failed_partitions": [
                 {
                     "dataset": row[0],

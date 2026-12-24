@@ -134,11 +134,52 @@ def _detect_pool_conflicts(
     return dict(conflicts)
 
 
+def _detect_yzt_anomalies(
+    prev_day: str | None,
+    prev: dict | None,
+    prev_prev: dict | None,
+) -> dict[str, list[str]]:
+    """Detect generic unverified carry-over / quote-anomaly records in yesterday's limit-up pool.
+
+    Never hardcodes stock codes. Flags a stock as anomalous when it is in `prev['up']` and BOTH:
+      1) absent from non-empty `prev['stocks']` (`absent_in_prev_quotes`), AND
+      2) either has sentinel seal time `00:00:00` (`zero_seal_time`) or stalled consecutive
+         board count matching `prev_prev['up'][code]` (`prev_lbc_stalled`).
+    """
+    anomalies: dict[str, list[str]] = {}
+    if not prev or prev.get("up") is None:
+        return anomalies
+    up_p = prev["up"]
+    stocks_p = prev.get("stocks") or {}
+    up_meta_p = prev.get("up_meta") or {}
+    up_pp = (prev_prev or {}).get("up") or {}
+    has_prev_quotes = len(stocks_p) > 0
+    for code, p_lbc in sorted(up_p.items()):
+        flags: list[str] = []
+        absent_prev = has_prev_quotes and code not in stocks_p
+        if absent_prev:
+            flags.append("absent_in_prev_quotes")
+        meta = up_meta_p.get(code) or {}
+        fbt = meta.get("fbt")
+        lbt = meta.get("lbt")
+        if fbt == "00:00:00" and (not lbt or lbt == "00:00:00"):
+            flags.append("zero_seal_time")
+        pp_lbc = up_pp.get(code)
+        if pp_lbc is not None and p_lbc is not None and int(p_lbc) == int(pp_lbc):
+            flags.append(f"prev_lbc_stalled_{pp_lbc}_to_{p_lbc}")
+        if absent_prev and (
+            "zero_seal_time" in flags or any(f.startswith("prev_lbc_stalled_") for f in flags)
+        ):
+            anomalies[code] = flags
+    return anomalies
+
+
 def compute_relay(
     day: str,
     prev_day: str | None,
     today: dict | None,
     prev: dict | None,
+    prev_prev: dict | None = None,
 ) -> dict:
     """Compute Phase-07 short-term relay metrics for trading day `day` given `prev_day`."""
     today = today or {}
@@ -161,6 +202,21 @@ def compute_relay(
 
     conflicts_t = _detect_pool_conflicts(up_t, zb_t, down_t, today.get("conflicts"))
     conflicts_p = _detect_pool_conflicts(up_p, zb_p, down_p, (prev or {}).get("conflicts"))
+    yzt_anomalies = _detect_yzt_anomalies(prev_day, prev, prev_prev)
+    anomaly_evidence = [
+        dict(
+            day=prev_day or "",
+            code=c,
+            name=(stocks_t.get(c) or {}).get("name")
+            or (((prev or {}).get("stocks") or {}).get(c) or {}).get("name")
+            or c,
+            prev_lbc=(up_p or {}).get(c),
+            today_change=(stocks_t.get(c) or {}).get("change"),
+            flags=flags,
+            reason="昨日涨停池记录缺少昨日成交行情，且存在异常封板时间或连板数未递增",
+        )
+        for c, flags in sorted(yzt_anomalies.items())
+    ]
     conflict_evidence = [
         dict(day=day, code=c, name=(stocks_t.get(c) or {}).get("name") or c, flags=flags)
         for c, flags in sorted(conflicts_t.items())
@@ -187,7 +243,7 @@ def compute_relay(
             meta = up_meta_t.get(code) or {}
             stock = stocks_t.get(code) or {}
             p_lbc = up_p.get(code) if up_p is not None else None
-            if code in conflicts_t or code in conflicts_p:
+            if code in conflicts_t or code in conflicts_p or code in yzt_anomalies:
                 tag = "口径冲突"
             elif up_p is not None:
                 tag = (
@@ -272,10 +328,12 @@ def compute_relay(
             in_zb = zb_t is not None and code in zb_t
             in_dt = down_t is not None and code in down_t
             c_flags = list(conflicts_t.get(code) or []) + list(conflicts_p.get(code) or [])
-            conflict = bool(c_flags)
+            a_flags = list(yzt_anomalies.get(code) or [])
+            all_flags = sorted(set(c_flags + a_flags))
+            conflict = bool(all_flags)
             if conflict:
                 conflict_set[b].add(code)
-                fate = "口径冲突"
+                fate = "口径冲突" if c_flags else "结转异常"
                 fate_counts["conflict"] += 1
             elif t_lbc is not None:
                 if t_lbc == p_lbc + 1 and not in_zb and not in_dt:
@@ -288,13 +346,13 @@ def compute_relay(
                     fate = "口径冲突"
                     fate_counts["conflict"] += 1
                     if t_lbc != p_lbc + 1:
-                        c_flags.append(f"lbc_{p_lbc}_to_{t_lbc}")
+                        all_flags = sorted(set(all_flags + [f"lbc_{p_lbc}_to_{t_lbc}"]))
             elif in_zb and in_dt:
                 conflict = True
                 conflict_set[b].add(code)
                 fate = "口径冲突"
                 fate_counts["conflict"] += 1
-                c_flags.append("zb_and_down")
+                all_flags = sorted(set(all_flags + ["zb_and_down"]))
             elif in_zb:
                 fate = "炸板未封"
                 fate_counts["broken"] += 1
@@ -327,7 +385,7 @@ def compute_relay(
                     change=(stock or {}).get("change"),
                     fate=fate,
                     conflict=conflict,
-                    conflict_flags=sorted(set(c_flags)) if c_flags else [],
+                    conflict_flags=all_flags,
                 )
             )
         for k in promotion_keys:
@@ -349,7 +407,7 @@ def compute_relay(
                     numerator=num,
                     denominator=den,
                     rate=None,
-                    reason=f"存在 {conflicts} 只跨池或连板口径冲突，暂停输出确定比例",
+                    reason=f"存在 {conflicts} 只跨池、连板口径冲突或异常结转样本，暂停输出确定比例",
                     conflicts=conflicts,
                 )
             else:
@@ -367,8 +425,47 @@ def compute_relay(
     y_multi = {c for c, v in up_p.items() if v >= 2} if up_p is not None else None
     y_all = set(up_p.keys()) if up_p is not None else None
     y_zb = set(zb_p.keys()) if zb_p is not None else None
+    y_all_grp = _group_returns(y_all, stocks_t, label="昨日全部涨停")
+    if y_all is not None and yzt_anomalies:
+        clean_all = y_all - set(yzt_anomalies.keys())
+        clean_grp = _group_returns(clean_all, stocks_t, label="昨日全部涨停（可比口径）")
+        y_all_grp.update(
+            raw_target_count=y_all_grp["target_count"],
+            raw_valid_count=y_all_grp["valid_count"],
+            raw_mean=y_all_grp["mean"],
+            raw_median=y_all_grp["median"],
+            comparable_target_count=clean_grp["target_count"],
+            comparable_valid_count=clean_grp["valid_count"],
+            comparable_mean=clean_grp["mean"],
+            comparable_median=clean_grp["median"],
+            comparable_up_count=clean_grp["up_count"],
+            comparable_up_rate=clean_grp["up_rate"],
+            comparable_down5_count=clean_grp["down5_count"],
+            comparable_down5_rate=clean_grp["down5_rate"],
+            excluded_anomalies=anomaly_evidence,
+            discrepancy_note=(
+                f"检测到 {len(yzt_anomalies)} 只昨日涨停异常/缺行情结转样本"
+                f"（原始池 {y_all_grp['valid_count']} 家均值 {y_all_grp['mean']:+.2f}%；"
+                f"剔除异常后可比口径 {clean_grp['valid_count']} 家均值 {clean_grp['mean']:+.2f}%）。"
+                if (y_all_grp["mean"] is not None and clean_grp["mean"] is not None)
+                else f"检测到 {len(yzt_anomalies)} 只昨日涨停异常/缺行情结转样本。"
+            ),
+        )
+    else:
+        y_all_grp.update(
+            raw_target_count=y_all_grp["target_count"],
+            raw_valid_count=y_all_grp["valid_count"],
+            raw_mean=y_all_grp["mean"],
+            raw_median=y_all_grp["median"],
+            comparable_target_count=y_all_grp["target_count"],
+            comparable_valid_count=y_all_grp["valid_count"],
+            comparable_mean=y_all_grp["mean"],
+            comparable_median=y_all_grp["median"],
+            excluded_anomalies=[],
+            discrepancy_note=None,
+        )
     groups = [
-        _group_returns(y_all, stocks_t, label="昨日全部涨停"),
+        y_all_grp,
         _group_returns(y_first, stocks_t, label="昨日首板"),
         _group_returns(y_multi, stocks_t, label="昨日连板"),
         _group_returns(y_zb, stocks_t, label="昨日炸板"),
@@ -429,8 +526,9 @@ def compute_relay(
         fates=fates,
         fate_counts=fate_counts,
         conflict_evidence=conflict_evidence,
+        anomaly_evidence=anomaly_evidence,
         groups=groups,
-        yesterday_zt_summary=groups[0],
+        yesterday_zt_summary=y_all_grp,
         limit_down_continuation=dict(
             numerator=dt_cont_num,
             denominator=dt_cont_den,

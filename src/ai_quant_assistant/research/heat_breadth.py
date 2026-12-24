@@ -16,6 +16,66 @@ def _rate(num: int, den: int) -> float | None:
     return round(100.0 * num / den, 1)
 
 
+BREADTH_COVERAGE_MIN = 70.0
+BREADTH_COVERAGE_LOW = 90.0
+
+
+def classify_breadth_coverage(
+    coverage: float | None,
+    denominator: int | None = None,
+    target_count: int | None = None,
+) -> dict:
+    """Classify sample coverage for breadth indicators using unrounded ratio.
+
+    - `< 70%` (or 0 valid samples): `insufficient_sample` ("样本不足")
+    - `70% <= coverage < 90%`: `low_coverage` ("覆盖不足")
+    - `>= 90%`: `ok` ("覆盖充足")
+    """
+    if denominator is not None and target_count is not None:
+        if target_count <= 0 or denominator <= 0:
+            return dict(
+                status="unavailable",
+                label="样本不足",
+                sufficient=False,
+                note="有效样本为 0，暂不可代表全市场广度。",
+            )
+        actual = denominator * 100.0 / target_count
+        scope = f"（有效 {denominator}/{target_count} 只）"
+    elif coverage is None or (denominator is not None and denominator <= 0):
+        return dict(
+            status="unavailable",
+            label="样本不足",
+            sufficient=False,
+            note="有效样本为 0，暂不可代表全市场广度。",
+        )
+    else:
+        actual = float(coverage)
+        scope = ""
+    disp = coverage if coverage is not None else round(actual, 1)
+    if actual < BREADTH_COVERAGE_MIN:
+        disp_str = f"{actual:.2f}%" if round(actual, 1) >= BREADTH_COVERAGE_MIN else f"{disp:.1f}%"
+        return dict(
+            status="insufficient_sample",
+            label="样本不足",
+            sufficient=False,
+            note=f"覆盖率 {disp_str} < 70%{scope}，样本不足，不可代表全市场广度。",
+        )
+    if actual < BREADTH_COVERAGE_LOW:
+        disp_str = f"{actual:.2f}%" if round(actual, 1) >= BREADTH_COVERAGE_LOW else f"{disp:.1f}%"
+        return dict(
+            status="low_coverage",
+            label="覆盖不足",
+            sufficient=True,
+            note=f"覆盖率 {disp_str}（70%–90%）{scope}，覆盖不足，请结合分母谨慎参考。",
+        )
+    return dict(
+        status="ok",
+        label="覆盖充足",
+        sufficient=True,
+        note=None,
+    )
+
+
 def compute_breadth(
     day: str,
     universe: list[dict],
@@ -180,11 +240,27 @@ def compute_breadth(
         and median_chg < 0
     )
 
+    ma20_cov = _rate(ma20_den, target_count)
+    ma60_cov = _rate(ma60_den, target_count)
+    hi252_cov = _rate(hi252_den, target_count)
+    lo60_cov = _rate(lo60_den, target_count)
+    adv_cov = _rate(adv_den, target_count)
+    ma20_cls = classify_breadth_coverage(ma20_cov, ma20_den, target_count)
+    ma60_cls = classify_breadth_coverage(ma60_cov, ma60_den, target_count)
+    hi252_cls = classify_breadth_coverage(hi252_cov, hi252_den, target_count)
+    lo60_cls = classify_breadth_coverage(lo60_cov, lo60_den, target_count)
+    adv_cls = classify_breadth_coverage(adv_cov, adv_den, target_count)
+
     return dict(
         date=day,
         price_basis=price_basis,
         scope_note=scope_note,
         target_count=target_count,
+        coverage=ma20_cov,
+        coverage_status=ma20_cls["status"],
+        coverage_label=ma20_cls["label"],
+        coverage_sufficient=ma20_cls["sufficient"],
+        coverage_note=ma20_cls["note"],
         benchmark_change=round(float(benchmark_change), 2)
         if benchmark_change is not None
         else None,
@@ -194,31 +270,41 @@ def compute_breadth(
             numerator=ma20_num,
             denominator=ma20_den,
             rate=_rate(ma20_num, ma20_den),
-            coverage=_rate(ma20_den, target_count),
+            coverage=ma20_cov,
+            coverage_status=ma20_cls["status"],
+            coverage_label=ma20_cls["label"],
         ),
         ma60=dict(
             numerator=ma60_num,
             denominator=ma60_den,
             rate=_rate(ma60_num, ma60_den),
-            coverage=_rate(ma60_den, target_count),
+            coverage=ma60_cov,
+            coverage_status=ma60_cls["status"],
+            coverage_label=ma60_cls["label"],
         ),
         high252=dict(
             count=hi252_num,
             denominator=hi252_den,
             rate=_rate(hi252_num, hi252_den),
-            coverage=_rate(hi252_den, target_count),
+            coverage=hi252_cov,
+            coverage_status=hi252_cls["status"],
+            coverage_label=hi252_cls["label"],
         ),
         low60=dict(
             count=lo60_num,
             denominator=lo60_den,
             rate=_rate(lo60_num, lo60_den),
-            coverage=_rate(lo60_den, target_count),
+            coverage=lo60_cov,
+            coverage_status=lo60_cls["status"],
+            coverage_label=lo60_cls["label"],
         ),
         advance=dict(
             numerator=adv_num,
             denominator=adv_den,
             rate=_rate(adv_num, adv_den),
-            coverage=_rate(adv_den, target_count),
+            coverage=adv_cov,
+            coverage_status=adv_cls["status"],
+            coverage_label=adv_cls["label"],
         ),
         industry_breadth=dict(
             up_count=ind_up,
@@ -513,6 +599,7 @@ def compute_breadth_from_duckdb(
     """
     # Step 1: CSI 300 daily returns (only when adjacent trading days are consecutive).
     bench_map: dict[str, float | None] = {}
+    bench_latest_date: str | None = None
     if calendar_verified:
         bench_rows = conn.execute(
             """
@@ -553,6 +640,19 @@ def compute_breadth_from_duckdb(
         bench_map = {
             r[0].isoformat(): (float(r[1]) if r[1] is not None else None) for r in bench_rows
         }
+        try:
+            b_max = conn.execute(
+                """SELECT MAX(bar.trade_date)
+                   FROM published_benchmark_daily_bar bar
+                   JOIN benchmark_master m USING (benchmark_id)
+                   WHERE m.symbol IN ('csi000300', '000300')
+                     AND bar.trade_date <= ?""",
+                [selected],
+            ).fetchone()
+            if b_max and b_max[0] is not None:
+                bench_latest_date = b_max[0].isoformat()
+        except Exception:
+            bench_latest_date = None
 
     # Step 2: Rolling history via strict `cal_idx` RANGE BETWEEN windows (only when verified!).
     agg_map: dict[str, dict] = {}
@@ -1097,13 +1197,37 @@ def compute_breadth_from_duckdb(
         )
     ind_rows.sort(key=lambda r: (-r["equal_weight_change"], r["industry"]))
     bchg = bench_map.get(selected)
+    if bchg is not None:
+        bench_status = "ok"
+        bench_note = None
+    elif not calendar_verified:
+        bench_status = "unavailable"
+        bench_note = "交易日历未验证连续性，基准涨跌幅已暂停输出。"
+    elif bench_latest_date and bench_latest_date < selected:
+        bench_status = "lagging"
+        bench_note = (
+            f"本地沪深300基准日线截至 {bench_latest_date}，所选交易日 {selected} 尚未同步。"
+        )
+    else:
+        bench_status = "missing"
+        bench_note = f"本地 benchmark_daily_bar 缺少 {selected} 的沪深300记录。"
     median_chg = round(float(median(changes)), 2) if changes else None
     ind_cov = _rate(pit_member_count, adv_den)
     ind_note = (
         f"历史行业（knowledge_time≤{selected}）{pit_ind_count} 只（纳入统计），主表当前快照 {master_ind_count} 只（仅参考，已排除出历史行业指标）"
         if (pit_ind_count or master_ind_count)
-        else "无行业分类"
+        else "本地 security_industry_history 与 security_master.industry 均为空（历史行业覆盖 0%）"
     )
+    ma20_cov = _rate(ma20_den, target_count)
+    ma60_cov = _rate(ma60_den, target_count)
+    hi252_cov = _rate(hi252_den, target_count)
+    lo60_cov = _rate(lo60_den, target_count)
+    adv_cov = _rate(adv_den, target_count)
+    ma20_cls = classify_breadth_coverage(ma20_cov, ma20_den, target_count)
+    ma60_cls = classify_breadth_coverage(ma60_cov, ma60_den, target_count)
+    hi252_cls = classify_breadth_coverage(hi252_cov, hi252_den, target_count)
+    lo60_cls = classify_breadth_coverage(lo60_cov, lo60_den, target_count)
+    adv_cls = classify_breadth_coverage(adv_cov, adv_den, target_count)
     current = dict(
         date=selected,
         price_basis="qfq",
@@ -1114,7 +1238,15 @@ def compute_breadth_from_duckdb(
         industry_source_summary=ind_note,
         st_source_note="Schema v23 无独立历史名称表，ST 按 security_master.name 标注",
         target_count=target_count,
+        coverage=ma20_cov,
+        coverage_status=ma20_cls["status"],
+        coverage_label=ma20_cls["label"],
+        coverage_sufficient=ma20_cls["sufficient"],
+        coverage_note=ma20_cls["note"],
         benchmark_change=round(bchg, 2) if bchg is not None else None,
+        benchmark_status=bench_status,
+        benchmark_latest_date=bench_latest_date,
+        benchmark_note=bench_note,
         median_change=median_chg,
         index_up_median_down=bool(
             bchg is not None and median_chg is not None and bchg > 0 and median_chg < 0
@@ -1123,31 +1255,41 @@ def compute_breadth_from_duckdb(
             numerator=ma20_num,
             denominator=ma20_den,
             rate=_rate(ma20_num, ma20_den),
-            coverage=_rate(ma20_den, target_count),
+            coverage=ma20_cov,
+            coverage_status=ma20_cls["status"],
+            coverage_label=ma20_cls["label"],
         ),
         ma60=dict(
             numerator=ma60_num,
             denominator=ma60_den,
             rate=_rate(ma60_num, ma60_den),
-            coverage=_rate(ma60_den, target_count),
+            coverage=ma60_cov,
+            coverage_status=ma60_cls["status"],
+            coverage_label=ma60_cls["label"],
         ),
         high252=dict(
             count=hi252_num,
             denominator=hi252_den,
             rate=_rate(hi252_num, hi252_den),
-            coverage=_rate(hi252_den, target_count),
+            coverage=hi252_cov,
+            coverage_status=hi252_cls["status"],
+            coverage_label=hi252_cls["label"],
         ),
         low60=dict(
             count=lo60_num,
             denominator=lo60_den,
             rate=_rate(lo60_num, lo60_den),
-            coverage=_rate(lo60_den, target_count),
+            coverage=lo60_cov,
+            coverage_status=lo60_cls["status"],
+            coverage_label=lo60_cls["label"],
         ),
         advance=dict(
             numerator=adv_num,
             denominator=adv_den,
             rate=_rate(adv_num, adv_den),
-            coverage=_rate(adv_den, target_count),
+            coverage=adv_cov,
+            coverage_status=adv_cls["status"],
+            coverage_label=adv_cls["label"],
         ),
         industry_breadth=dict(
             up_count=ind_up,

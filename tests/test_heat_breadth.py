@@ -1505,3 +1505,162 @@ def test_backfill_cross_date_param_mismatch_returns_409_and_inherits_omitted(tmp
         )
         assert r_rs_run.status_code == 200 and r_rs_run.json()["state"]["mode"] == "resync"
         assert calls == [(syms, win_start, win_end)]
+
+
+def test_breadth_coverage_thresholds_and_lagging_benchmark(tmp_path):
+    """MARKET-HEAT-10A P0-1 & P1-8: <70% shows 样本不足, 70-90% shows 覆盖不足, lagging CSI300 reports date."""
+    from datetime import date, timedelta
+
+    from ai_quant_assistant.research.heat_breadth import (
+        classify_breadth_coverage,
+        compute_breadth,
+        compute_breadth_from_duckdb,
+    )
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    assert classify_breadth_coverage(26.0, 13, 50)["status"] == "insufficient_sample"
+    assert classify_breadth_coverage(26.0, 13, 50)["label"] == "样本不足"
+    assert classify_breadth_coverage(70.0, 7, 10)["status"] == "low_coverage"
+    assert classify_breadth_coverage(89.9, 899, 1000)["label"] == "覆盖不足"
+    assert classify_breadth_coverage(90.0, 9, 10)["status"] == "ok"
+
+    # Fixed sample: 13 trading stocks with 25-day history + 37 missing-quote stocks -> 13/50 = 26% (<70%)
+    uni = [
+        dict(code=f"{i:06d}", name=f"S{i}", change=1.0, trade_status="trading")
+        for i in range(13)
+    ] + [
+        dict(code=f"{i:06d}", name=f"S{i}", change=None, trade_status="trading")
+        for i in range(13, 50)
+    ]
+    closes = {f"{i:06d}": [10.0 + d * 0.1 for d in range(25)] for i in range(13)}
+    res = compute_breadth("2026-12-23", uni, closes, benchmark_change=-0.5)
+    assert res["ma20"]["rate"] == 100.0
+    assert res["ma20"]["denominator"] == 13
+    assert res["coverage"] == 26.0
+    assert res["coverage_status"] == "insufficient_sample"
+    assert res["coverage_label"] == "样本不足"
+    assert "不可代表全市场广度" in res["coverage_note"]
+
+    # Real DuckDB: benchmark lags 1 trading day (ends 1 day before selected) and coverage < 70%
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    days = []
+    cur = date(2026, 11, 1)
+    while len(days) < 25:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    selected = days[-1].isoformat()
+    lag_day = days[-2].isoformat()
+    with db.connect() as conn:
+        for idx, d in enumerate(days):
+            prev_d = days[idx - 1] if idx > 0 else None
+            conn.execute(
+                """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, TRUE, ?, ?, 'akshare:test', 'b-0')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.execute(
+            """INSERT INTO benchmark_master (benchmark_id, symbol, name, source, source_batch_id)
+               VALUES ('INDEX.csi000300', 'csi000300', '沪深300', 'test', 'b-0')"""
+        )
+        for d in days[:-1]:
+            conn.execute(
+                """INSERT INTO benchmark_daily_bar
+                   (benchmark_id, trade_date, close, source, source_batch_id, quality_status)
+                   VALUES ('INDEX.csi000300', ?, 4010.0, 'test', 'b-0', 'published')""",
+                [d],
+            )
+        for i in range(10):
+            sid = f"SSE.{600000 + i:06d}"
+            conn.execute(
+                """INSERT INTO security_master (security_id, exchange, symbol, name, list_date, status, source, source_batch_id)
+                   VALUES (?, 'SSE', ?, ?, DATE '2020-01-01', 'active', 'test', 'b-0')""",
+                [sid, f"{600000 + i:06d}", f"股{i}"],
+            )
+            if i < 2:  # Only 2/10 = 20% have bars!
+                for k, d in enumerate(days):
+                    px = 10.0 + k * 0.2
+                    conn.execute(
+                        """INSERT INTO daily_bar
+                           (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                           VALUES (?, ?, 'qfq', ?, ?, ?, ?, 1000, 10000, 'b-0', 'published')""",
+                        [sid, d, px, px, px, px],
+                    )
+
+    with db.connect(read_only=True) as conn:
+        _, cur_b = compute_breadth_from_duckdb(
+            conn,
+            selected,
+            days[0].isoformat(),
+            days[0].isoformat(),
+            calendar_days=[d.isoformat() for d in days],
+            calendar_verified=True,
+        )
+    assert cur_b["coverage_status"] == "insufficient_sample"
+    assert cur_b["ma20"]["denominator"] == 2
+    assert cur_b["target_count"] == 10
+    assert cur_b["benchmark_status"] == "lagging"
+    assert cur_b["benchmark_latest_date"] == lag_day
+    assert lag_day in cur_b["benchmark_note"]
+
+    with TestClient(create_app(settings)) as client:
+        s = client.get(f"/api/v1/market-heat/summary?day={selected}").json()
+        assert s["breadth"]["status"] == "insufficient_sample"
+        assert s["breadth"]["coverage"] == 20.0
+        assert s["breadth"]["ma20_den"] == 2 and s["breadth"]["target_count"] == 10
+
+    # Review #3: Unrounded ratio thresholds (69.96% rounds to 70.0% but MUST stay insufficient_sample;
+    # 89.96% rounds to 90.0% but MUST stay low_coverage).
+    c6996 = classify_breadth_coverage(round(6996 * 100.0 / 10000, 1), 6996, 10000)
+    assert c6996["status"] == "insufficient_sample"
+    assert "69.96% < 70%" in c6996["note"]
+    c8996 = classify_breadth_coverage(round(8996 * 100.0 / 10000, 1), 8996, 10000)
+    assert c8996["status"] == "low_coverage"
+    assert "89.96%" in c8996["note"]
+
+    # Unified DuckDB path: 699 / 999 = 69.9699% (rounds to 70.0%) -> MUST stay insufficient_sample!
+    db_b = LocalDatabase(path=tmp_path / "boundary.duckdb", layout=DataLayout.from_root(tmp_path / "bd"))
+    db_b.initialize()
+    bdays = days[-20:]
+    with db_b.connect() as conn:
+        for idx, d in enumerate(bdays):
+            prev_d = bdays[idx - 1] if idx > 0 else date(2026, 11, 1)
+            conn.execute(
+                """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, TRUE, ?, ?, 'akshare:test', 'b-0')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master (security_id, exchange, symbol, name, list_date, status, source, source_batch_id)
+               VALUES (?, 'SSE', ?, ?, DATE '2020-01-01', 'active', 'test', 'b-0')""",
+            [(f"SSE.{600000 + i:06d}", f"{600000 + i:06d}", f"B{i}") for i in range(999)],
+        )
+        bar_rows = []
+        for i in range(699):
+            sid = f"SSE.{600000 + i:06d}"
+            for k, d in enumerate(bdays):
+                px = 10.0 + k * 0.1
+                bar_rows.append((sid, d, "qfq", px, px, px, px, 1000.0, 10000.0, "b-0", "published"))
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            bar_rows,
+        )
+    with db_b.connect(read_only=True) as conn:
+        _, b_res = compute_breadth_from_duckdb(
+            conn,
+            bdays[-1].isoformat(),
+            bdays[0].isoformat(),
+            bdays[-1].isoformat(),
+            calendar_days=[d.isoformat() for d in bdays],
+            calendar_verified=True,
+        )
+    assert b_res["ma20"]["coverage"] == 70.0
+    assert b_res["coverage_status"] == "insufficient_sample"
+    assert "69.97% < 70%" in b_res["coverage_note"]
+
+

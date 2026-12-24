@@ -1373,6 +1373,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 cur_state, skipped_covered = bf_store.reconcile_covered(
                     set(cov["covered_symbols"]),
                     uncovered_count=int(cov.get("uncovered_security_count") or 0),
+                    start_date=start_date,
+                    end_date=end_date,
+                    target_days=target_days,
+                    mode=mode,
                 )
                 if (
                     not retry_only
@@ -1537,6 +1541,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 state, extra_reconciled = bf_store.reconcile_covered(
                     set(after_cov.get("covered_symbols") or ()),
                     uncovered_count=int(after_cov.get("uncovered_security_count") or 0),
+                    start_date=start_date,
+                    end_date=end_date,
+                    target_days=target_days,
+                    mode=mode,
                 )
                 skipped_covered += extra_reconciled
             else:
@@ -1587,9 +1595,37 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
 
         # Plan confirmation only: save checkpoint without hitting network.
         if mode == "incremental" and not target_symbols:
+            cur_saved = bf_store.read()
+            same_checkpoint = (
+                bool(cur_saved.get("confirmed"))
+                and str(cur_saved.get("mode") or "incremental") == mode
+                and str(cur_saved.get("start_date") or "") == str(start_date)
+                and str(cur_saved.get("end_date") or "") == str(end_date)
+                and int(cur_saved.get("target_days") or 252) == int(target_days)
+            )
+            if not same_checkpoint:
+                return dict(
+                    status="complete",
+                    executed=False,
+                    queue_done=True,
+                    all_covered=True,
+                    uncovered_security_count=0,
+                    skipped_covered_count=0,
+                    checkpoint_preserved=True,
+                    message=(
+                        f"当前窗口（{start_date} ~ {end_date}）内全部 {cov['security_count']} 只在库证券均已覆盖 "
+                        f"{target_days} 个有效交易日，增量补齐无需执行；已保留其他窗口的历史断点（未清理其失败记录与重试次数）。"
+                    ),
+                    plan=plan,
+                    state=_apply_live_coverage_view(db, cur_saved),
+                )
             cur_state, reconciled_now = bf_store.reconcile_covered(
                 set(cov["covered_symbols"]),
                 uncovered_count=0,
+                start_date=start_date,
+                end_date=end_date,
+                target_days=target_days,
+                mode=mode,
             )
             ex_cnt = int(cur_state.get("exhausted_count") or 0)
             sk_cnt = int(cur_state.get("skipped_count") or 0)
@@ -1603,6 +1639,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                 all_covered=all_clean,
                 uncovered_security_count=0,
                 skipped_covered_count=reconciled_now,
+                checkpoint_preserved=False,
                 message=(
                     f"所有 {cov['security_count']} 只在库证券均已覆盖目标窗口（{start_date} ~ {end_date}）内 "
                     f"{target_days} 个有效交易日，增量补齐计划无需执行；如需强制全量重新同步，请选择「重新同步」。"

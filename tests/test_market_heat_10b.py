@@ -1522,4 +1522,169 @@ def test_round4_p2_reconcile_covered_clears_retry_counts_for_all_queues(tmp_path
     assert reread["all_covered"] is True
 
 
+def test_round5_cross_window_checkpoint_preserved_and_resume(tmp_path: Path) -> None:
+    """Round-5 P1: confirming a fully-covered different window MUST NOT clear old checkpoint."""
+    from fastapi.testclient import TestClient
+
+    from ai_quant_assistant.api.app import create_app
+
+    w1 = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11)]
+    w2 = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17), date(2026, 12, 18)]
+    all_days = w1 + w2
+
+    s = _settings(tmp_path / "r5_xwin")
+    app = create_app(settings=s)
+    db = app.state.database
+    db.initialize()
+    with db.connect() as conn:
+        conn.executemany(
+            """INSERT INTO trading_calendar
+               (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+               VALUES ('SSE', ?, TRUE, ?, ?, 'test', 'c0')""",
+            [(d, all_days[i - 1] if i > 0 else None, i + 1) for i, d in enumerate(all_days)],
+        )
+        conn.executemany(
+            """INSERT INTO security_master
+               (security_id, symbol, name, exchange, status, list_date, source, source_batch_id, updated_at)
+               VALUES (?, ?, ?, 'SSE', 'active', '2020-01-01', 'test', 'b0', CURRENT_TIMESTAMP)""",
+            [("SEC.600001", "600001", "股A"), ("SEC.600002", "600002", "股B")],
+        )
+        conn.execute(
+            """INSERT INTO sync_batch (batch_id, dataset, status, started_at, ended_at)
+               VALUES ('r5-b1', 'daily_bar', 'published', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"""
+        )
+        # Window 1: 600001 full (5d), 600002 missing w1[0] (4d -> uncovered).
+        # Window 2: BOTH 600001 and 600002 full (5d -> 0 uncovered!).
+        bars = (
+            [("SEC.600001", d, "qfq", 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, "r5-b1", "published") for d in all_days]
+            + [("SEC.600002", d, "qfq", 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, "r5-b1", "published") for d in w1[1:] + w2]
+        )
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            bars,
+        )
+
+    attempt = {"n": 0}
+    retried_chunks: list[list[str]] = []
+
+    def _exec(chunk, sd, ed):
+        attempt["n"] += 1
+        retried_chunks.append(list(chunk))
+        if attempt["n"] == 1:
+            return {"rows_written": 0, "failed": {"600002": "upstream 502"}, "skipped": {}}
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO daily_bar
+                   (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+                   VALUES ('SEC.600002', ?, 'qfq', 10.0, 10.5, 9.8, 10.2, 1000.0, 10200.0, 'r5-b1', 'published')""",
+                [w1[0]],
+            )
+        return {"rows_written": 1, "failed": {}, "skipped": {}}
+
+    app.state.breadth_backfill_executor = _exec
+    store_dir = s.cache_dir / "market-archive-v1"
+    w1_req = {
+        "confirm": True,
+        "batch_size": 10,
+        "start_date": w1[0].isoformat(),
+        "end_date": w1[-1].isoformat(),
+        "target_days": 5,
+        "mode": "incremental",
+    }
+    w2_req = {
+        "confirm": True,
+        "batch_size": 10,
+        "start_date": w2[0].isoformat(),
+        "end_date": w2[-1].isoformat(),
+        "target_days": 5,
+        "mode": "incremental",
+    }
+
+    with TestClient(app) as client:
+        # 1. Confirm Window 1 and fail 600002 once -> partial checkpoint with retry_counts={"600002": 1}.
+        assert client.post("/api/v1/market-heat/breadth/backfill", json=w1_req).status_code == 200
+        r1 = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**w1_req, "execute": True, "allow_network": True},
+        ).json()
+        assert r1["status"] == "partial"
+        assert r1["state"]["failed_symbols"] == ["600002"]
+        assert r1["state"]["symbol_retry_counts"] == {"600002": 1}
+
+        # 2. Confirm Window 2 (fully covered!) -> MUST preserve Window 1's checkpoint intact!
+        r_w2 = client.post("/api/v1/market-heat/breadth/backfill", json=w2_req).json()
+        assert r_w2["executed"] is False
+        assert r_w2["checkpoint_preserved"] is True
+        assert r_w2["skipped_covered_count"] == 0
+        kept = HeatBackfillStore(store_dir).read()
+        assert kept["start_date"] == w1[0].isoformat()
+        assert kept["end_date"] == w1[-1].isoformat()
+        assert kept["failed_symbols"] == ["600002"]
+        assert kept["symbol_retry_counts"] == {"600002": 1}
+        assert kept["status"] == "partial"
+
+        # Direct storage call with mismatched window/target_days/mode MUST also be a no-op!
+        noop_st, noop_n = HeatBackfillStore(store_dir).reconcile_covered(
+            {"600001", "600002"},
+            uncovered_count=0,
+            start_date=w2[0].isoformat(),
+            end_date=w2[-1].isoformat(),
+            target_days=5,
+            mode="incremental",
+        )
+        assert noop_n == 0
+        assert noop_st["failed_symbols"] == ["600002"]
+        assert noop_st["symbol_retry_counts"] == {"600002": 1}
+
+        # 3. Return to Window 1 and retry -> resumes cleanly and clears symbol_retry_counts!
+        r_resumed = client.post(
+            "/api/v1/market-heat/breadth/backfill",
+            json={**w1_req, "execute": True, "allow_network": True, "retry_only": True},
+        ).json()
+        assert retried_chunks == [["600002"], ["600002"]]
+        assert r_resumed["status"] == "complete"
+        assert r_resumed["all_covered"] is True
+        assert r_resumed["state"]["failed_count"] == 0
+        assert r_resumed["state"]["symbol_retry_counts"] == {}
+        final_disk = HeatBackfillStore(store_dir).read()
+        assert final_disk["status"] == "complete"
+        assert final_disk["all_covered"] is True
+        assert final_disk["symbol_retry_counts"] == {}
+
+
+def test_round5_normal_retry_success_clears_symbol_retry_counts(tmp_path: Path) -> None:
+    """Normal retry success inside run_next_batch MUST clear symbol_retry_counts."""
+    bf = HeatBackfillStore(tmp_path / "r5_retry_clear")
+    bf.confirm_plan(
+        symbols=["600001", "600002"],
+        start_date="2026-12-07",
+        end_date="2026-12-11",
+        batch_size=10,
+        target_days=5,
+        mode="incremental",
+        max_symbol_retries=3,
+    )
+    st1 = bf.run_next_batch(
+        executor=lambda c, sd, ed: {"rows_written": 5, "failed": {"600001": "upstream 502"}},
+        max_batches=1,
+    )
+    assert st1["status"] == "partial"
+    assert st1["failed_symbols"] == ["600001"]
+    assert st1["symbol_retry_counts"] == {"600001": 1}
+
+    st2 = bf.run_next_batch(
+        executor=lambda c, sd, ed: {"rows_written": 5, "failed": {}},
+        max_batches=1,
+        retry_only=True,
+    )
+    assert st2["status"] == "complete"
+    assert st2["completed_count"] == 2
+    assert st2["failed_count"] == 0
+    assert st2["symbol_retry_counts"] == {}
+    assert HeatBackfillStore(tmp_path / "r5_retry_clear").read()["symbol_retry_counts"] == {}
+
+
+
 

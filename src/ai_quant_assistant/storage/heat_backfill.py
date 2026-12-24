@@ -688,6 +688,7 @@ class HeatBackfillStore:
                     for sym in succeeded:
                         failed.pop(sym, None)
                         failed_cls.pop(sym, None)
+                        retry_counts.pop(sym, None)
                         exhausted.pop(sym, None)
                         skipped.pop(sym, None)
                         for pk in [
@@ -919,14 +920,19 @@ class HeatBackfillStore:
         covered_symbols: set[str],
         *,
         uncovered_count: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        target_days: int | None = None,
+        mode: str | None = None,
     ) -> tuple[dict[str, Any], int]:
         """Reconcile an incremental checkpoint against fresh DB coverage before/after execution.
 
         Moves symbols already covered in the target window out of `pending_symbols`,
         `failed_symbols`, `exhausted_symbols`, and `skipped_symbols` (along with their
         `failed_partitions`, `failed_classifications`, and `symbol_retry_counts`) into
-        `completed_symbols`. Persists `uncovered_security_count` when provided and leaves
-        `resync` plans untouched. Returns `(public_state, reconciled_count)`.
+        `completed_symbols`. Refuses to mutate a checkpoint whose `start_date`, `end_date`,
+        `target_days`, or `mode` does not match the caller's window. Leaves `resync` plans
+        untouched. Returns `(public_state, reconciled_count)`.
         """
         self.root.mkdir(parents=True, exist_ok=True)
         lock = InterProcessFileLock(
@@ -934,10 +940,16 @@ class HeatBackfillStore:
         )
         with lock.hold(timeout_seconds=0):
             state = self._read_unlocked()
-            if (
-                not state.get("confirmed")
-                or str(state.get("mode") or "incremental") != "incremental"
-            ):
+            saved_mode = str(state.get("mode") or "incremental")
+            if not state.get("confirmed") or saved_mode != "incremental":
+                return self._public_view(state), 0
+            if mode is not None and str(mode) != saved_mode:
+                return self._public_view(state), 0
+            if start_date is not None and str(state.get("start_date") or "") != str(start_date):
+                return self._public_view(state), 0
+            if end_date is not None and str(state.get("end_date") or "") != str(end_date):
+                return self._public_view(state), 0
+            if target_days is not None and int(state.get("target_days") or 252) != int(target_days):
                 return self._public_view(state), 0
             covered = {str(s).strip() for s in covered_symbols if str(s).strip()}
             pending = list(state.get("pending_symbols") or [])

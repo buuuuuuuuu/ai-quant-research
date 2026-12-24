@@ -477,6 +477,7 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     "name",
                     "change",
                     "trade_status",
+                    "in_universe",
                     "limit_status",
                     "pool_memberships",
                     "conflict_flags",
@@ -497,7 +498,10 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
             conflicts = {}
             for r in rows:
                 c = r["code"]
-                if r.get("change") is not None or r.get("trade_status") == "suspended":
+                # Distinguish real market quotes from pool-only supplementary records.
+                if r.get("in_universe") is not False and (
+                    r.get("change") is not None or r.get("trade_status") == "suspended"
+                ):
                     stocks[c] = dict(
                         name=r.get("name") or c,
                         change=r.get("change"),
@@ -530,14 +534,16 @@ def heat_research_router(store, templates, version, actor, demo_bundle):
                     zb[c] = dict(fbt=r.get("fbt"), open_count=r.get("open_count"))
                 if ls == "limit_down" or "down" in raw_pools:
                     down.add(c)
+            from ai_quant_assistant.research.heat_quality import resolve_missing_codes
+
             meta = store.archive.read_meta(day, "close", arch_path) or {}
-            req_missing = set(meta.get("required_missing") or ())
+            miss_codes = resolve_missing_codes(meta) if meta else set()
             return dict(
                 stocks=stocks,
-                up=None if "涨停池" in req_missing else up,
+                up=None if "zt_pool" in miss_codes else up,
                 up_meta=up_meta,
-                zb=None if "炸板池" in req_missing else zb,
-                down=None if "跌停池" in req_missing else down,
+                zb=None if "zb_pool" in miss_codes else zb,
+                down=None if "dt_pool" in miss_codes else down,
                 conflicts=conflicts,
             )
 

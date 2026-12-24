@@ -274,3 +274,110 @@ def test_yzt_carryover_anomaly_comparable_vs_raw():
     assert "prev_lbc_stalled_2_to_2" in ev["flags"]
     assert "32 家" in y["discrepancy_note"] and "31 家" in y["discrepancy_note"]
 
+    # Review #1: Even if anomalous stock appears in today's up_t with lbc = p_lbc + 1,
+    # it MUST NOT count as promoted success, raw denominator stays preserved, and rate pauses!
+    today_with_anom_up = {
+        **today,
+        "up": {anom: 3},
+        "up_meta": {anom: dict(lbc=3, fbt="09:35:00", lbt="09:35:00", zbc=0)},
+    }
+    res_paused = compute_relay(
+        "2026-12-23", "2026-12-22", today_with_anom_up, prev, prev_prev=prev_prev
+    )
+    p23 = res_paused["promotions"]["two_to_three"]
+    assert p23["denominator"] == 1
+    assert p23["numerator"] == 0
+    assert p23["rate"] is None
+    assert p23["conflicts"] == 1
+    assert "异常结转" in p23["reason"]
+    anom_fate = next(f for f in res_paused["fates"] if f["code"] == anom)
+    assert anom_fate["fate"] == "结转异常" and anom_fate["conflict"] is True
+    assert "absent_in_prev_quotes" in anom_fate["conflict_flags"]
+
+
+def test_relay_archive_roundtrip_uses_in_universe(tmp_path):
+    """Review #2: Full archive write -> read -> relay chain distinguishes real quotes via in_universe."""
+    from datetime import date
+
+    from ai_quant_assistant.storage.database import LocalDatabase
+    from ai_quant_assistant.storage.heat_archive import HeatArchiveStore
+    from ai_quant_assistant.storage.layout import DataLayout
+
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        for idx, d in enumerate((date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23))):
+            prev_d = date(2026, 12, 20 + idx) if idx > 0 else date(2026, 12, 18)
+            conn.execute(
+                """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, TRUE, ?, ?, 'akshare:test', 'b-0')""",
+                [d, prev_d, idx + 1],
+            )
+
+    arch = HeatArchiveStore(settings.cache_dir)
+    # T-2: normal quote & lbc=2
+    arch.save_close(
+        dict(
+            date="2026-12-21",
+            source="test",
+            benchmark=0.0,
+            stocks={
+                "000001": dict(name="正常", price=10.0, change=10.0, amount=1e7, trade_status="trading"),
+                "999001": dict(name="异常", price=10.0, change=10.0, amount=1e7, trade_status="trading"),
+            },
+            up={"999001": 2},
+            up_meta={"999001": dict(lbc=2, fbt="10:16:50", lbt="10:16:50", zbc=0)},
+            zb={},
+            down={},
+            yesterday_zt={},
+        )
+    )
+    # T-1: 999001 is ABSENT from stocks (in_universe=False in archive!) yet carries change=10.0 in up_meta!
+    arch.save_close(
+        dict(
+            date="2026-12-22",
+            source="test",
+            benchmark=0.0,
+            stocks={
+                "000001": dict(name="正常", price=11.0, change=10.0, amount=1e7, trade_status="trading"),
+            },
+            up={"000001": 1, "999001": 2},
+            up_meta={
+                "000001": dict(lbc=1, fbt="09:40:00", lbt="09:40:00", zbc=0),
+                "999001": dict(lbc=2, fbt="00:00:00", lbt="00:00:00", zbc=0, change=10.0, price=10.0),
+            },
+            zb={},
+            down={},
+            yesterday_zt={},
+        )
+    )
+    # T: 999001 reappears in stocks and up_t with lbc=3 -> must NOT count as promoted!
+    arch.save_close(
+        dict(
+            date="2026-12-23",
+            source="test",
+            benchmark=0.0,
+            stocks={
+                "000001": dict(name="正常", price=12.1, change=10.0, amount=1e7, trade_status="trading"),
+                "999001": dict(name="异常", price=9.0, change=-9.98, amount=1e7, trade_status="trading"),
+            },
+            up={"000001": 2, "999001": 3},
+            up_meta={
+                "000001": dict(lbc=2, fbt="09:35:00", lbt="09:35:00", zbc=0),
+                "999001": dict(lbc=3, fbt="09:31:00", lbt="09:31:00", zbc=0),
+            },
+            zb={},
+            down={},
+            yesterday_zt={},
+        )
+    )
+    with TestClient(create_app(settings)) as client:
+        data = client.get("/api/v1/market-heat/relay?day=2026-12-23").json()
+    assert data["promotions"]["one_to_two"]["rate"] == 100.0
+    p23 = data["promotions"]["two_to_three"]
+    assert p23["denominator"] == 1 and p23["numerator"] == 0 and p23["rate"] is None
+    assert p23["conflicts"] == 1
+    assert any(a["code"] == "999001" and "absent_in_prev_quotes" in a["flags"] for a in data["anomaly_evidence"])
+
+

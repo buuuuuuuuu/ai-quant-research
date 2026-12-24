@@ -1612,3 +1612,55 @@ def test_breadth_coverage_thresholds_and_lagging_benchmark(tmp_path):
         assert s["breadth"]["coverage"] == 20.0
         assert s["breadth"]["ma20_den"] == 2 and s["breadth"]["target_count"] == 10
 
+    # Review #3: Unrounded ratio thresholds (69.96% rounds to 70.0% but MUST stay insufficient_sample;
+    # 89.96% rounds to 90.0% but MUST stay low_coverage).
+    c6996 = classify_breadth_coverage(round(6996 * 100.0 / 10000, 1), 6996, 10000)
+    assert c6996["status"] == "insufficient_sample"
+    assert "69.96% < 70%" in c6996["note"]
+    c8996 = classify_breadth_coverage(round(8996 * 100.0 / 10000, 1), 8996, 10000)
+    assert c8996["status"] == "low_coverage"
+    assert "89.96%" in c8996["note"]
+
+    # Unified DuckDB path: 699 / 999 = 69.9699% (rounds to 70.0%) -> MUST stay insufficient_sample!
+    db_b = LocalDatabase(path=tmp_path / "boundary.duckdb", layout=DataLayout.from_root(tmp_path / "bd"))
+    db_b.initialize()
+    bdays = days[-20:]
+    with db_b.connect() as conn:
+        for idx, d in enumerate(bdays):
+            prev_d = bdays[idx - 1] if idx > 0 else date(2026, 11, 1)
+            conn.execute(
+                """INSERT INTO trading_calendar (exchange, trade_date, is_open, previous_open_date, session_no, source, source_batch_id)
+                   VALUES ('SSE', ?, TRUE, ?, ?, 'akshare:test', 'b-0')""",
+                [d, prev_d, idx + 1],
+            )
+        conn.executemany(
+            """INSERT INTO security_master (security_id, exchange, symbol, name, list_date, status, source, source_batch_id)
+               VALUES (?, 'SSE', ?, ?, DATE '2020-01-01', 'active', 'test', 'b-0')""",
+            [(f"SSE.{600000 + i:06d}", f"{600000 + i:06d}", f"B{i}") for i in range(999)],
+        )
+        bar_rows = []
+        for i in range(699):
+            sid = f"SSE.{600000 + i:06d}"
+            for k, d in enumerate(bdays):
+                px = 10.0 + k * 0.1
+                bar_rows.append((sid, d, "qfq", px, px, px, px, 1000.0, 10000.0, "b-0", "published"))
+        conn.executemany(
+            """INSERT INTO daily_bar
+               (security_id, trade_date, adjustment, open, high, low, close, volume, amount, source_batch_id, quality_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            bar_rows,
+        )
+    with db_b.connect(read_only=True) as conn:
+        _, b_res = compute_breadth_from_duckdb(
+            conn,
+            bdays[-1].isoformat(),
+            bdays[0].isoformat(),
+            bdays[-1].isoformat(),
+            calendar_days=[d.isoformat() for d in bdays],
+            calendar_verified=True,
+        )
+    assert b_res["ma20"]["coverage"] == 70.0
+    assert b_res["coverage_status"] == "insufficient_sample"
+    assert "69.97% < 70%" in b_res["coverage_note"]
+
+

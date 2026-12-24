@@ -628,3 +628,56 @@ def test_daily_schedule_reports_partial_when_heat_archive_fails(tmp_path: Path) 
     assert res_partial["status"] == "partial"
     assert "炸板池" in res_partial["error"]
 
+    # Review #4: Single-target partial run MUST aggregate overall_status='partial' and audit outcome='warning'!
+    audits = OperationAuditRepository(db)
+    svc_run = DailySyncScheduleService(
+        database=db,
+        tasks=OperationTaskRepository(db),
+        audit=audits,
+        heat_store=_FakeHeatStore("failed", "archive io error"),
+    )
+    svc_run.update(
+        enabled=True,
+        run_time="15:30",
+        cadence="every_day",
+        targets=["market_heat"],
+        confirm=True,
+        expected_revision=0,
+    )
+    task, _ = svc_run.request_manual_run(confirm=True, actor="admin")
+    final_task = svc_run.run(task["task_id"])
+    assert final_task["result"]["status"] == "partial"
+    assert final_task["result"]["partial_targets"] == ["market_heat"]
+    assert svc_run.get()["last_status"] == "partial"
+    comp_audits = [
+        a for a in audits.list(limit=20) if a["action"] == "daily_schedule_completed"
+    ]
+    assert comp_audits and comp_audits[0]["outcome"] == "warning"
+
+
+def test_monitoring_quality_reports_exact_failed_partition_total_beyond_limit_50(tmp_path: Path) -> None:
+    """Review #5: quality() returns true failed_partition_total and truncation flag alongside LIMIT 50 list."""
+    from test_web_workbench import _settings
+
+    from ai_quant_assistant.storage.monitoring import OperationAlertRepository, PlatformMonitor
+
+    settings = _settings(tmp_path)
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    with db.connect() as conn:
+        for i in range(55):
+            conn.execute(
+                """INSERT INTO sync_partition
+                   (batch_id, partition_key, security_id, adjustment, start_date, end_date, status, attempts, row_count, error)
+                   VALUES ('b-1', ?, 'SSE.600000', 'qfq', DATE '2020-01-01', DATE '2020-12-31', 'failed', 1, 0, 'err')""",
+                [f"p-{i}"],
+            )
+    q = PlatformMonitor(
+        db, settings, OperationAlertRepository(db), OperationAuditRepository(db)
+    ).quality()
+    assert q["failed_partition_total"] == 55
+    assert len(q["failed_partitions"]) == 50
+    assert q["failed_partitions_truncated"] is True
+    assert q["failed_partition_counts"]["daily_bar"] == 55
+
+

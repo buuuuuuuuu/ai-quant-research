@@ -25,37 +25,48 @@ def classify_breadth_coverage(
     denominator: int | None = None,
     target_count: int | None = None,
 ) -> dict:
-    """Classify sample coverage for breadth indicators.
+    """Classify sample coverage for breadth indicators using unrounded ratio.
 
     - `< 70%` (or 0 valid samples): `insufficient_sample` ("样本不足")
     - `70% <= coverage < 90%`: `low_coverage` ("覆盖不足")
     - `>= 90%`: `ok` ("覆盖充足")
     """
-    if coverage is None or (denominator is not None and denominator <= 0):
+    if denominator is not None and target_count is not None:
+        if target_count <= 0 or denominator <= 0:
+            return dict(
+                status="unavailable",
+                label="样本不足",
+                sufficient=False,
+                note="有效样本为 0，暂不可代表全市场广度。",
+            )
+        actual = denominator * 100.0 / target_count
+        scope = f"（有效 {denominator}/{target_count} 只）"
+    elif coverage is None or (denominator is not None and denominator <= 0):
         return dict(
             status="unavailable",
             label="样本不足",
             sufficient=False,
             note="有效样本为 0，暂不可代表全市场广度。",
         )
-    scope = (
-        f"（有效 {denominator}/{target_count} 只）"
-        if denominator is not None and target_count is not None
-        else ""
-    )
-    if coverage < BREADTH_COVERAGE_MIN:
+    else:
+        actual = float(coverage)
+        scope = ""
+    disp = coverage if coverage is not None else round(actual, 1)
+    if actual < BREADTH_COVERAGE_MIN:
+        disp_str = f"{actual:.2f}%" if round(actual, 1) >= BREADTH_COVERAGE_MIN else f"{disp:.1f}%"
         return dict(
             status="insufficient_sample",
             label="样本不足",
             sufficient=False,
-            note=f"覆盖率 {coverage:.1f}% < 70%{scope}，样本不足，不可代表全市场广度。",
+            note=f"覆盖率 {disp_str} < 70%{scope}，样本不足，不可代表全市场广度。",
         )
-    if coverage < BREADTH_COVERAGE_LOW:
+    if actual < BREADTH_COVERAGE_LOW:
+        disp_str = f"{actual:.2f}%" if round(actual, 1) >= BREADTH_COVERAGE_LOW else f"{disp:.1f}%"
         return dict(
             status="low_coverage",
             label="覆盖不足",
             sufficient=True,
-            note=f"覆盖率 {coverage:.1f}%（70%–90%）{scope}，覆盖不足，请结合分母谨慎参考。",
+            note=f"覆盖率 {disp_str}（70%–90%）{scope}，覆盖不足，请结合分母谨慎参考。",
         )
     return dict(
         status="ok",

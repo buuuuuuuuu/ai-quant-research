@@ -43,7 +43,7 @@
 | `sync_partition` | `published=5,898`，`failed=40` | **历史遗留**（`2026-10-13` ~ `2026-12-04`） | 精确对应上述 **6 个** 早期 `qfq` 分区，与 40 条 blocking DQ 完全重合。 |
 | `research_sync_partition` | `published=5,249`，`planned=118`，`failed=98` | **历史遗留**（`2026-09-01` ~ `2026-10-21`） | 全部为 `announcement` 旧版 `report_year` 重复列错误，近期未再新增。 |
 
-> 说明：生产库核查时未发现 `sync_partition` 中恰好 50 条失败记录，实际分布为 `sync_partition=40`、`financial_sync_partition` 累计 `89`（近期活跃 `2`）、`research_sync_partition=98`。
+> **「50 个失败同步分区」根因已确认并修复**：`storage/monitoring.py` 的 `quality()` 将三张分区表（`sync_partition=40` + `research_sync_partition=98` + `financial_sync_partition=89` = **累计 `227` 条**）`UNION ALL` 后执行 `ORDER BY 5 DESC LIMIT 50`，而 `web/static/workbench.js` 直接用 `failedPartitions.length` 展示为「`50` 个分区需要处理」。现已补充精确总数 `failed_partition_total`、分表计数 `failed_partition_counts` 与截断标记 `failed_partitions_truncated`，前端改为展示「累计 227 条失败记录（仅展示最近 50 条）」。
 
 ---
 

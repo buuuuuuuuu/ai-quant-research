@@ -451,8 +451,15 @@ async function loadOperations() {
     $("#alert-status-list").innerHTML = alerts.length ? alerts.slice(0, 5).map((item) => operationRow(`${item.severity === "critical" ? "严重" : "提醒"} · ${item.title}`, item.message, item.severity === "critical")).join("") : '<p class="empty-state">当前没有运行告警。</p>';
     const checks = quality.checks || [];
     const failedPartitions = quality.failed_partitions || [];
+    const failedTotal = quality.failed_partition_total != null ? Number(quality.failed_partition_total) : failedPartitions.length;
+    const failedTruncated = Boolean(quality.failed_partitions_truncated || failedTotal > failedPartitions.length);
     const checkRows = checks.map((item) => operationRow(`${item.severity === "blocking" ? "阻断规则" : "提醒规则"} · ${formatNumber(item.total)} 项`, item.failed ? `${formatNumber(item.failed)} 项未通过` : "全部通过", Boolean(item.failed)));
-    if (failedPartitions.length) checkRows.push(operationRow("失败同步分区", `${formatNumber(failedPartitions.length)} 个分区需要处理`, true));
+    if (failedTotal > 0) {
+      const detail = failedTruncated
+        ? `累计 ${formatNumber(failedTotal)} 条失败记录（仅展示最近 ${formatNumber(failedPartitions.length)} 条）`
+        : `${formatNumber(failedTotal)} 个分区需要处理`;
+      checkRows.push(operationRow("失败同步分区", detail, true));
+    }
     checkRows.push(operationRow("已监控股票", `${formatNumber((quality.securities || []).length)} 只`));
     $("#quality-status-list").innerHTML = checkRows.join("");
     $("#audit-status-list").innerHTML = audits.length ? audits.slice(0, 5).map((item) => operationRow(auditActionLabels[item.action] || item.action, `${item.actor} · ${operationTime(item.created_at)}`, item.outcome === "failure")).join("") : '<p class="empty-state">还没有运维审计记录。</p>';

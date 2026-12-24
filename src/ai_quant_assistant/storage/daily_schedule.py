@@ -805,9 +805,16 @@ class DailySyncScheduleService:
             succeeded = [
                 code for code, item in stage_results.items() if item["status"] == "succeeded"
             ]
+            partial = [
+                code for code, item in stage_results.items() if item["status"] == "partial"
+            ]
             failed = [code for code, item in stage_results.items() if item["status"] != "succeeded"]
             overall_status = (
-                "succeeded" if not failed else "partial" if succeeded else "failed"
+                "succeeded"
+                if not failed
+                else "partial"
+                if (partial or succeeded)
+                else "failed"
             )
             result = {
                 "dataset": self.dataset,
@@ -818,6 +825,7 @@ class DailySyncScheduleService:
                 "targets": ordered_targets,
                 "stages": stage_results,
                 "succeeded_targets": succeeded,
+                "partial_targets": partial,
                 "failed_targets": failed,
             }
             if not failed:
@@ -832,11 +840,13 @@ class DailySyncScheduleService:
                     f"{stage_results[code]['label']}：{stage_results[code].get('error') or stage_results[code]['message']}"
                     for code in failed
                 )[:2000]
-                message = (
-                    f"每日定时更新部分完成（{len(succeeded)}/{total} 项成功），已成功数据予以保留"
-                    if succeeded
-                    else "每日定时更新失败，请查看各项错误信息"
-                )
+                if overall_status == "partial":
+                    if partial:
+                        message = f"每日定时更新部分完成（{len(succeeded)}/{total} 项完全成功，{len(partial)} 项部分完成），已成功数据予以保留"
+                    else:
+                        message = f"每日定时更新部分完成（{len(succeeded)}/{total} 项成功），已成功数据予以保留"
+                else:
+                    message = "每日定时更新失败，请查看各项错误信息"
                 self.tasks.fail(
                     task_id,
                     owner_id=owner_id,
@@ -851,7 +861,7 @@ class DailySyncScheduleService:
                 self._record_completion_audit(
                     task_id,
                     actor,
-                    "warning" if succeeded else "failure",
+                    "warning" if overall_status == "partial" else "failure",
                     {**result, "error": error_summary},
                 )
         except Exception as exc:  # noqa: BLE001

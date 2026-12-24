@@ -243,7 +243,7 @@ def compute_relay(
             meta = up_meta_t.get(code) or {}
             stock = stocks_t.get(code) or {}
             p_lbc = up_p.get(code) if up_p is not None else None
-            if code in conflicts_t or code in conflicts_p:
+            if code in conflicts_t or code in conflicts_p or code in yzt_anomalies:
                 tag = "口径冲突"
             elif up_p is not None:
                 tag = (
@@ -328,10 +328,12 @@ def compute_relay(
             in_zb = zb_t is not None and code in zb_t
             in_dt = down_t is not None and code in down_t
             c_flags = list(conflicts_t.get(code) or []) + list(conflicts_p.get(code) or [])
-            conflict = bool(c_flags)
+            a_flags = list(yzt_anomalies.get(code) or [])
+            all_flags = sorted(set(c_flags + a_flags))
+            conflict = bool(all_flags)
             if conflict:
                 conflict_set[b].add(code)
-                fate = "口径冲突"
+                fate = "口径冲突" if c_flags else "结转异常"
                 fate_counts["conflict"] += 1
             elif t_lbc is not None:
                 if t_lbc == p_lbc + 1 and not in_zb and not in_dt:
@@ -344,13 +346,13 @@ def compute_relay(
                     fate = "口径冲突"
                     fate_counts["conflict"] += 1
                     if t_lbc != p_lbc + 1:
-                        c_flags.append(f"lbc_{p_lbc}_to_{t_lbc}")
+                        all_flags = sorted(set(all_flags + [f"lbc_{p_lbc}_to_{t_lbc}"]))
             elif in_zb and in_dt:
                 conflict = True
                 conflict_set[b].add(code)
                 fate = "口径冲突"
                 fate_counts["conflict"] += 1
-                c_flags.append("zb_and_down")
+                all_flags = sorted(set(all_flags + ["zb_and_down"]))
             elif in_zb:
                 fate = "炸板未封"
                 fate_counts["broken"] += 1
@@ -383,7 +385,7 @@ def compute_relay(
                     change=(stock or {}).get("change"),
                     fate=fate,
                     conflict=conflict,
-                    conflict_flags=sorted(set(c_flags)) if c_flags else [],
+                    conflict_flags=all_flags,
                 )
             )
         for k in promotion_keys:
@@ -405,7 +407,7 @@ def compute_relay(
                     numerator=num,
                     denominator=den,
                     rate=None,
-                    reason=f"存在 {conflicts} 只跨池或连板口径冲突，暂停输出确定比例",
+                    reason=f"存在 {conflicts} 只跨池、连板口径冲突或异常结转样本，暂停输出确定比例",
                     conflicts=conflicts,
                 )
             else:

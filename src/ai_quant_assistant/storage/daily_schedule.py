@@ -760,23 +760,109 @@ class DailySyncScheduleService:
                         "timely": False,
                         "note": f"未找到 {resolved_symbol} 已发布行情记录。",
                     }
-                expected_days = (as_of - latest).days
-                if expected_days <= 0:
+                if latest >= as_of:
                     lag_days: int | None = 0
-                    missing_cal_days = 0
+                    coverage_note = f"沪深300基准已同步至 {latest.isoformat()}。"
                 else:
-                    cal_row = connection.execute(
+                    cal_rows = connection.execute(
                         """
-                        SELECT COUNT(*) FILTER (WHERE is_open), COUNT(DISTINCT trade_date)
+                        SELECT trade_date, previous_open_date, next_open_date, session_no
                         FROM trading_calendar
-                        WHERE exchange = 'SSE' AND trade_date > ? AND trade_date <= ?
+                        WHERE exchange = 'SSE' AND is_open = TRUE
+                          AND trade_date >= ? AND trade_date <= ?
+                        ORDER BY trade_date
                         """,
                         [latest, as_of],
-                    ).fetchone()
-                    open_lag = int(cal_row[0]) if cal_row else 0
-                    cal_days = int(cal_row[1]) if cal_row else 0
-                    missing_cal_days = max(0, expected_days - cal_days)
-                    lag_days = open_lag if missing_cal_days == 0 else None
+                    ).fetchall()
+                    if not cal_rows or cal_rows[0][0] != latest:
+                        lag_days = None
+                        coverage_note = (
+                            f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                            f"但上交所交易日历缺少 {latest.isoformat()} 开市锚点记录，无法判断连续性与滞后天数。"
+                        )
+                    else:
+                        contiguous = True
+                        for idx in range(1, len(cal_rows)):
+                            prev_tdate, _, prev_next, prev_sess = cal_rows[idx - 1]
+                            tdate, prev_open, _, sess_no = cal_rows[idx]
+                            prev_ok = prev_open is not None and prev_open == prev_tdate
+                            next_ok = prev_next is not None and prev_next == tdate
+                            sess_ok = (
+                                sess_no is not None
+                                and prev_sess is not None
+                                and sess_no == prev_sess + 1
+                            )
+                            if not (prev_ok or next_ok or sess_ok):
+                                contiguous = False
+                                break
+                            if prev_open is not None and prev_open != prev_tdate:
+                                contiguous = False
+                                break
+                            if prev_next is not None and prev_next != tdate:
+                                contiguous = False
+                                break
+                            if (
+                                sess_no is not None
+                                and prev_sess is not None
+                                and sess_no != prev_sess + 1
+                            ):
+                                contiguous = False
+                                break
+                        if not contiguous:
+                            lag_days = None
+                            coverage_note = (
+                                f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                f"但上交所交易日历在 [{latest.isoformat()}, {as_of.isoformat()}] 区间存在"
+                                "链条断裂或中间缺失，无法判断滞后天数。"
+                            )
+                        else:
+                            last_tdate, _, last_next, _ = cal_rows[-1]
+                            open_lag = len(cal_rows) - 1
+                            if last_tdate == as_of:
+                                lag_days = open_lag
+                                coverage_note = (
+                                    f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                )
+                            elif last_next is not None and last_next > as_of:
+                                lag_days = open_lag
+                                coverage_note = (
+                                    f"沪深300基准已同步至 {latest.isoformat()}"
+                                    f"（截至 {as_of.isoformat()} 区间内均为休市日，下一开市日 {last_next.isoformat()}）。"
+                                    if open_lag == 0
+                                    else f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                )
+                            elif last_next is not None and last_next <= as_of:
+                                lag_days = None
+                                coverage_note = (
+                                    f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                    f"但上交所交易日历缺少 {last_next.isoformat()} 记录（中间缺失），无法判断滞后天数。"
+                                )
+                            else:
+                                closed_count = int(
+                                    connection.execute(
+                                        """
+                                        SELECT COUNT(DISTINCT trade_date) FROM trading_calendar
+                                        WHERE exchange = 'SSE' AND is_open = FALSE
+                                          AND trade_date > ? AND trade_date <= ?
+                                        """,
+                                        [last_tdate, as_of],
+                                    ).fetchone()[0]
+                                )
+                                if closed_count == (as_of - last_tdate).days:
+                                    lag_days = open_lag
+                                    coverage_note = (
+                                        f"沪深300基准已同步至 {latest.isoformat()}"
+                                        f"（截至 {as_of.isoformat()} 区间内均为休市日）。"
+                                        if open_lag == 0
+                                        else f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                    )
+                                else:
+                                    lag_days = None
+                                    coverage_note = (
+                                        f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                        f"但上交所交易日历末端仅覆盖至 {last_tdate.isoformat()}（覆盖不足），"
+                                        f"无法判断 {as_of.isoformat()} 是否为休市日或缺失交易日。"
+                                    )
         except Exception as exc:  # noqa: BLE001
             return {
                 "symbol": resolved_symbol,
@@ -786,30 +872,14 @@ class DailySyncScheduleService:
                 "timely": False,
                 "note": f"核查沪深300基准失败：{exc}",
             }
-        if lag_days is None:
-            timely = False
-            note = (
-                f"沪深300基准最新已发布至 {latest.isoformat()}，"
-                f"但上交所交易日历在 ({latest.isoformat()}, {as_of.isoformat()}] 区间缺少 "
-                f"{missing_cal_days} 个自然日记录（存在中间缺失或末端覆盖不足），无法区分休市与缺失。"
-            )
-        elif lag_days == 0:
-            timely = True
-            note = (
-                f"沪深300基准已同步至 {latest.isoformat()}。"
-                if latest >= as_of
-                else f"沪深300基准已同步至 {latest.isoformat()}（截至 {as_of.isoformat()} 区间内均为休市日）。"
-            )
-        else:
-            timely = False
-            note = f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个上交所交易日）。"
+        timely = lag_days == 0
         return {
             "symbol": resolved_symbol,
             "as_of": as_of.isoformat(),
             "latest_trade_date": latest.isoformat() if hasattr(latest, "isoformat") else str(latest),
             "lag_trading_days": lag_days,
             "timely": timely,
-            "note": note,
+            "note": coverage_note,
         }
 
     def request_manual_run(

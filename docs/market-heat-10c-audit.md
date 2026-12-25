@@ -100,7 +100,7 @@
    - 修复：在 [`src/ai_quant_assistant/storage/operations.py`](../src/ai_quant_assistant/storage/operations.py) 中提取统一校验函数 `is_succeeded_full_incremental_sync()`，同时为 `IncrementalSyncService` 结果写入 `"dataset": "incremental_sync"`；应用调度与 systemd 独立同步双路径共同复用并**移除 `LIMIT 100`**（按 `as_of`、目标数据集与非 `partial` 范围过滤），彻底排除 `security_master`、单股同步、部分成功、其他数据集与仅被跳过的记录，且 100+ 单股任务追加后仍能命中前序全量成功记录。
 2. **问题 B（P1-1）：`benchmark_timeliness` 符号不匹配 & 未限定已发布行情与 `SSE` 日历**
    - 根因：原默认查询 `INDEX.csi000300`（生产 `benchmark_master.symbol` 为 `csi000300`），读取未过滤发布的 `benchmark_daily_bar`，且滞后天数 SQL 缺少 `AND exchange = 'SSE'`（三所合并会放大 3 倍）。
-   - 修复：在 [`src/ai_quant_assistant/storage/daily_schedule.py`](../src/ai_quant_assistant/storage/daily_schedule.py) 中默认解析 `sync_benchmark_symbol`（`csi000300`），改查 `published_benchmark_daily_bar`，滞后天数严格限定 `exchange = 'SSE'` 并校验 `(latest, as_of]` 区间内每一自然日均有上交所日历记录；区间中间缺失或末端覆盖不足时返回 `lag_trading_days=None, timely=False`，并区分显式休市日与日历缺失。
+   - 修复：在 [`src/ai_quant_assistant/storage/daily_schedule.py`](../src/ai_quant_assistant/storage/daily_schedule.py) 中默认解析 `sync_benchmark_symbol`（`csi000300`），改查 `published_benchmark_daily_bar`，滞后天数严格限定 `exchange = 'SSE'`，兼容 `normalize_trading_calendar()` 仅生成开市日记录的实际格式——利用 `previous_open_date`、`next_open_date`、`session_no` 校验锚点与链条连续性，正常周末与节假日（`last_next > as_of` 或显式 `is_open = FALSE` 覆盖）可正常判断，而真正的中间缺失或末端覆盖不足仍返回 `lag_trading_days=None, timely=False`。
 3. **问题 C（P0-2）：收盘归档 `close_price` 全量缺失**
    - 根因：[`src/ai_quant_assistant/providers/market_heat.py`](../src/ai_quant_assistant/providers/market_heat.py) 中 `center_stocks()` 的 `quoteColumns` 仅请求 `f3,f6,f124,f100,f14,f21`，缺少 `f2`（收盘价）与 `f8`（换手率）。
    - 真实返回核验（`2026-12-25 16:15 CST` 与腾讯 `qt.gtimg.cn` 交叉校验）：
@@ -219,9 +219,9 @@
 - **现状**：`market-archive-v1/close/2026-12-24/v1.parquet`（`5,572` 行）与 `2026-12-25/v1.parquet`（`5,576` 行）均已保留原始 `zt_pool` / `dt_pool` / `zb_pool` / `yesterday_zt` 等记录，`conflict_count=0`，但全量缺失必填字段 `close_price`（及可选 `reason_text`），状态为 `partial_repairable`。
 - **实际修复入口与时间戳机制**：
   1. **修复入口**：调用 [`HeatStore.repair_archive(day, snapshot_override=supplement, allow_network_missing=False)`](../src/ai_quant_assistant/storage/market_heat.py#L510-L625)（底层由 `self.archive.save_close()` 发布独立 **`v2.parquet`**，严禁覆盖 `v1.parquet`，并保留 `supersedes="v1"` 追溯链）。
-  2. **合并时间戳语义**（本轮已修复 `_merge_snapshots()`）：
+  2. **合并时间戳语义**（本轮已加固 `_merge_snapshots()` 与 `repair_archive()`）：
      - **`market_time`**：保留原始 `v1` 的行情时间（仅当原归档缺失时才取补采值）。
-     - **`fetched_at` / `available_at`**：使用 `_later_iso()` 取补采与原归档中**较晚的真实时间**（当补采仅提供 `fetched_at` 时 `available_at` 同步推进至不早于 `fetched_at`），避免历史补采沿用旧 `fetched_at`/`available_at` 造成未来信息污染；回退合并更早本地快照时也不会将时间倒拨。
+     - **`fetched_at` / `available_at`**：使用严格 ISO 校验（`_parse_valid_iso()`）与 `_later_iso()` 取补采与原归档中**较晚的真实有效时间**，并确保 `available_at >= fetched_at`。当 `snapshot_override` **缺少**或传入**非法** `fetched_at`/`available_at` 时，保守使用本次修复执行时间（记录告警），**严禁继承旧归档的可用时间**；回退合并更早本地快照时也不会将时间倒拨。
      - **`published_at`**：由 `HeatArchiveStore.save_close()` 按本次原子发布时刻写入。
   3. **严禁用当日实时行情回填历史日期**；必须按精确交易日（`2026-12-24` 或 `2026-12-25`）获取对应的历史未复权（`none`）日线收盘价（`close > 0`，单位：元）与当日换手率（`turnover >= 0`，单位：`%`）。
   4. **数据来源优先级**：

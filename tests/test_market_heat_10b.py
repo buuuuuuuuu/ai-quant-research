@@ -386,8 +386,11 @@ def test_p1_1_schedule_disjoint_partial_failed_dedup_and_benchmark(tmp_path: Pat
         )
         conn.execute(
             """
-            INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
-            VALUES ('SSE', '2026-12-22', TRUE, 'test', 'b0'), ('SSE', '2026-12-23', TRUE, 'test', 'b0')
+            INSERT INTO trading_calendar (
+                exchange, trade_date, is_open, previous_open_date, next_open_date, session_no, source, source_batch_id
+            ) VALUES
+                ('SSE', '2026-12-22', TRUE, NULL, '2026-12-23', 1, 'test', 'b0'),
+                ('SSE', '2026-12-23', TRUE, '2026-12-22', NULL, 2, 'test', 'b0')
             """
         )
         conn.execute(
@@ -1925,7 +1928,11 @@ def test_10c_fix_p0_1_strict_incremental_sync_dedup(tmp_path: Path, monkeypatch)
 
 
 def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) -> None:
-    """P1-1: check_benchmark_timeliness uses csi000300, published_benchmark_daily_bar, and SSE-only trading_calendar."""
+    """P1-1 (R2): Use real normalize_trading_calendar() open-day-only output with chain columns."""
+    import pandas as pd
+
+    from ai_quant_assistant.providers.normalization import normalize_trading_calendar
+
     settings = _settings(tmp_path / "p11_bm")
     db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
     db.initialize()
@@ -1935,6 +1942,12 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
         audit=OperationAuditRepository(db),
     )
 
+    # Real normalize_trading_calendar emits ONLY open trading days across weekend (12-26/27) & holiday (12-25).
+    cal_df = normalize_trading_calendar(
+        pd.DataFrame({"date": ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28"]}),
+        source="eastmoney",
+    )
+
     with db.connect() as conn:
         conn.execute(
             """
@@ -1942,7 +1955,7 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
             VALUES ('INDEX.csi000300', 'csi000300', '沪深300', 'test', 'b0')
             """
         )
-        # Published on 2026-12-22; quarantined (unpublished) on 2026-12-23 must be ignored!
+        # Published on 2026-12-22; rejected (unpublished) on 2026-12-23 must be ignored!
         conn.execute(
             """
             INSERT INTO benchmark_daily_bar (
@@ -1952,36 +1965,45 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
                 ('INDEX.csi000300', '2026-12-23', 4010.0, 'test', 'b1', 'rejected')
             """
         )
-        # Seed ALL THREE exchanges (SSE, SZSE, BSE) to prove lag is NOT triple-counted.
-        for ex in ("SSE", "SZSE", "BSE"):
-            for d in ("2026-12-22", "2026-12-23", "2026-12-24"):
-                conn.execute(
-                    """
-                    INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
-                    VALUES (?, ?, TRUE, 'test', 'b0')
-                    """,
-                    [ex, d],
+        conn.executemany(
+            """
+            INSERT INTO trading_calendar (
+                exchange, trade_date, is_open, previous_open_date, next_open_date, session_no, source, source_batch_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'b0')
+            """,
+            [
+                (
+                    row["exchange"],
+                    row["trade_date"].date(),
+                    bool(row["is_open"]),
+                    row["previous_open_date"].date() if pd.notna(row["previous_open_date"]) else None,
+                    row["next_open_date"].date() if pd.notna(row["next_open_date"]) else None,
+                    int(row["session_no"]),
+                    row["source"],
                 )
+                for _, row in cal_df.iterrows()
+            ],
+        )
 
+    # All 3 exchanges seeded -> lag must be 2, NOT 6!
     bm_lag = svc.check_benchmark_timeliness(date(2026, 12, 24))
     assert bm_lag["symbol"] == "csi000300"
     assert bm_lag["latest_trade_date"] == "2026-12-22"
     assert bm_lag["lag_trading_days"] == 2
     assert bm_lag["timely"] is False
 
+    # Normal same-day match -> lag=0, timely=True
     bm_ok = svc.check_benchmark_timeliness(date(2026, 12, 22))
     assert bm_ok["symbol"] == "csi000300"
     assert bm_ok["latest_trade_date"] == "2026-12-22"
     assert bm_ok["lag_trading_days"] == 0
     assert bm_ok["timely"] is True
 
-    # Trailing gap beyond 2026-12-24 (12-25..12-28 missing from SSE calendar) must return None/False!
-    bm_missing_tail = svc.check_benchmark_timeliness(date(2026, 12, 28))
-    assert bm_missing_tail["lag_trading_days"] is None
-    assert bm_missing_tail["timely"] is False
-    assert "缺少" in bm_missing_tail["note"]
+    # Open-day-only calendar across holiday (12-25) & weekend (12-26/27) -> last_next=12-28 > as_of=12-27!
+    bm_lag_over_holiday = svc.check_benchmark_timeliness(date(2026, 12, 27))
+    assert bm_lag_over_holiday["lag_trading_days"] == 2
+    assert bm_lag_over_holiday["timely"] is False
 
-    # Explicit closed weekend days (2026-12-26 Sat, 2026-12-27 Sun) -> timely=True, lag=0.
     with db.connect() as conn:
         conn.execute(
             """
@@ -1990,18 +2012,24 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
             ) VALUES ('INDEX.csi000300', '2026-12-24', 4020.0, 'test', 'b2', 'published')
             """
         )
-        for d in ("2026-12-25", "2026-12-26", "2026-12-27"):
-            conn.execute(
-                """
-                INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
-                VALUES ('SSE', ?, FALSE, 'test', 'b0')
-                """,
-                [d],
-            )
-    bm_closed = svc.check_benchmark_timeliness(date(2026, 12, 27))
-    assert bm_closed["lag_trading_days"] == 0
-    assert bm_closed["timely"] is True
-    assert "休市" in bm_closed["note"]
+    bm_holiday_ok = svc.check_benchmark_timeliness(date(2026, 12, 27))
+    assert bm_holiday_ok["lag_trading_days"] == 0
+    assert bm_holiday_ok["timely"] is True
+    assert "休市" in bm_holiday_ok["note"]
+
+    # Trailing coverage gap beyond last open day 2026-12-28 (next_open_date is NULL) -> None/False!
+    bm_missing_tail = svc.check_benchmark_timeliness(date(2026, 12, 30))
+    assert bm_missing_tail["lag_trading_days"] is None
+    assert bm_missing_tail["timely"] is False
+    assert "覆盖不足" in bm_missing_tail["note"]
+
+    # Missing future open day referenced by last_next (delete 2026-12-28 while 12-24 points to 12-28) -> None/False!
+    with db.connect() as conn:
+        conn.execute("DELETE FROM trading_calendar WHERE exchange = 'SSE' AND trade_date = '2026-12-28'")
+    bm_missing_next = svc.check_benchmark_timeliness(date(2026, 12, 29))
+    assert bm_missing_next["lag_trading_days"] is None
+    assert bm_missing_next["timely"] is False
+    assert "中间缺失" in bm_missing_next["note"]
 
     # Middle gap (missing 2026-12-23 between 2026-12-22 and 2026-12-24) -> None/False!
     with db.connect() as conn:
@@ -2010,7 +2038,7 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
     bm_mid_gap = svc.check_benchmark_timeliness(date(2026, 12, 24))
     assert bm_mid_gap["lag_trading_days"] is None
     assert bm_mid_gap["timely"] is False
-    assert "缺少" in bm_mid_gap["note"]
+    assert "断裂" in bm_mid_gap["note"]
 
 
 def test_10c_fix_r1_p0_1_dedup_over_100_single_stock_syncs(tmp_path: Path) -> None:
@@ -2098,7 +2126,7 @@ def test_10c_fix_r1_p0_1_dedup_over_100_single_stock_syncs(tmp_path: Path) -> No
 
 def test_10c_fix_r1_p1_2_merge_snapshots_timestamps(tmp_path: Path) -> None:
     """P1-2 (R1): HeatStore.repair_archive preserves original market_time and advances fetched_at/available_at."""
-    from ai_quant_assistant.storage.market_heat import HeatStore
+    from ai_quant_assistant.storage.market_heat import SHANGHAI, HeatStore
 
     store = HeatStore(tmp_path / "r1_merge_ts")
     base = {
@@ -2161,6 +2189,47 @@ def test_10c_fix_r1_p1_2_merge_snapshots_timestamps(tmp_path: Path) -> None:
     )
     assert merged_older["fetched_at"] == "2026-12-26T10:05:00+08:00"
     assert merged_older["available_at"] == "2026-12-26T10:06:00+08:00"
+
+    # R2: Missing fetched_at/available_at in snapshot_override MUST NOT inherit old archive time.
+    store_missing = HeatStore(tmp_path / "r2_missing_ts")
+    store_missing.archive.save_close(base)
+    before_missing = datetime.now(SHANGHAI).replace(microsecond=0)
+    res_missing = store_missing.repair_archive(
+        "2026-12-24",
+        snapshot_override={
+            "date": "2026-12-24",
+            "stocks": {"000001": {"price": 12.06, "turnover": 0.41}},
+        },
+    )
+    assert res_missing["status"] == "complete"
+    meta_missing = store_missing.archive.read_meta("2026-12-24", "close")
+    assert meta_missing["market_time"] == "2026-12-24T16:04:10+08:00"
+    assert meta_missing["fetched_at"] != "2026-12-24T16:04:35+08:00"
+    assert meta_missing["available_at"] != "2026-12-24T16:04:35+08:00"
+    assert datetime.fromisoformat(meta_missing["fetched_at"]) >= before_missing
+    assert datetime.fromisoformat(meta_missing["available_at"]) >= before_missing
+
+    # R2: Invalid fetched_at/available_at in snapshot_override MUST fall back conservatively & record warnings.
+    store_invalid = HeatStore(tmp_path / "r2_invalid_ts")
+    store_invalid.archive.save_close(base)
+    before_invalid = datetime.now(SHANGHAI).replace(microsecond=0)
+    res_invalid = store_invalid.repair_archive(
+        "2026-12-24",
+        snapshot_override={
+            "date": "2026-12-24",
+            "market_time": "2026-12-26T10:00:00+08:00",
+            "fetched_at": "not-a-date",
+            "available_at": "2026-99-99",
+            "stocks": {"000001": {"price": 12.06, "turnover": 0.41}},
+        },
+    )
+    assert res_invalid["status"] == "complete"
+    meta_invalid = store_invalid.archive.read_meta("2026-12-24", "close")
+    assert meta_invalid["market_time"] == "2026-12-24T16:04:10+08:00"
+    assert datetime.fromisoformat(meta_invalid["fetched_at"]) >= before_invalid
+    assert datetime.fromisoformat(meta_invalid["available_at"]) >= before_invalid
+    assert any("fetched_at 非法" in w for w in (meta_invalid.get("warnings") or []))
+    assert any("available_at 非法" in w for w in (meta_invalid.get("warnings") or []))
 
 
 

@@ -3,8 +3,8 @@
 > **报告声明**：本文全部数据、日志、哈希与测试结果均来自生产服务器 `117.72.83.67` 的真实执行与实时采集（未伪造或模拟任何数据，敏感凭据已脱敏）。
 > - 项目基线：`main` @ `6a34a992aeba5f15fc8bcf6f578566dbbfaaff4c`（PR #76 已合并）。
 > - 升级时间：`2026-12-25 21:53:59`～`21:54:48 CST`（`13:53:59Z`～`13:54:48Z`）。
-> - 链路验证：`2026-12-25 21:55:22 CST`；归档补采：`2026-12-25 22:11:59`～`22:12:00 CST`；终态只读审计：`2026-12-25 22:12:27`～`22:12:34 CST`；一轮审核补证（纯只读）：`2026-12-25 22:31`～`22:33 CST`。
-> - 本阶段（含一轮审核补证）仅完成升级、验收、`2026-12-24`/`2026-12-25` 历史收盘归档修补与 10E 方案制定；**未重复写入归档、未删除任何生产备份、未覆盖任何 `v1` 原始归档、未修改生产调度配置、未启动全市场历史回补**。
+> - 链路验证：`2026-12-25 21:55:22 CST`；归档补采：`2026-12-25 22:11:59`～`22:12:00 CST`；终态只读审计：`2026-12-25 22:12:27`～`22:12:34 CST`；一轮审核补证（纯只读）：`2026-12-25 22:31`～`22:33 CST`；二轮审核脚本复核（纯只读）：`2026-12-25 22:57 CST`。
+> - 本阶段（含两轮审核补证）仅完成升级、验收、`2026-12-24`/`2026-12-25` 历史收盘归档修补与 10E 方案制定；**未重复写入归档、未删除任何生产备份、未覆盖任何 `v1` 原始归档、未修改生产调度配置、未启动全市场历史回补**。
 
 ---
 
@@ -214,13 +214,15 @@ systemctl is-active nginx ai-quant-web.service ai-quant-sync.timer ai-quant-back
 #    - 产出: close/2026-12-24/v2.parquet & close/2026-12-25/v2.parquet (0600 ai-quant:ai-quant)
 ```
 
-### 7.2 可复核只读脚本：归档哈希 + 离线交叉校验 + 数据完整性统计
+### 7.2 可复核只读脚本：归档哈希 + 严格集合/差异交叉校验 + `inspect_backfill_coverage()` 复核
 
 ```python
 # 在生产机执行: /opt/ai-quant/app/.venv/bin/python - <<'PY'（纯只读，无写入、无联网）
+from collections import Counter
 import hashlib, json
 from pathlib import Path
 import duckdb, pyarrow.parquet as pq
+from ai_quant_assistant.research.heat_breadth import inspect_backfill_coverage
 
 archive_close = Path("/var/lib/ai-quant/data/cache/market-archive-v1/close")
 con = duckdb.connect("/var/lib/ai-quant/data/catalog.duckdb", read_only=True)
@@ -232,44 +234,114 @@ for day in ("2026-12-24", "2026-12-25"):
         pf = pq.ParquetFile(p)
         meta = json.loads(pf.schema_arrow.metadata[b"archive"].decode("utf-8"))
         print(day, ver, p.stat().st_size, sha, meta["status"], meta["supersedes"], meta["required_missing_codes"])
-    tbl = pq.read_table(archive_close / day / "v2.parquet", columns=["code", "price", "turnover", "change"])
-    arch = {str(r["code"]): r for r in tbl.to_pylist()}
-    rows = con.execute(
+
+    tbl = pq.read_table(
+        archive_close / day / "v2.parquet",
+        columns=["code", "price", "turnover", "change", "in_universe"],
+    )
+    arch_rows = tbl.to_pylist()
+    arch_counts = Counter(str(r["code"]) for r in arch_rows)
+    arch_dup_codes = sorted(c for c, n in arch_counts.items() if n > 1)
+    arch_map = {str(r["code"]): r for r in arch_rows}
+
+    db_rows = con.execute(
         """SELECT sm.symbol, pdb.close
            FROM published_daily_bar pdb
            JOIN security_master sm ON sm.security_id = pdb.security_id
-           WHERE pdb.trade_date = CAST(? AS DATE) AND pdb.adjustment = 'none'""",
+           WHERE pdb.trade_date = CAST(? AS DATE) AND pdb.adjustment = 'none'
+           ORDER BY sm.symbol""",
         [day],
     ).fetchall()
-    max_diff = max(abs(float(arch[s]["price"]) - float(c)) for s, c in rows)
-    print(f"CROSSCHECK {day}: matched={len(rows)}/{len(rows)}, max_abs_diff={max_diff:.6f}")
+    db_counts = Counter(str(s) for s, _ in db_rows)
+    db_dup_codes = sorted(c for c, n in db_counts.items() if n > 1)
+    db_map = {str(s): (float(c) if c is not None else None) for s, c in db_rows}
 
-print("security_master:", con.execute("SELECT COUNT(*) FROM security_master").fetchone()[0])
-print("bars:", con.execute("SELECT adjustment, COUNT(*), COUNT(DISTINCT security_id), MIN(trade_date), MAX(trade_date) FROM published_daily_bar GROUP BY adjustment ORDER BY adjustment").fetchall())
+    expected_set = set(db_map.keys())
+    actual_unique_set = set(arch_map.keys())
+    matched, missing, mismatched = [], [], []
+    max_diff = 0.0
+    for sym in sorted(expected_set):
+        db_close = db_map[sym]
+        arch_rec = arch_map.get(sym)
+        arch_price = float(arch_rec["price"]) if (arch_rec is not None and arch_rec["price"] is not None) else None
+        if sym not in actual_unique_set or arch_price is None or db_close is None:
+            missing.append((sym, arch_price, db_close))
+            continue
+        diff = abs(arch_price - db_close)
+        max_diff = max(max_diff, diff)
+        if diff <= 1e-4:
+            matched.append(sym)
+        else:
+            mismatched.append((sym, arch_price, db_close, round(diff, 6)))
+
+    print(
+        f"CROSSCHECK {day}: "
+        f"expected_unique={len(expected_set)}, "
+        f"actual_unique_archive={len(actual_unique_set)}, "
+        f"matched={len(matched)}/{len(expected_set)}, "
+        f"missing={len(missing)}, "
+        f"db_dup={len(db_dup_codes)}, "
+        f"archive_dup={len(arch_dup_codes)}, "
+        f"price_mismatch={len(mismatched)}, "
+        f"max_abs_diff={max_diff:.6f}"
+    )
+    if missing:
+        print("  MISSING:", missing)
+    if db_dup_codes or arch_dup_codes:
+        print("  DUPLICATES:", {"db": db_dup_codes, "archive": arch_dup_codes})
+    if mismatched:
+        print("  MISMATCHED:", mismatched)
+    for sym in ("000001", "000002", "600519", "920000"):
+        r = arch_map.get(sym)
+        if r is not None:
+            print(f"  SAMPLE {sym}: price={r['price']} turnover={r['turnover']} change={r['change']} in_universe={r['in_universe']}")
+
+cov = inspect_backfill_coverage(con, target_days=252, end_date="2026-12-25")
+print(
+    "COVERAGE_252D:",
+    json.dumps(
+        {
+            k: cov[k]
+            for k in (
+                "window_start",
+                "window_end",
+                "eval_start",
+                "eval_end",
+                "security_count",
+                "covered_security_count",
+                "uncovered_security_count",
+                "available_days",
+                "earliest_date",
+                "latest_date",
+                "total_missing_bars",
+            )
+        },
+        ensure_ascii=False,
+    ),
+)
 print("csi300:", con.execute("SELECT benchmark_id, COUNT(*), MIN(trade_date), MAX(trade_date) FROM published_benchmark_daily_bar GROUP BY benchmark_id").fetchall())
 con.close()
 PY
 ```
 
-**一轮审核实盘复核输出（`2026-12-25 22:32`～`22:33 CST`）**：
+**二轮审核实盘只读复核输出（`2026-12-25 22:57 CST`）**：
 ```text
 2026-12-24 v1.parquet 262331 13f9c079a7d3ed8f1ac3eaf67169b8d5cb5e03049d1a9f66de944869d1358861 partial None ['close_price']
 2026-12-24 v2.parquet 286746 88faa2bb2718e1c647f1052d98c64c9b77063eb953976fb96c1a64290eb2bf43 complete v1 []
-CROSSCHECK 2026-12-24: matched=13/13, max_abs_diff=0.000000
+CROSSCHECK 2026-12-24: expected_unique=13, actual_unique_archive=5572, matched=13/13, missing=0, db_dup=0, archive_dup=0, price_mismatch=0, max_abs_diff=0.000000
   SAMPLE 000001: price=12.06 turnover=None change=-0.33 in_universe=True
   SAMPLE 000002: price=2.72 turnover=None change=-2.86 in_universe=True
   SAMPLE 600519: price=1526.75 turnover=None change=-0.59 in_universe=True
   SAMPLE 920000: price=9.23 turnover=None change=0.54 in_universe=True
 2026-12-25 v1.parquet 262985 de0a0a91c8f2143046bb3dae0d40464535e1654829dd4b9757bb0a02be663671 partial None ['close_price']
 2026-12-25 v2.parquet 305448 aa87b9aa25dc7eac9db73800c0af2606319cd26111aa35ed9c2f990b50b75fe5 complete v1 []
-CROSSCHECK 2026-12-25: matched=13/13, max_abs_diff=0.000000
+CROSSCHECK 2026-12-25: expected_unique=13, actual_unique_archive=5576, matched=13/13, missing=0, db_dup=0, archive_dup=0, price_mismatch=0, max_abs_diff=0.000000
   SAMPLE 000001: price=12.06 turnover=0.41 change=0.0 in_universe=True
   SAMPLE 000002: price=2.53 turnover=3.88 change=-6.99 in_universe=True
   SAMPLE 600519: price=1531.49 turnover=0.17 change=0.31 in_universe=True
   SAMPLE 920000: price=8.99 turnover=0.53 change=-2.6 in_universe=True
-security_master: 5593
-bars: [('none', 40988, 13, 2012-01-04, 2026-12-25), ('qfq', 40988, 13, 2012-01-04, 2026-12-25)]
-csi300: [('INDEX.csi000300', 3638, 2012-01-04, 2026-12-25)]
+COVERAGE_252D: {"window_start": "2025-12-12", "window_end": "2026-12-25", "eval_start": "2025-12-12", "eval_end": "2026-12-25", "security_count": 5593, "covered_security_count": 13, "uncovered_security_count": 5580, "available_days": 252, "earliest_date": "2025-12-12", "latest_date": "2026-12-25", "total_missing_bars": 1406160}
+csi300: [('INDEX.csi000300', 3638, datetime.date(2012, 1, 4), datetime.date(2026, 12, 25))]
 ```
 
 ### 7.3 可复核抽样交叉验证：腾讯行情接口 `qt.gtimg.cn`（`2026-12-25`）

@@ -508,12 +508,39 @@ class HeatStore:
         )
 
     @staticmethod
-    def _merge_snapshots(base: dict, supplement: dict) -> dict:
-        """Merge missing pools and stock fields from `supplement` into `base` without downgrading."""
+    def _later_iso(base_val: str | None, supp_val: str | None) -> str | None:
+        if not base_val:
+            return supp_val
+        if not supp_val:
+            return base_val
+        try:
+            b_dt = datetime.fromisoformat(str(base_val))
+            s_dt = datetime.fromisoformat(str(supp_val))
+            if b_dt.tzinfo is None:
+                b_dt = b_dt.replace(tzinfo=SHANGHAI)
+            if s_dt.tzinfo is None:
+                s_dt = s_dt.replace(tzinfo=SHANGHAI)
+            return supp_val if s_dt >= b_dt else base_val
+        except ValueError:
+            return supp_val
+
+    @classmethod
+    def _merge_snapshots(cls, base: dict, supplement: dict) -> dict:
+        """Merge missing pools and stock fields from `supplement` into `base` without downgrading.
+
+        Preserves original `market_time`, while advancing `fetched_at`/`available_at` to the
+        real acquisition/availability time when a newer supplement provides data.
+        """
         merged = dict(base)
-        for key in ("benchmark", "market_time", "fetched_at", "available_at"):
+        for key in ("benchmark", "market_time"):
             if merged.get(key) is None and supplement.get(key) is not None:
                 merged[key] = supplement[key]
+        supp_fetched = supplement.get("fetched_at")
+        supp_avail = supplement.get("available_at") or supp_fetched
+        if supp_fetched is not None:
+            merged["fetched_at"] = cls._later_iso(merged.get("fetched_at"), supp_fetched)
+        if supp_avail is not None:
+            merged["available_at"] = cls._later_iso(merged.get("available_at"), supp_avail)
         if supplement.get("source") and not merged.get("source"):
             merged["source"] = supplement["source"]
         if supplement.get("stocks"):

@@ -1975,14 +1975,193 @@ def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) 
     assert bm_ok["lag_trading_days"] == 0
     assert bm_ok["timely"] is True
 
-    # Missing SSE calendar coverage beyond 2026-12-24 must downgrade honestly instead of claiming lag=0.
-    bm_missing_cal = svc.check_benchmark_timeliness(date(2026, 12, 28))
-    assert bm_missing_cal["lag_trading_days"] == 2
+    # Trailing gap beyond 2026-12-24 (12-25..12-28 missing from SSE calendar) must return None/False!
+    bm_missing_tail = svc.check_benchmark_timeliness(date(2026, 12, 28))
+    assert bm_missing_tail["lag_trading_days"] is None
+    assert bm_missing_tail["timely"] is False
+    assert "缺少" in bm_missing_tail["note"]
+
+    # Explicit closed weekend days (2026-12-26 Sat, 2026-12-27 Sun) -> timely=True, lag=0.
     with db.connect() as conn:
-        conn.execute("DELETE FROM trading_calendar WHERE exchange = 'SSE' AND trade_date > '2026-12-22'")
-    bm_no_cal = svc.check_benchmark_timeliness(date(2026, 12, 24))
-    assert bm_no_cal["lag_trading_days"] is None
-    assert bm_no_cal["timely"] is False
+        conn.execute(
+            """
+            INSERT INTO benchmark_daily_bar (
+                benchmark_id, trade_date, close, source, source_batch_id, quality_status
+            ) VALUES ('INDEX.csi000300', '2026-12-24', 4020.0, 'test', 'b2', 'published')
+            """
+        )
+        for d in ("2026-12-25", "2026-12-26", "2026-12-27"):
+            conn.execute(
+                """
+                INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
+                VALUES ('SSE', ?, FALSE, 'test', 'b0')
+                """,
+                [d],
+            )
+    bm_closed = svc.check_benchmark_timeliness(date(2026, 12, 27))
+    assert bm_closed["lag_trading_days"] == 0
+    assert bm_closed["timely"] is True
+    assert "休市" in bm_closed["note"]
+
+    # Middle gap (missing 2026-12-23 between 2026-12-22 and 2026-12-24) -> None/False!
+    with db.connect() as conn:
+        conn.execute("DELETE FROM benchmark_daily_bar WHERE trade_date = '2026-12-24'")
+        conn.execute("DELETE FROM trading_calendar WHERE exchange = 'SSE' AND trade_date = '2026-12-23'")
+    bm_mid_gap = svc.check_benchmark_timeliness(date(2026, 12, 24))
+    assert bm_mid_gap["lag_trading_days"] is None
+    assert bm_mid_gap["timely"] is False
+    assert "缺少" in bm_mid_gap["note"]
+
+
+def test_10c_fix_r1_p0_1_dedup_over_100_single_stock_syncs(tmp_path: Path) -> None:
+    """P0-1 (R1): Earlier full succeeded sync MUST still dedup after >100 later single-stock syncs."""
+    from ai_quant_assistant.storage import operations as ops_mod
+
+    settings = _settings(tmp_path / "r1_dedup_120")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(settings.data_dir / ".operations.lock")
+    as_of_day = date(2026, 12, 25)
+    as_of_str = as_of_day.isoformat()
+    full_stages = {
+        "daily_bar": {"status": "published"},
+        "benchmark_daily_bar": {"status": "published"},
+        "announcement": {"status": "published"},
+        "financial_metric": {"status": "published"},
+    }
+
+    # 1 genuine full succeeded sync early in the day
+    t_full = tasks.create("sync", spec={"as_of": as_of_str}, message="full")
+    tasks.update(
+        t_full["task_id"],
+        status="succeeded",
+        progress=100,
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "succeeded",
+            "as_of": as_of_str,
+            "scope": "full",
+            "failed_datasets": [],
+            "stages": full_stages,
+        },
+        completed_at=f"{as_of_str}T08:00:00+00:00",
+    )
+
+    # Followed by 120 single-stock syncs later the same day (bulk INSERT for speed)
+    with db.connect() as conn:
+        rows = [
+            (
+                f"task-single-{i:03d}",
+                "sync",
+                "succeeded",
+                100,
+                json.dumps({"as_of": as_of_str, "symbols": [f"60{i:04d}"]}),
+                json.dumps(
+                    {
+                        "dataset": "incremental_sync",
+                        "status": "succeeded",
+                        "as_of": as_of_str,
+                        "scope": "partial",
+                        "failed_datasets": [],
+                        "stages": full_stages,
+                    }
+                ),
+                f"{as_of_str} 09:{i // 60:02d}:{i % 60:02d}+00:00",
+            )
+            for i in range(120)
+        ]
+        conn.executemany(
+            """
+            INSERT INTO operation_task (
+                task_id, task_type, status, progress, spec_json, result_json, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ))
+            """,
+            rows,
+        )
+
+    sched = DailySyncScheduleService(database=db, tasks=tasks, audit=audit)
+    assert sched.has_succeeded_dataset_today("incremental_sync", as_of_day) is True
+
+    inc = ops_mod.IncrementalSyncService(
+        database=db,
+        settings=settings,
+        provider=None,
+        tasks=tasks,
+        operation_lock=op_lock,
+        audit=audit,
+    )
+    res_skip = inc.run(as_of=as_of_day, force=False)
+    assert res_skip.get("deduplicated") is True
+
+
+def test_10c_fix_r1_p1_2_merge_snapshots_timestamps(tmp_path: Path) -> None:
+    """P1-2 (R1): HeatStore.repair_archive preserves original market_time and advances fetched_at/available_at."""
+    from ai_quant_assistant.storage.market_heat import HeatStore
+
+    store = HeatStore(tmp_path / "r1_merge_ts")
+    base = {
+        "date": "2026-12-24",
+        "source": "东财数据中心",
+        "benchmark": -0.5,
+        "market_time": "2026-12-24T16:04:10+08:00",
+        "fetched_at": "2026-12-24T16:04:35+08:00",
+        "available_at": "2026-12-24T16:04:35+08:00",
+        "stocks": {
+            "000001": {
+                "name": "平安银行",
+                "amount": 1e8,
+                "change": 0.0,
+                "price": None,
+                "turnover": None,
+                "trade_status": "trading",
+            }
+        },
+        "up": {},
+        "up_meta": {},
+        "down": {},
+        "dt_meta": {},
+        "zb": {},
+        "yesterday_zt": {},
+        "warnings": [],
+    }
+    v1_meta = store.archive.save_close(base)
+    assert v1_meta["status"] == "partial"
+
+    # Newer supplement fills close_price -> market_time MUST stay 12-24, fetched_at/available_at advance to 12-26!
+    supplement = {
+        "date": "2026-12-24",
+        "market_time": "2026-12-26T10:00:00+08:00",
+        "fetched_at": "2026-12-26T10:05:00+08:00",
+        "available_at": "2026-12-26T10:06:00+08:00",
+        "stocks": {
+            "000001": {
+                "price": 12.06,
+                "turnover": 0.41,
+            }
+        },
+        "warnings": [],
+    }
+    repaired = store.repair_archive("2026-12-24", snapshot_override=supplement)
+    assert repaired["status"] == "complete"
+    assert repaired["version"] == "v2"
+    v2_meta = store.archive.read_meta("2026-12-24", "close")
+    assert v2_meta["market_time"] == "2026-12-24T16:04:10+08:00"
+    assert v2_meta["fetched_at"] == "2026-12-26T10:05:00+08:00"
+    assert v2_meta["available_at"] == "2026-12-26T10:06:00+08:00"
+
+    # Older local fallback must NOT rewind fetched_at/available_at backwards.
+    merged_older = store._merge_snapshots(
+        v2_meta | {"stocks": {}, "market_time": "2026-12-24T16:04:10+08:00"},
+        {
+            "fetched_at": "2026-12-24T16:00:00+08:00",
+            "available_at": "2026-12-24T16:00:00+08:00",
+        },
+    )
+    assert merged_older["fetched_at"] == "2026-12-26T10:05:00+08:00"
+    assert merged_older["available_at"] == "2026-12-26T10:06:00+08:00"
+
 
 
 

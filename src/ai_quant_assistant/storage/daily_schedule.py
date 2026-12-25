@@ -670,18 +670,36 @@ class DailySyncScheduleService:
             return False
         as_of_str = as_of.isoformat()
         with self.database.connect(read_only=True) as connection:
-            rows = connection.execute(
-                """
-                SELECT status, result_json, spec_json FROM operation_task
-                WHERE task_type = 'sync'
-                  AND status IN ('succeeded', 'failed')
-                  AND result_json IS NOT NULL
-                  AND json_extract_string(result_json, '$.as_of') = ?
-                ORDER BY completed_at DESC
-                LIMIT 100
-                """,
-                [as_of_str],
-            ).fetchall()
+            if target_code == INCREMENTAL_SYNC_DATASET:
+                rows = connection.execute(
+                    """
+                    SELECT status, result_json, spec_json FROM operation_task
+                    WHERE task_type = 'sync'
+                      AND status IN ('succeeded', 'failed')
+                      AND result_json IS NOT NULL
+                      AND json_extract_string(result_json, '$.as_of') = ?
+                      AND (
+                          json_extract_string(result_json, '$.dataset') IN (?, ?)
+                          OR json_extract_string(result_json, '$.dataset') IS NULL
+                      )
+                      AND COALESCE(json_extract_string(result_json, '$.scope'), '') != 'partial'
+                    ORDER BY completed_at DESC
+                    """,
+                    [as_of_str, INCREMENTAL_SYNC_DATASET, self.dataset],
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT status, result_json, spec_json FROM operation_task
+                    WHERE task_type = 'sync'
+                      AND status IN ('succeeded', 'failed')
+                      AND result_json IS NOT NULL
+                      AND json_extract_string(result_json, '$.as_of') = ?
+                      AND json_extract_string(result_json, '$.dataset') = ?
+                    ORDER BY completed_at DESC
+                    """,
+                    [as_of_str, self.dataset],
+                ).fetchall()
         for row_status, raw_result, raw_spec in rows:
             if target_code == INCREMENTAL_SYNC_DATASET:
                 if is_succeeded_full_incremental_sync(
@@ -742,21 +760,23 @@ class DailySyncScheduleService:
                         "timely": False,
                         "note": f"未找到 {resolved_symbol} 已发布行情记录。",
                     }
-                if latest >= as_of:
+                expected_days = (as_of - latest).days
+                if expected_days <= 0:
                     lag_days: int | None = 0
-                    cal_rows = 1
+                    missing_cal_days = 0
                 else:
                     cal_row = connection.execute(
                         """
-                        SELECT COUNT(*) FILTER (WHERE is_open), COUNT(*)
+                        SELECT COUNT(*) FILTER (WHERE is_open), COUNT(DISTINCT trade_date)
                         FROM trading_calendar
                         WHERE exchange = 'SSE' AND trade_date > ? AND trade_date <= ?
                         """,
                         [latest, as_of],
                     ).fetchone()
                     open_lag = int(cal_row[0]) if cal_row else 0
-                    cal_rows = int(cal_row[1]) if cal_row else 0
-                    lag_days = open_lag if cal_rows > 0 else None
+                    cal_days = int(cal_row[1]) if cal_row else 0
+                    missing_cal_days = max(0, expected_days - cal_days)
+                    lag_days = open_lag if missing_cal_days == 0 else None
         except Exception as exc:  # noqa: BLE001
             return {
                 "symbol": resolved_symbol,
@@ -770,15 +790,19 @@ class DailySyncScheduleService:
             timely = False
             note = (
                 f"沪深300基准最新已发布至 {latest.isoformat()}，"
-                f"但上交所交易日历缺少 ({latest.isoformat()}, {as_of.isoformat()}] 区间记录，无法判定是否滞后。"
+                f"但上交所交易日历在 ({latest.isoformat()}, {as_of.isoformat()}] 区间缺少 "
+                f"{missing_cal_days} 个自然日记录（存在中间缺失或末端覆盖不足），无法区分休市与缺失。"
             )
-        else:
-            timely = latest >= as_of or lag_days == 0
+        elif lag_days == 0:
+            timely = True
             note = (
                 f"沪深300基准已同步至 {latest.isoformat()}。"
-                if timely
-                else f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个上交所交易日）。"
+                if latest >= as_of
+                else f"沪深300基准已同步至 {latest.isoformat()}（截至 {as_of.isoformat()} 区间内均为休市日）。"
             )
+        else:
+            timely = False
+            note = f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个上交所交易日）。"
         return {
             "symbol": resolved_symbol,
             "as_of": as_of.isoformat(),

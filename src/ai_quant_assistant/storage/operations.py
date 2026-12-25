@@ -193,10 +193,14 @@ class IncrementalSyncService:
                           AND status IN ('succeeded', 'failed')
                           AND result_json IS NOT NULL
                           AND json_extract_string(result_json, '$.as_of') = ?
+                          AND (
+                              json_extract_string(result_json, '$.dataset') IN (?, 'daily_scheduled_sync')
+                              OR json_extract_string(result_json, '$.dataset') IS NULL
+                          )
+                          AND COALESCE(json_extract_string(result_json, '$.scope'), '') != 'partial'
                         ORDER BY completed_at DESC
-                        LIMIT 100
                         """,
-                        [as_of_str],
+                        [as_of_str, INCREMENTAL_SYNC_DATASET],
                     ).fetchall()
                 for row_status, raw_result, raw_spec in rows:
                     if not is_succeeded_full_incremental_sync(

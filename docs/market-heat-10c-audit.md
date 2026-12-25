@@ -97,10 +97,10 @@
 
 1. **问题 A（P0-1）：`incremental_sync` 被前序 `security_master` 误去重跳过**
    - 根因：`daily_schedule.py` 与 `operations.py` 原去重查询仅判断 `status='succeeded'` 与 `scope='full'` 缺省，未严格校验 `dataset`、`as_of`、`scope=='full'`、`failed_datasets`、`stages` 与 `deduplicated_targets`。
-   - 修复：在 [`src/ai_quant_assistant/storage/operations.py`](../src/ai_quant_assistant/storage/operations.py) 中提取统一校验函数 `is_succeeded_full_incremental_sync()`，同时为 `IncrementalSyncService` 结果写入 `"dataset": "incremental_sync"`；应用调度与 systemd 独立同步双路径共同复用，彻底排除 `security_master`、单股同步、部分成功、其他数据集与仅被跳过的记录。
+   - 修复：在 [`src/ai_quant_assistant/storage/operations.py`](../src/ai_quant_assistant/storage/operations.py) 中提取统一校验函数 `is_succeeded_full_incremental_sync()`，同时为 `IncrementalSyncService` 结果写入 `"dataset": "incremental_sync"`；应用调度与 systemd 独立同步双路径共同复用并**移除 `LIMIT 100`**（按 `as_of`、目标数据集与非 `partial` 范围过滤），彻底排除 `security_master`、单股同步、部分成功、其他数据集与仅被跳过的记录，且 100+ 单股任务追加后仍能命中前序全量成功记录。
 2. **问题 B（P1-1）：`benchmark_timeliness` 符号不匹配 & 未限定已发布行情与 `SSE` 日历**
    - 根因：原默认查询 `INDEX.csi000300`（生产 `benchmark_master.symbol` 为 `csi000300`），读取未过滤发布的 `benchmark_daily_bar`，且滞后天数 SQL 缺少 `AND exchange = 'SSE'`（三所合并会放大 3 倍）。
-   - 修复：在 [`src/ai_quant_assistant/storage/daily_schedule.py`](../src/ai_quant_assistant/storage/daily_schedule.py) 中默认解析 `sync_benchmark_symbol`（`csi000300`），改查 `published_benchmark_daily_bar`，滞后天数严格限定 `exchange = 'SSE'`；当日历缺失区间覆盖时返回 `lag_trading_days=None, timely=False`。
+   - 修复：在 [`src/ai_quant_assistant/storage/daily_schedule.py`](../src/ai_quant_assistant/storage/daily_schedule.py) 中默认解析 `sync_benchmark_symbol`（`csi000300`），改查 `published_benchmark_daily_bar`，滞后天数严格限定 `exchange = 'SSE'` 并校验 `(latest, as_of]` 区间内每一自然日均有上交所日历记录；区间中间缺失或末端覆盖不足时返回 `lag_trading_days=None, timely=False`，并区分显式休市日与日历缺失。
 3. **问题 C（P0-2）：收盘归档 `close_price` 全量缺失**
    - 根因：[`src/ai_quant_assistant/providers/market_heat.py`](../src/ai_quant_assistant/providers/market_heat.py) 中 `center_stocks()` 的 `quoteColumns` 仅请求 `f3,f6,f124,f100,f14,f21`，缺少 `f2`（收盘价）与 `f8`（换手率）。
    - 真实返回核验（`2026-12-25 16:15 CST` 与腾讯 `qt.gtimg.cn` 交叉校验）：
@@ -113,7 +113,7 @@
 
 ## 二、数据完整性审计
 
-采集时间：`2026-12-25 16:04:45 CST` ～ `16:05 CST`（窗口日历按 `trading_calendar WHERE exchange = 'SSE' AND is_open = TRUE` 过滤；注：`trading_calendar` 内含 `SSE`、`SZSE`、`BSE` 三所，每所各 `8,797` 个开市日）。
+采集时间：`2026-12-25 16:04:45 CST` ～ `16:05 CST`（情绪周期 `market-sentiment-v1` 实采时间 `2026-12-25 12:37 UTC`；窗口日历按 `trading_calendar WHERE exchange = 'SSE' AND is_open = TRUE` 过滤；注：`trading_calendar` 内含 `SSE`、`SZSE`、`BSE` 三所，每所各 `8,797` 个开市日）。
 
 | 检查项目 | 真实生产结果 | 口径与说明 |
 | --- | --- | --- |
@@ -124,12 +124,12 @@
 | **行业分类** | 已覆盖 **`0`** / 缺失 **`5,593`** | `security_master.industry` 全为空；`security_industry_history` 为 `0` 行 / `0` 只证券（`industry_snapshot` 调度尚未启用） |
 | **沪深 300** | 最新数据日期 **`2026-12-23`** | `benchmark_master.symbol = 'csi000300'`，共 `3,636` 行（`2012-01-04`～`2026-12-23`），落后于 `2026-12-24` / `2026-12-25` |
 | **收盘归档（最近 30 个上交所交易日，`2026-11-16`～`2026-12-25`）** | 完整 **`0`** / 部分可修补 **`2`** / **部分不可修补 `4`** / 缺失 **`24`** | **修订说明**：按 [`heat_archive.py`](../src/ai_quant_assistant/storage/heat_archive.py#L665-L747) 同时传入 `heat_store=HeatStore(cache_dir)` 后口径：`2026-12-24`、`2026-12-25` 为 `partial_repairable`（有 `v1.parquet`，缺必填 `close_price` 与可选 `reason_text`）；`2026-12-16`、`2026-12-21`、`2026-12-22`、`2026-12-23` 为 **`partial_unrecoverable`（`legacy-v1`）**（仅旧版 `market-heat-v1/*.parquet` 存在，无逐股收盘归档）；其余 **`24`** 日两者均无，记为 `missing`。合计 `0+2+4+24=30`。 |
-| **情绪周期（`cycle-v1`）** | 全部为 **`观察中`**（无法判定阶段） | `market-heat-v1` 仅有 6 个交易日快照：`2026-12-16` (`35.89`)、`2026-12-21` (`62.05`)、`2026-12-22` (`36.78`)、`2026-12-23` (`32.37`)、`2026-12-24` (`48.03`)、`2026-12-25` (`30.33`)。缺 `2026-12-17`、`2026-12-18`，`2026-12-21`～`2026-12-25` 仅连续 `5/6` 个有效交易日。**确认条件修订**：见下方说明。 |
+| **情绪周期（`cycle-v1`）** | 全部为 **`观察中`**（无法判定阶段） | **数据来源修订**：情绪周期必须使用 **`market-sentiment-v1` 的赚钱效应 `S` 分数**（而非 `market-heat-v1` 市场热度分）。生产 `market-sentiment-v1/` 仅存 5 个交易日：`2026-12-21` (`80.48`)、`2026-12-22` (`42.85`)、`2026-12-23` (`50.66`)、`2026-12-24` (`62.62`)、`2026-12-25` (`35.66`)（无 `2026-12-16`）。仅连续 `5/6` 个有效交易日，未满足预热窗口。**确认条件验算**：见下方说明。 |
 
-> **情绪周期确认条件说明（`cycle-v1`）**：
+> **情绪周期确认条件说明（`cycle-v1`，基于 `market-sentiment-v1` 赚钱效应 `S`）**：
 > - 达到连续 `6/6` 个有效交易日（假设 `2026-12-28` 正常采集）仅意味着可开始计算温度 `H` 与动量 `D` 并评估候选阶段，**并不等于当日必然确认阶段**。
 > - 按 [`heat_cycle.py`](../src/ai_quant_assistant/research/heat_cycle.py#L14-L27) 规则，仅 **`冰点`（`H ≤ 20`）** 与 **`高潮`（`H ≥ 80 且 D ≥ 0`）** 为**当日确认**；`退潮`、`修复`、`发酵`、`分歧` 均需**连续 2 个交易日命中同一候选**方可确认。
-> - 以现有 5 个有效分数值验算：`H(2026-12-23) = (62.05 + 36.78 + 32.37) / 3 = 43.73`，而 `H(2026-12-28) = (48.03 + 30.33 + S_1228) / 3 = 26.12 + S_1228 / 3`。在 `0 ≤ S_1228 ≤ 100` 约束下，`H(2026-12-28)` 的数学区间为 **`[26.12, 59.45]`**，**不可能触发 `冰点` 或 `高潮`**。
+> - 以生产 `market-sentiment-v1` 现有 5 个 `S` 值验算：`H(2026-12-23) = (80.48 + 42.85 + 50.66) / 3 = 58.00`（未取整 `57.9967`），而 `H(2026-12-28) = (62.62 + 35.66 + S_1228) / 3 = 32.76 + S_1228 / 3`。在 `0 ≤ S_1228 ≤ 100` 约束下，`H(2026-12-28)` 的数学区间为 **`[32.76, 66.09]`**，`D(2026-12-28)` 的区间为 **`[-25.24, +8.10]`**，**不可能触发 `冰点`（`H ≤ 20`）或 `高潮`（`H ≥ 80`）**。
 > - 因此 **`2026-12-28` 最多显示「候选 · 1/2」或继续「观察中」；最早可能出现已确认阶段的日期为 `2026-12-29`**（前提是 `12-28` 与 `12-29` 连续两日命中同一规则）。
 
 > **历史回补断点状态**：`market-archive-v1/backfill_state.json` 不存在，尚未启动任何全市场历史回补任务。
@@ -151,8 +151,9 @@
      ```
      脚本会自动生成并校验升级前/升级后备份。
   3. 验证 **`GET /health`** 返回 `{"status":"ok","version":"0.2.0"}`、五个 `/market/heat*` 路由与全部 4 个 systemd unit。
-- **回滚方案**：
-  - 如需回退到 `6661e09` 之前版本（如 `fe60ec0d`）：停止 `ai-quant-web.service`，切回上一提交并重启服务；本次 `v23 → v23` 无 Schema 变更。必要时使用已验证备份 `backup-20261225T075119Z-4c5f61e9`（`283.0 MB`）按 `restore` 流程恢复 `catalog.duckdb`。
+- **回滚方案与恢复点**：
+  - 本次 `v23 → v23` 无 Schema 变更，代码回退通常只需停止 `ai-quant-web.service`、切回上一提交并重启。
+  - 若需同时恢复 `6661e09` 升级前数据库状态，回滚依赖已验证备份 **`backup-20261225T075119Z-4c5f61e9`**（`283.0 MB`，`2026-12-25 15:51 CST`）；**该备份已明确排除在 3.2 节实际清理计划之外**。升级后已验证恢复点为 `backup-20261225T075156Z-45e48022`（`283.0 MB`，`15:52 CST`）。
 
 ### 3.2 历史备份清理预案与实际保护机制
 
@@ -161,22 +162,21 @@
 **保护机制核实**（[`operations.py`](../src/ai_quant_assistant/storage/operations.py#L790-L960)）：
 - `DatabaseBackupService.prune(dry_run=False, ...)` 强制要求 `confirm=True` 且 `preview_token` 与当前预览完全一致，并以 `strict=True` 查询 `operation_audit`（查询失败时 fail-closed，拒绝删除）。
 - 实际保护集合为：**最新已验证备份**（`latest_verified_backup_id`）+ **最新一份备份**（`newest_id`）+ **最近 `7` 个日槽位与 `4` 个周槽位内各最新的一份**。
-- **重要说明**：该策略**并非保护每一份历史已验证备份**。如下表所示，`backup-20261225T075119Z-4c5f61e9` 与 `backup-20261224T053134Z-f5a9e448` 虽为「已校验」，但因同日已有更新备份且最新已验证备份为 `backup-20261225T075156Z-45e48022`，仍被列为候选删除；而 `backup-20261224T183918Z-b8cfa447`（`未校验`）因属于 `2026-12-24` 日槽位最新一份而被保留。如希望优先按「已校验」选槽位，须在后续独立任务中调整选槽规则。
-
-按当前策略保留 **9** 份，候选删除 **3** 份，预计释放 **`856,985,600 B` ≈ `817.3 MiB`**：
+- **重要说明**：自动策略**仅保护最新一份已验证备份**，并不会自动保护所有历史已验证备份。因此虽然默认 GFS 预览会列出 **3** 份候选（`817.3 MiB`），但因 `backup-20261225T075119Z-4c5f61e9` 为 `6661e09` 升级前回滚依赖的唯一已验证备份，**在实际执行清理计划时将其明确排除保留（暂缓删除）**；待回滚观察期结束且确认新版本稳定后再重新评估。
+- **修订后实际建议清理**：保留 **10** 份（含回滚恢复点 `4c5f61e9` 与最新已验证 `45e48022`），仅清理其余 **2** 份（`backup-20261224T053134Z-f5a9e448` + `backup-20261218T183441Z-bba2693d`），预计释放 **`560,226,304 B` ≈ `534.3 MiB`**。若使用自动化 `prune()` 执行，须先确保不误删回滚备份（或先对目标日槽位备份执行校验确认）。
 
 | 备份 ID | 大小 | 创建时间（CST） | 校验状态 | 槽位（日 / 周） | 预案动作 | 原因说明 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `backup-20261225T075156Z-45e48022` | `283.0 MB` | `2026-12-25 15:52` | 已校验 | `2026-12-25` / `2026-W52` | **保留（受保护）** | 最新已验证升级后备份 + 最新一份 |
-| `backup-20261225T075119Z-4c5f61e9` | `283.0 MB` | `2026-12-25 15:51` | 已校验 | `2026-12-25` / `2026-W52` | **候选删除** | 同日升级前重复备份（策略仅保护最新已验证） |
+| `backup-20261225T075119Z-4c5f61e9` | `283.0 MB` | `2026-12-25 15:51` | 已校验 | `2026-12-25` / `2026-W52` | **排除清理（回滚保留）** | GFS 自动预览标记候选，但为 3.1 节升级前回滚恢复点，实际清理明确排除 |
 | `backup-20261224T183918Z-b8cfa447` | `283.0 MB` | `2026-12-25 02:39` | 未校验 | `2026-12-24` / `2026-W52` | 保留 | 日槽位 `2026-12-24` 最新一份 |
-| `backup-20261224T053134Z-f5a9e448` | `275.0 MB` | `2026-12-24 13:31` | 已校验 | `2026-12-24` / `2026-W52` | **候选删除** | 同日已有更新备份（策略仅保护最新已验证） |
+| `backup-20261224T053134Z-f5a9e448` | `275.0 MB` | `2026-12-24 13:31` | 已校验 | `2026-12-24` / `2026-W52` | **建议删除** | 同日已有更新备份，非当前升级回滚点 |
 | `backup-20261223T183849Z-ed02b20e` | `279.8 MB` | `2026-12-24 02:38` | 未校验 | `2026-12-23` / `2026-W52` | 保留 | 日槽位 `2026-12-23` |
 | `backup-20261222T183114Z-9310bf24` | `276.3 MB` | `2026-12-23 02:31` | 未校验 | `2026-12-22` / `2026-W52` | 保留 | 日槽位 `2026-12-22` |
 | `backup-20261221T183855Z-e9e047f4` | `274.5 MB` | `2026-12-22 02:38` | 未校验 | `2026-12-21` / `2026-W52` | 保留 | 日槽位 `2026-12-21` |
 | `backup-20261220T183515Z-f14a4a66` | `267.5 MB` | `2026-12-21 02:35` | 未校验 | `2026-12-20` / `2026-W51` | 保留 | 日槽位 `2026-12-20` & 周槽位 `W51` |
 | `backup-20261219T183710Z-9ba6fe8b` | `259.8 MB` | `2026-12-20 02:37` | 未校验 | `2026-12-19` / `2026-W51` | 保留 | 日槽位 `2026-12-19` |
-| `backup-20261218T183441Z-bba2693d` | `259.3 MB` | `2026-12-19 02:34` | 未校验 | `2026-12-18` / `2026-W51` | **候选删除** | 超出 7 日槽位且 `2026-W51` 已有更新备份 |
+| `backup-20261218T183441Z-bba2693d` | `259.3 MB` | `2026-12-19 02:34` | 未校验 | `2026-12-18` / `2026-W51` | **建议删除** | 超出 7 日槽位且 `2026-W51` 已有更新备份 |
 | `backup-20261213T183955Z-970c89ff` | `253.0 MB` | `2026-12-14 02:39` | 未校验 | `2026-12-13` / `2026-W50` | 保留 | 周槽位 `2026-W50` |
 | `backup-20261206T183546Z-444fa4f0` | `245.0 MB` | `2026-12-07 02:35` | 未校验 | `2026-12-06` / `2026-W49` | 保留 | 周槽位 `2026-W49` |
 
@@ -190,7 +190,7 @@
 
 > 以下为**未经 50 只小批量实测校准的工程估算**。不再以整库 `279M`（含其他大表）做等比外推，改按实际新增行数与 DuckDB 列式存储特征估算。
 
-- **规模**：`5,593` 只股票 × `252` 个交易日 ≈ `1.41M` 条 `qfq` 行 + `1.41M` 条 `none` 行 ≈ **`2.82M` 条 `published_daily_bar` 行**（另有约 `1.41M` 条 `adjustment_ratio` 及配套 `dq_result` / `sync_partition` 记录）。
+- **规模**：[`DataSyncSpec`](../src/ai_quant_assistant/domain/models.py#L83-L84) 在请求 `qfq` 或 `hfq` 时会自动追加 `none`；因此 `5,593` 只股票 × `252` 个交易日 ≈ `1.41M` 条 `qfq` 行 + `1.41M` 条 `none` 行 ≈ **`2.82M` 条 `published_daily_bar` 行**（另有约 `1.41M` 条 `adjustment_ratio` 及配套 `dq_result` / `sync_partition` 记录）。
 - **批次数**：按每批 `50` 只共 **`112` 批**。
 - **预计耗时**（串行限速）：乐观 `2.5–3 小时`（`1.5s`/只），中性 `5–6 小时`（`3s`/只），保守 `9–12 小时`（`6s`/只含限频退避）。
 - **预计磁盘增量（按单行估算）**：
@@ -217,13 +217,16 @@
 ### 3.6 `2026-12-24`、`2026-12-25` 历史收盘归档修复方案（暂不实际写入）
 
 - **现状**：`market-archive-v1/close/2026-12-24/v1.parquet`（`5,572` 行）与 `2026-12-25/v1.parquet`（`5,576` 行）均已保留原始 `zt_pool` / `dt_pool` / `zb_pool` / `yesterday_zt` 等记录，`conflict_count=0`，但全量缺失必填字段 `close_price`（及可选 `reason_text`），状态为 `partial_repairable`。
-- **修复原则**：
-  1. **严禁覆盖 `v1.parquet`**；通过 `HeatArchiveStore.repair_archive()` 生成独立新版本 **`v2.parquet`**，保留 `supersedes="v1"` 追溯链。
-  2. **严禁用当日实时行情回填历史日期**；必须按精确交易日（`2026-12-24` 或 `2026-12-25`）获取对应的历史未复权（`none`）日线收盘价（`close > 0`，单位：元）与当日换手率（`turnover >= 0`，单位：`%`）。
-  3. **数据来源优先级**：
+- **实际修复入口与时间戳机制**：
+  1. **修复入口**：调用 [`HeatStore.repair_archive(day, snapshot_override=supplement, allow_network_missing=False)`](../src/ai_quant_assistant/storage/market_heat.py#L510-L625)（底层由 `self.archive.save_close()` 发布独立 **`v2.parquet`**，严禁覆盖 `v1.parquet`，并保留 `supersedes="v1"` 追溯链）。
+  2. **合并时间戳语义**（本轮已修复 `_merge_snapshots()`）：
+     - **`market_time`**：保留原始 `v1` 的行情时间（仅当原归档缺失时才取补采值）。
+     - **`fetched_at` / `available_at`**：使用 `_later_iso()` 取补采与原归档中**较晚的真实时间**（当补采仅提供 `fetched_at` 时 `available_at` 同步推进至不早于 `fetched_at`），避免历史补采沿用旧 `fetched_at`/`available_at` 造成未来信息污染；回退合并更早本地快照时也不会将时间倒拨。
+     - **`published_at`**：由 `HeatArchiveStore.save_close()` 按本次原子发布时刻写入。
+  3. **严禁用当日实时行情回填历史日期**；必须按精确交易日（`2026-12-24` 或 `2026-12-25`）获取对应的历史未复权（`none`）日线收盘价（`close > 0`，单位：元）与当日换手率（`turnover >= 0`，单位：`%`）。
+  4. **数据来源优先级**：
      - 优先使用现有免费历史日线源（如 AkShare / 东财历史 `none` 日线或经核验可比的腾讯历史日线），校验 `symbol`、`trade_date`、`close > 0` 与成交量/成交额一致性。
      - 停牌或当日无成交股票维持 `price=None` 并标注 `trade_status`，**禁止用前收盘价或均值填充**。
-  4. **时间戳语义**：保留原 `v1` 的 `market_time`，新版本单独记录实际修复取数的 `fetched_at`、`available_at` 与 `published_at`，避免未来信息污染时间点研究。
   5. **验收标准**：生成 `v2.parquet` 后重跑 `audit_archive_completeness(..., heat_store=HeatStore(cache_dir))`，检查 `close_price` 缺失股票仅限真实停牌/无成交股票，并记录未覆盖原因（`reason_text` 暂无可靠源维持可选缺失）。
   6. **当前状态**：本阶段**未执行实际写入**，等待修复部署与审核确认后按上述方案执行。
 

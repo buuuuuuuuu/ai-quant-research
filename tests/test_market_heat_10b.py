@@ -2190,46 +2190,80 @@ def test_10c_fix_r1_p1_2_merge_snapshots_timestamps(tmp_path: Path) -> None:
     assert merged_older["fetched_at"] == "2026-12-26T10:05:00+08:00"
     assert merged_older["available_at"] == "2026-12-26T10:06:00+08:00"
 
-    # R2: Missing fetched_at/available_at in snapshot_override MUST NOT inherit old archive time.
-    store_missing = HeatStore(tmp_path / "r2_missing_ts")
-    store_missing.archive.save_close(base)
-    before_missing = datetime.now(SHANGHAI).replace(microsecond=0)
-    res_missing = store_missing.repair_archive(
-        "2026-12-24",
-        snapshot_override={
-            "date": "2026-12-24",
-            "stocks": {"000001": {"price": 12.06, "turnover": 0.41}},
-        },
-    )
-    assert res_missing["status"] == "complete"
-    meta_missing = store_missing.archive.read_meta("2026-12-24", "close")
-    assert meta_missing["market_time"] == "2026-12-24T16:04:10+08:00"
-    assert meta_missing["fetched_at"] != "2026-12-24T16:04:35+08:00"
-    assert meta_missing["available_at"] != "2026-12-24T16:04:35+08:00"
-    assert datetime.fromisoformat(meta_missing["fetched_at"]) >= before_missing
-    assert datetime.fromisoformat(meta_missing["available_at"]) >= before_missing
+    # R2/R3: Existing archive + missing, date-only, or invalid timestamps MUST NOT inherit old archive time & MUST warn.
+    bad_ts_cases = [
+        ("missing", {}),
+        ("date_hyphen", {"fetched_at": "2026-12-24", "available_at": "2026-12-24"}),
+        ("date_compact", {"fetched_at": "20261224", "available_at": "20261224"}),
+        ("invalid", {"fetched_at": "not-a-date", "available_at": "2026-99-99"}),
+    ]
+    for label, ts_fields in bad_ts_cases:
+        # Scenario A: existing archive present
+        st_with = HeatStore(tmp_path / f"r3_with_{label}")
+        st_with.archive.save_close(base)
+        before_with = datetime.now(SHANGHAI).replace(microsecond=0)
+        res_with = st_with.repair_archive(
+            "2026-12-24",
+            snapshot_override={
+                "date": "2026-12-24",
+                "market_time": "2026-12-26T10:00:00+08:00",
+                "stocks": {"000001": {"price": 12.06, "turnover": 0.41}},
+                **ts_fields,
+            },
+        )
+        assert res_with["status"] == "complete"
+        meta_with = st_with.archive.read_meta("2026-12-24", "close")
+        assert meta_with["market_time"] == "2026-12-24T16:04:10+08:00"
+        assert meta_with["fetched_at"] != "2026-12-24T16:04:35+08:00"
+        assert meta_with["available_at"] != "2026-12-24T16:04:35+08:00"
+        assert datetime.fromisoformat(meta_with["fetched_at"]) >= before_with
+        assert datetime.fromisoformat(meta_with["available_at"]) >= before_with
+        warns_with = meta_with.get("warnings") or []
+        assert any("fetched_at" in w for w in warns_with)
+        assert any("available_at" in w for w in warns_with)
 
-    # R2: Invalid fetched_at/available_at in snapshot_override MUST fall back conservatively & record warnings.
-    store_invalid = HeatStore(tmp_path / "r2_invalid_ts")
-    store_invalid.archive.save_close(base)
-    before_invalid = datetime.now(SHANGHAI).replace(microsecond=0)
-    res_invalid = store_invalid.repair_archive(
-        "2026-12-24",
-        snapshot_override={
-            "date": "2026-12-24",
-            "market_time": "2026-12-26T10:00:00+08:00",
-            "fetched_at": "not-a-date",
-            "available_at": "2026-99-99",
-            "stocks": {"000001": {"price": 12.06, "turnover": 0.41}},
-        },
-    )
-    assert res_invalid["status"] == "complete"
-    meta_invalid = store_invalid.archive.read_meta("2026-12-24", "close")
-    assert meta_invalid["market_time"] == "2026-12-24T16:04:10+08:00"
-    assert datetime.fromisoformat(meta_invalid["fetched_at"]) >= before_invalid
-    assert datetime.fromisoformat(meta_invalid["available_at"]) >= before_invalid
-    assert any("fetched_at 非法" in w for w in (meta_invalid.get("warnings") or []))
-    assert any("available_at 非法" in w for w in (meta_invalid.get("warnings") or []))
+        # Scenario B: no existing archive (base_archive is None)
+        st_no = HeatStore(tmp_path / f"r3_no_{label}")
+        before_no = datetime.now(SHANGHAI).replace(microsecond=0)
+        res_no = st_no.repair_archive(
+            "2026-12-24",
+            snapshot_override={
+                "date": "2026-12-24",
+                "source": "补采源",
+                "benchmark": -0.5,
+                "market_time": "2026-12-24T15:00:00+08:00",
+                "stocks": {
+                    "000001": {
+                        "name": "平安银行",
+                        "amount": 1e8,
+                        "change": 0.0,
+                        "price": 12.06,
+                        "turnover": 0.41,
+                        "trade_status": "trading",
+                    }
+                },
+                "up": {},
+                "up_meta": {},
+                "down": {},
+                "dt_meta": {},
+                "zb": {},
+                "yesterday_zt": {},
+                **ts_fields,
+            },
+        )
+        assert res_no["status"] == "complete"
+        meta_no = st_no.archive.read_meta("2026-12-24", "close")
+        assert meta_no["market_time"] == "2026-12-24T15:00:00+08:00"
+        assert datetime.fromisoformat(meta_no["fetched_at"]) >= before_no
+        assert datetime.fromisoformat(meta_no["available_at"]) >= before_no
+        warns_no = meta_no.get("warnings") or []
+        assert any("fetched_at" in w for w in warns_no)
+        assert any("available_at" in w for w in warns_no)
+
+    # Confirm _parse_valid_iso rejects date-only forms directly
+    assert HeatStore._parse_valid_iso("2026-12-24") is None
+    assert HeatStore._parse_valid_iso("20261224") is None
+    assert HeatStore._parse_valid_iso("2026-12-24T15:30:00+08:00") is not None
 
 
 

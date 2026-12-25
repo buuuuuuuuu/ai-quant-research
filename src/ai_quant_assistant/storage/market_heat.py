@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -507,12 +508,16 @@ class HeatStore:
             warnings=warnings,
         )
 
-    @staticmethod
-    def _parse_valid_iso(value: object) -> tuple[datetime, str] | None:
+    _ISO_DATETIME_RE = re.compile(
+        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$"
+    )
+
+    @classmethod
+    def _parse_valid_iso(cls, value: object) -> tuple[datetime, str] | None:
         if not isinstance(value, str):
             return None
         text = value.strip()
-        if not text:
+        if not text or not cls._ISO_DATETIME_RE.fullmatch(text):
             return None
         try:
             dt = datetime.fromisoformat(text)
@@ -533,6 +538,48 @@ class HeatStore:
         return s_parsed[1] if s_parsed[0] >= b_parsed[0] else b_parsed[1]
 
     @classmethod
+    def _resolve_supplement_timestamps(
+        cls,
+        supplement: dict,
+        *,
+        fallback_time: str | None = None,
+    ) -> tuple[str | None, str | None, list[str]]:
+        """Validate supplement fetched_at/available_at (requiring explicit time component).
+
+        On missing, date-only, or invalid timestamps with `fallback_time` provided,
+        conservatively returns `fallback_time` and records warnings.
+        """
+        warnings_extra: list[str] = []
+        raw_fetched = supplement.get("fetched_at")
+        raw_avail = supplement.get("available_at")
+        parsed_fetched = cls._parse_valid_iso(raw_fetched)
+        parsed_avail = cls._parse_valid_iso(raw_avail)
+
+        for field, raw_val, parsed_val in (
+            ("fetched_at", raw_fetched, parsed_fetched),
+            ("available_at", raw_avail, parsed_avail),
+        ):
+            is_missing = raw_val is None or (isinstance(raw_val, str) and not raw_val.strip())
+            if is_missing:
+                if fallback_time is not None:
+                    warnings_extra.append(f"补采数据的 {field} 缺失，已保守使用本次修复时间")
+            elif parsed_val is None:
+                warnings_extra.append(
+                    f"补采数据的 {field} 非法（须含明确时间部分），已保守使用本次修复时间"
+                )
+
+        supp_fetched = parsed_fetched[1] if parsed_fetched is not None else fallback_time
+        if parsed_avail is not None:
+            supp_avail = parsed_avail[1]
+        elif fallback_time is not None:
+            supp_avail = cls._later_iso(supp_fetched, fallback_time)
+        else:
+            supp_avail = supp_fetched
+        if supp_fetched is not None:
+            supp_avail = cls._later_iso(supp_avail, supp_fetched)
+        return supp_fetched, supp_avail, warnings_extra
+
+    @classmethod
     def _merge_snapshots(
         cls,
         base: dict,
@@ -544,30 +591,16 @@ class HeatStore:
 
         Preserves original `market_time`, while advancing `fetched_at`/`available_at` to the
         real acquisition/availability time. When `fallback_time` is provided (e.g. during
-        `repair_archive(snapshot_override=...)`), missing or invalid supplement timestamps
-        conservatively use `fallback_time` instead of inheriting the old archive's time.
+        `repair_archive(snapshot_override=...)`), missing, date-only, or invalid supplement
+        timestamps conservatively use `fallback_time` with warnings instead of inheriting old times.
         """
         merged = dict(base)
         for key in ("benchmark", "market_time"):
             if merged.get(key) is None and supplement.get(key) is not None:
                 merged[key] = supplement[key]
-        raw_fetched = supplement.get("fetched_at")
-        raw_avail = supplement.get("available_at")
-        parsed_fetched = cls._parse_valid_iso(raw_fetched)
-        parsed_avail = cls._parse_valid_iso(raw_avail)
-        warnings_extra: list[str] = []
-        if raw_fetched is not None and parsed_fetched is None:
-            warnings_extra.append("补采数据的 fetched_at 非法，已保守使用本次修复时间")
-        if raw_avail is not None and parsed_avail is None:
-            warnings_extra.append("补采数据的 available_at 非法，已保守使用本次修复时间")
-
-        supp_fetched = parsed_fetched[1] if parsed_fetched is not None else fallback_time
-        if parsed_avail is not None:
-            supp_avail = parsed_avail[1]
-        elif fallback_time is not None:
-            supp_avail = cls._later_iso(supp_fetched, fallback_time)
-        else:
-            supp_avail = supp_fetched
+        supp_fetched, supp_avail, warnings_extra = cls._resolve_supplement_timestamps(
+            supplement, fallback_time=fallback_time
+        )
 
         if supp_fetched is not None:
             merged["fetched_at"] = cls._later_iso(merged.get("fetched_at"), supp_fetched)
@@ -642,21 +675,13 @@ class HeatStore:
                 )
             else:
                 snapshot = dict(snapshot_override)
-                parsed_f = self._parse_valid_iso(snapshot.get("fetched_at"))
-                parsed_a = self._parse_valid_iso(snapshot.get("available_at"))
-                if snapshot.get("fetched_at") is not None and parsed_f is None:
-                    snapshot.setdefault("warnings", []).append(
-                        "补采数据的 fetched_at 非法，已保守使用本次修复时间"
-                    )
-                if snapshot.get("available_at") is not None and parsed_a is None:
-                    snapshot.setdefault("warnings", []).append(
-                        "补采数据的 available_at 非法，已保守使用本次修复时间"
-                    )
-                snapshot["fetched_at"] = parsed_f[1] if parsed_f is not None else repair_now
-                snapshot["available_at"] = (
-                    self._later_iso(parsed_a[1], snapshot["fetched_at"])
-                    if parsed_a is not None
-                    else self._later_iso(snapshot["fetched_at"], repair_now)
+                supp_fetched, supp_avail, warnings_extra = self._resolve_supplement_timestamps(
+                    snapshot, fallback_time=repair_now
+                )
+                snapshot["fetched_at"] = supp_fetched
+                snapshot["available_at"] = supp_avail
+                snapshot["warnings"] = list(
+                    dict.fromkeys(list(snapshot.get("warnings") or []) + warnings_extra)
                 )
         elif base_archive is not None:
             snapshot = (

@@ -73,6 +73,87 @@ class ExclusiveOperationLock:
             self.local_lock.release()
 
 
+INCREMENTAL_SYNC_DATASET = "incremental_sync"
+INCREMENTAL_SYNC_STAGES = frozenset(
+    {"daily_bar", "benchmark_daily_bar", "announcement", "financial_metric"}
+)
+
+
+def _decode_json_dict(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def is_succeeded_full_incremental_sync(
+    result_payload: Any,
+    spec_payload: Any,
+    as_of_str: str,
+    *,
+    task_status: str = "succeeded",
+) -> bool:
+    """Strictly verify a task record proves a full incremental sync succeeded on `as_of_str`.
+
+    Excludes `security_master`, single-stock/partial syncs, failed or partial datasets,
+    other datasets, missing `as_of`/`scope`/`stages`, and deduplicated-only skips.
+    """
+    payload = _decode_json_dict(result_payload)
+    if payload is None:
+        return False
+    if payload.get("as_of") != as_of_str:
+        return False
+    if payload.get("deduplicated") is True:
+        return False
+
+    spec = _decode_json_dict(spec_payload)
+    if spec is not None:
+        spec_symbols = spec.get("symbols")
+        if isinstance(spec_symbols, (list, tuple)) and len(spec_symbols) > 0:
+            return False
+
+    dataset = payload.get("dataset")
+    if dataset == "daily_scheduled_sync":
+        if task_status not in ("succeeded", "failed"):
+            return False
+        if payload.get("status") not in ("succeeded", "partial"):
+            return False
+        succeeded_targets = payload.get("succeeded_targets") or []
+        partial_targets = payload.get("partial_targets") or []
+        failed_targets = payload.get("failed_targets") or []
+        deduplicated_targets = payload.get("deduplicated_targets") or []
+        return (
+            INCREMENTAL_SYNC_DATASET in succeeded_targets
+            and INCREMENTAL_SYNC_DATASET not in partial_targets
+            and INCREMENTAL_SYNC_DATASET not in failed_targets
+            and INCREMENTAL_SYNC_DATASET not in deduplicated_targets
+        )
+
+    if task_status != "succeeded":
+        return False
+    if payload.get("status") != "succeeded":
+        return False
+    if dataset not in (None, INCREMENTAL_SYNC_DATASET):
+        return False
+    if payload.get("scope") != "full":
+        return False
+    if payload.get("failed_datasets"):
+        return False
+    stages = payload.get("stages")
+    if not isinstance(stages, dict) or not INCREMENTAL_SYNC_STAGES.issubset(stages.keys()):
+        return False
+    for stage_name in INCREMENTAL_SYNC_STAGES:
+        stage = stages.get(stage_name)
+        if not isinstance(stage, dict) or stage.get("status") not in {"published", "succeeded"}:
+            return False
+    return True
+
+
 class IncrementalSyncService:
     def __init__(
         self,
@@ -101,56 +182,46 @@ class IncrementalSyncService:
         force: bool = False,
     ) -> dict[str, Any]:
         today = as_of or date.today()
+        as_of_str = today.isoformat()
         if not force and task_id is None and symbols is None and self.database.path.is_file():
             try:
                 with self.database.connect(read_only=True) as conn:
                     rows = conn.execute(
                         """
-                        SELECT result_json FROM operation_task
+                        SELECT status, result_json, spec_json FROM operation_task
                         WHERE task_type = 'sync'
-                          AND status = 'succeeded'
+                          AND status IN ('succeeded', 'failed')
                           AND result_json IS NOT NULL
-                          AND (
-                              (json_extract_string(result_json, '$.dataset') = 'daily_scheduled_sync'
-                               AND json_extract_string(result_json, '$.as_of') = ?)
-                              OR CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
-                          )
+                          AND json_extract_string(result_json, '$.as_of') = ?
                         ORDER BY completed_at DESC
-                        LIMIT 20
+                        LIMIT 100
                         """,
-                        [today.isoformat(), today.isoformat()],
+                        [as_of_str],
                     ).fetchall()
-                for (raw,) in rows:
-                    try:
-                        payload = json.loads(raw) if isinstance(raw, str) else raw
-                    except (TypeError, ValueError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    if payload.get("dataset") == "daily_scheduled_sync":
-                        if "incremental_sync" in (payload.get("succeeded_targets") or []):
-                            return {
-                                "status": "succeeded",
-                                "deduplicated": True,
-                                "as_of": today.isoformat(),
-                                "message": "今日应用内调度已完成 incremental_sync，独立同步自动跳过（force=true 可强制重跑）",
-                                "failed_datasets": [],
-                            }
-                    elif (
-                        payload.get("status") == "succeeded"
-                        and payload.get("as_of") == today.isoformat()
-                        and payload.get("scope", "full") == "full"
+                for row_status, raw_result, raw_spec in rows:
+                    if not is_succeeded_full_incremental_sync(
+                        raw_result, raw_spec, as_of_str, task_status=str(row_status)
                     ):
+                        continue
+                    payload = _decode_json_dict(raw_result) or {}
+                    if payload.get("dataset") == "daily_scheduled_sync":
                         return {
                             "status": "succeeded",
                             "deduplicated": True,
-                            "as_of": today.isoformat(),
-                            "message": "今日已完成增量同步，自动跳过重复执行（force=true 可强制重跑）",
+                            "as_of": as_of_str,
+                            "message": "今日应用内调度已完成 incremental_sync，独立同步自动跳过（force=true 可强制重跑）",
                             "failed_datasets": [],
                         }
+                    return {
+                        "status": "succeeded",
+                        "deduplicated": True,
+                        "as_of": as_of_str,
+                        "message": "今日已完成增量同步，自动跳过重复执行（force=true 可强制重跑）",
+                        "failed_datasets": [],
+                    }
             except Exception:  # noqa: BLE001
                 logger.warning("dedup pre-check failed; continuing incremental sync", exc_info=True)
-        task_spec: dict[str, Any] = {"as_of": today.isoformat()}
+        task_spec: dict[str, Any] = {"as_of": as_of_str}
         if symbols is not None:
             task_spec["symbols"] = list(symbols)
         task = (
@@ -280,6 +351,7 @@ class IncrementalSyncService:
                     for dataset in failed_datasets
                 )
                 result = {
+                    "dataset": INCREMENTAL_SYNC_DATASET,
                     "status": (
                         "failed" if all_stages_failed else "partial" if failed_datasets
                         else "succeeded"

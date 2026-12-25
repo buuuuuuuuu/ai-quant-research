@@ -18,7 +18,11 @@ from ai_quant_assistant.providers.market_heat import FeedError
 from ai_quant_assistant.storage.database import LocalDatabase
 from ai_quant_assistant.storage.market_heat import HeatStore
 from ai_quant_assistant.storage.monitoring import OperationAuditRepository
-from ai_quant_assistant.storage.operations import IncrementalSyncService
+from ai_quant_assistant.storage.operations import (
+    INCREMENTAL_SYNC_DATASET,
+    IncrementalSyncService,
+    is_succeeded_full_incremental_sync,
+)
 from ai_quant_assistant.storage.security_master_refresh import SecurityMasterRefreshService
 from ai_quant_assistant.storage.task_repository import OperationTaskRepository
 
@@ -668,64 +672,49 @@ class DailySyncScheduleService:
         with self.database.connect(read_only=True) as connection:
             rows = connection.execute(
                 """
-                SELECT result_json FROM operation_task
+                SELECT status, result_json, spec_json FROM operation_task
                 WHERE task_type = 'sync'
                   AND status IN ('succeeded', 'failed')
                   AND result_json IS NOT NULL
-                  AND json_extract_string(result_json, '$.dataset') = ?
                   AND json_extract_string(result_json, '$.as_of') = ?
                 ORDER BY completed_at DESC
-                LIMIT 20
+                LIMIT 100
                 """,
-                [self.dataset, as_of_str],
+                [as_of_str],
             ).fetchall()
-            standalone_sync = False
-            if target_code == "incremental_sync":
-                s_row = connection.execute(
-                    """
-                    SELECT 1 FROM operation_task
-                    WHERE task_type = 'sync'
-                      AND status = 'succeeded'
-                      AND result_json IS NOT NULL
-                      AND COALESCE(json_extract_string(result_json, '$.dataset'), '') != ?
-                      AND COALESCE(json_extract_string(result_json, '$.status'), 'succeeded') = 'succeeded'
-                      AND COALESCE(json_extract_string(result_json, '$.scope'), 'full') = 'full'
-                      AND (
-                          spec_json IS NULL
-                          OR json_array_length(COALESCE(json_extract(spec_json, '$.symbols'), json('[]'))) = 0
-                      )
-                      AND (
-                          json_extract_string(result_json, '$.as_of') = ?
-                          OR (
-                              json_extract_string(result_json, '$.as_of') IS NULL
-                              AND CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
-                          )
-                      )
-                    LIMIT 1
-                    """,
-                    [self.dataset, as_of_str, as_of_str],
-                ).fetchone()
-                standalone_sync = s_row is not None
-        if standalone_sync:
-            return True
-        for (raw,) in rows:
+        for row_status, raw_result, raw_spec in rows:
+            if target_code == INCREMENTAL_SYNC_DATASET:
+                if is_succeeded_full_incremental_sync(
+                    raw_result, raw_spec, as_of_str, task_status=str(row_status)
+                ):
+                    return True
+                continue
             try:
-                payload = json.loads(raw) if isinstance(raw, str) else raw
+                payload = json.loads(raw_result) if isinstance(raw_result, str) else raw_result
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or payload.get("dataset") != self.dataset:
                 continue
-            if target_code in (payload.get("succeeded_targets") or []):
+            if (
+                target_code in (payload.get("succeeded_targets") or [])
+                and target_code not in (payload.get("partial_targets") or [])
+                and target_code not in (payload.get("failed_targets") or [])
+                and target_code not in (payload.get("deduplicated_targets") or [])
+            ):
                 return True
         return False
 
     def check_benchmark_timeliness(
-        self, as_of: date, *, benchmark_symbol: str = "INDEX.csi000300"
+        self, as_of: date, *, benchmark_symbol: str | None = None
     ) -> dict[str, Any]:
-        """Check whether CSI 300 benchmark daily bars are up to date for `as_of`."""
+        """Check whether CSI 300 published benchmark daily bars are up to date for `as_of`."""
+        resolved_symbol = benchmark_symbol or (
+            getattr(getattr(self.sync_service, "settings", None), "sync_benchmark_symbol", None)
+            or "csi000300"
+        )
         if not self.database.path.is_file():
             return {
-                "symbol": benchmark_symbol,
+                "symbol": resolved_symbol,
                 "as_of": as_of.isoformat(),
                 "latest_trade_date": None,
                 "lag_trading_days": None,
@@ -737,51 +726,66 @@ class DailySyncScheduleService:
                 row = connection.execute(
                     """
                     SELECT MAX(b.trade_date)
-                    FROM benchmark_daily_bar b
+                    FROM published_benchmark_daily_bar b
                     JOIN benchmark_master m ON m.benchmark_id = b.benchmark_id
                     WHERE m.symbol = ? AND b.trade_date <= ?
                     """,
-                    [benchmark_symbol, as_of],
+                    [resolved_symbol, as_of],
                 ).fetchone()
                 latest = row[0] if row else None
                 if latest is None:
                     return {
-                        "symbol": benchmark_symbol,
+                        "symbol": resolved_symbol,
                         "as_of": as_of.isoformat(),
                         "latest_trade_date": None,
                         "lag_trading_days": None,
                         "timely": False,
-                        "note": f"未找到 {benchmark_symbol} 行情记录。",
+                        "note": f"未找到 {resolved_symbol} 已发布行情记录。",
                     }
-                cal_row = connection.execute(
-                    """
-                    SELECT COUNT(*) FROM trading_calendar
-                    WHERE is_open AND trade_date > ? AND trade_date <= ?
-                    """,
-                    [latest, as_of],
-                ).fetchone()
-                lag_days = int(cal_row[0]) if cal_row else None
+                if latest >= as_of:
+                    lag_days: int | None = 0
+                    cal_rows = 1
+                else:
+                    cal_row = connection.execute(
+                        """
+                        SELECT COUNT(*) FILTER (WHERE is_open), COUNT(*)
+                        FROM trading_calendar
+                        WHERE exchange = 'SSE' AND trade_date > ? AND trade_date <= ?
+                        """,
+                        [latest, as_of],
+                    ).fetchone()
+                    open_lag = int(cal_row[0]) if cal_row else 0
+                    cal_rows = int(cal_row[1]) if cal_row else 0
+                    lag_days = open_lag if cal_rows > 0 else None
         except Exception as exc:  # noqa: BLE001
             return {
-                "symbol": benchmark_symbol,
+                "symbol": resolved_symbol,
                 "as_of": as_of.isoformat(),
                 "latest_trade_date": None,
                 "lag_trading_days": None,
                 "timely": False,
                 "note": f"核查沪深300基准失败：{exc}",
             }
-        timely = latest >= as_of or (lag_days == 0)
+        if lag_days is None:
+            timely = False
+            note = (
+                f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                f"但上交所交易日历缺少 ({latest.isoformat()}, {as_of.isoformat()}] 区间记录，无法判定是否滞后。"
+            )
+        else:
+            timely = latest >= as_of or lag_days == 0
+            note = (
+                f"沪深300基准已同步至 {latest.isoformat()}。"
+                if timely
+                else f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个上交所交易日）。"
+            )
         return {
-            "symbol": benchmark_symbol,
+            "symbol": resolved_symbol,
             "as_of": as_of.isoformat(),
             "latest_trade_date": latest.isoformat() if hasattr(latest, "isoformat") else str(latest),
             "lag_trading_days": lag_days,
             "timely": timely,
-            "note": (
-                f"沪深300基准已同步至 {latest.isoformat()}。"
-                if timely
-                else f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个交易日）。"
-            ),
+            "note": note,
         }
 
     def request_manual_run(
@@ -962,6 +966,8 @@ class DailySyncScheduleService:
                     ),
                 )
                 stage_out["duration_ms"] = int((time.monotonic() - stage_t0) * 1000)
+                if stage_out.get("deduplicated") and code not in deduplicated_targets:
+                    deduplicated_targets.append(code)
                 stage_results[code] = stage_out
 
             # Strictly disjoint partitions: succeeded / partial / failed never overlap.
@@ -1094,16 +1100,22 @@ class DailySyncScheduleService:
                         "error": text[:500],
                     }
                 status = str(outcome.get("status") or "succeeded")
+                deduplicated = bool(outcome.get("deduplicated"))
                 failed_datasets = outcome.get("failed_datasets") or []
                 return {
                     "code": code,
                     "label": label,
                     "status": "succeeded" if status == "succeeded" else "partial" if status == "partial" else "failed",
                     "task_id": outcome.get("task_id"),
+                    "deduplicated": deduplicated,
                     "message": (
-                        "核心增量同步完成"
-                        if status == "succeeded"
-                        else f"部分数据集同步失败：{', '.join(failed_datasets)}"
+                        str(outcome.get("message") or "今日已完成增量同步，跳过重复执行")
+                        if deduplicated
+                        else (
+                            "核心增量同步完成"
+                            if status == "succeeded"
+                            else f"部分数据集同步失败：{', '.join(failed_datasets)}"
+                        )
                     ),
                     "error": (
                         None

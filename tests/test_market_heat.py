@@ -366,3 +366,45 @@ def test_clist_dictionary_and_no_unnecessary_fallback(monkeypatch):
         feed, "center_stocks", lambda report: pytest.fail("unexpected stock request")
     )
     assert "腾讯" not in feed.fetch(lambda msg: None)["source"]
+
+
+def test_center_stocks_requests_and_validates_f2_f8(monkeypatch):
+    from ai_quant_assistant.providers import market_heat
+
+    now = datetime(2026, 12, 25, 16, tzinfo=SHANGHAI)
+    feed = HeatFeed(now)
+    captured_quote_cols = []
+
+    def get(url, params):
+        captured_quote_cols.append(params.get("quoteColumns", ""))
+        page = params["pageNumber"]
+        payload = _center_page(now, page)
+        if page == 1:
+            rows = payload["data"]
+            rows[3].update(f2=12.06, f8=0.41)
+            rows[4].update(f2="-", f8=0.0)
+            rows[5].update(f2=None, f8=None)
+            rows[6].update(f2=0, f8=-0.5)
+            rows[7].update(f2=-3.2, f8=1.25)
+        return payload
+
+    monkeypatch.setattr(market_heat, "sleep", lambda delay: None)
+    monkeypatch.setattr(feed, "request", get)
+    stocks, total = feed.center_stocks(lambda msg: None)
+    assert total == 1003
+    assert captured_quote_cols
+    for qcols in captured_quote_cols:
+        assert "f2~01~SECURITY_CODE~f2" in qcols
+        assert "f8~01~SECURITY_CODE~f8" in qcols
+    assert stocks["600003"]["price"] == 12.06
+    assert stocks["600003"]["turnover"] == 0.41
+    # Invalid or missing values degrade honestly to None (never fabricated).
+    assert stocks["600004"]["price"] is None
+    assert stocks["600004"]["turnover"] == 0.0
+    assert stocks["600005"]["price"] is None
+    assert stocks["600005"]["turnover"] is None
+    assert stocks["600006"]["price"] is None
+    assert stocks["600006"]["turnover"] is None
+    assert stocks["600007"]["price"] is None
+    assert stocks["600007"]["turnover"] == 1.25
+

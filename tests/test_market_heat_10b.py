@@ -381,7 +381,7 @@ def test_p1_1_schedule_disjoint_partial_failed_dedup_and_benchmark(tmp_path: Pat
         conn.execute(
             """
             INSERT INTO benchmark_master (benchmark_id, symbol, name, source, source_batch_id)
-            VALUES ('BM.CSI300', 'INDEX.csi000300', '沪深300', 'test', 'b0')
+            VALUES ('INDEX.csi000300', 'csi000300', '沪深300', 'test', 'b0')
             """
         )
         conn.execute(
@@ -394,7 +394,7 @@ def test_p1_1_schedule_disjoint_partial_failed_dedup_and_benchmark(tmp_path: Pat
             """
             INSERT INTO benchmark_daily_bar (
                 benchmark_id, trade_date, close, source, source_batch_id, quality_status
-            ) VALUES ('BM.CSI300', '2026-12-22', 4005, 'test', 'b0', 'published')
+            ) VALUES ('INDEX.csi000300', '2026-12-22', 4005, 'test', 'b0', 'published')
             """
         )
 
@@ -775,7 +775,19 @@ def test_round1_p1_1_cross_source_dedup_and_force_semantics(tmp_path: Path) -> N
         t["task_id"],
         status="succeeded",
         progress=100,
-        result_json={"status": "succeeded", "as_of": as_of_day.isoformat()},
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "succeeded",
+            "as_of": as_of_day.isoformat(),
+            "scope": "full",
+            "failed_datasets": [],
+            "stages": {
+                "daily_bar": {"status": "published"},
+                "benchmark_daily_bar": {"status": "published"},
+                "announcement": {"status": "published"},
+                "financial_metric": {"status": "published"},
+            },
+        },
         completed_at=f"{as_of_day.isoformat()}T10:30:00+00:00",
     )
 
@@ -1684,6 +1696,294 @@ def test_round5_normal_retry_success_clears_symbol_retry_counts(tmp_path: Path) 
     assert st2["failed_count"] == 0
     assert st2["symbol_retry_counts"] == {}
     assert HeatBackfillStore(tmp_path / "r5_retry_clear").read()["symbol_retry_counts"] == {}
+
+
+def test_10c_fix_p0_1_strict_incremental_sync_dedup(tmp_path: Path, monkeypatch) -> None:
+    """P0-1: security_master, single-stock, partial, other datasets, and skipped tasks must NOT suppress full incremental_sync."""
+    from ai_quant_assistant.storage import operations as ops_mod
+
+    settings = _settings(tmp_path / "p01_dedup")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    tasks = OperationTaskRepository(db)
+    audit = OperationAuditRepository(db)
+    op_lock = ExclusiveOperationLock(settings.data_dir / ".operations.lock")
+    as_of_day = date(2026, 12, 25)
+    as_of_str = as_of_day.isoformat()
+
+    def _seed_task(
+        *,
+        status: str,
+        result_json: dict,
+        spec: dict | None = None,
+        completed_at: str | None = None,
+    ) -> None:
+        t = tasks.create("sync", spec=spec or {"as_of": as_of_str}, message="fixture")
+        tasks.update(
+            t["task_id"],
+            status=status,
+            progress=100,
+            result_json=result_json,
+            completed_at=completed_at or f"{as_of_str}T08:00:23+00:00",
+        )
+
+    full_stages = {
+        "daily_bar": {"status": "published"},
+        "benchmark_daily_bar": {"status": "published"},
+        "announcement": {"status": "published"},
+        "financial_metric": {"status": "published"},
+    }
+
+    # 1. security_master completed today (exact production failure mode on 2026-12-25)
+    _seed_task(
+        status="succeeded",
+        spec={"as_of": as_of_str},
+        result_json={"dataset": "security_master", "status": "succeeded", "as_of": as_of_str, "row_count": 5585},
+    )
+    # 2. Single-stock / partial sync (both via spec.symbols and scope='partial')
+    _seed_task(
+        status="succeeded",
+        spec={"as_of": as_of_str, "symbols": ["600519"]},
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "succeeded",
+            "as_of": as_of_str,
+            "scope": "full",
+            "failed_datasets": [],
+            "stages": full_stages,
+        },
+    )
+    _seed_task(
+        status="succeeded",
+        spec={"as_of": as_of_str},
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "succeeded",
+            "as_of": as_of_str,
+            "scope": "partial",
+            "failed_datasets": [],
+            "stages": full_stages,
+        },
+    )
+    # 3. Partial success / failed dataset / stage not published
+    _seed_task(
+        status="failed",
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "partial",
+            "as_of": as_of_str,
+            "scope": "full",
+            "failed_datasets": ["financial_metric"],
+            "stages": {**full_stages, "financial_metric": {"status": "failed"}},
+        },
+    )
+    _seed_task(
+        status="succeeded",
+        result_json={
+            "dataset": "incremental_sync",
+            "status": "succeeded",
+            "as_of": as_of_str,
+            "scope": "full",
+            "failed_datasets": [],
+            "stages": {**full_stages, "financial_metric": {"status": "partial"}},
+        },
+    )
+    # 4. Other dataset without scope
+    _seed_task(
+        status="succeeded",
+        result_json={"dataset": "heat_archive", "status": "succeeded", "as_of": as_of_str},
+    )
+    # 5. Deduplicated-only skip (must NOT snowball into another skip!)
+    _seed_task(
+        status="succeeded",
+        result_json={
+            "dataset": "daily_scheduled_sync",
+            "status": "partial",
+            "as_of": as_of_str,
+            "succeeded_targets": ["security_master", "incremental_sync"],
+            "partial_targets": ["market_heat"],
+            "failed_targets": [],
+            "deduplicated_targets": ["incremental_sync"],
+        },
+    )
+    # 6. Legacy loose record without dataset/scope/stages
+    _seed_task(
+        status="succeeded",
+        result_json={"status": "succeeded", "as_of": as_of_str},
+    )
+
+    class _FakeProvider:
+        name = "fake"
+
+    monkeypatch.setattr(
+        ops_mod.IncrementalSyncService,
+        "_run_stage",
+        lambda self, name, fn, *a, **kw: {"status": "published", "row_count": 1, "windows": {}},
+    )
+    monkeypatch.setattr(ops_mod.IncrementalSyncService, "_symbols", lambda self: ("600001",))
+    monkeypatch.setattr(
+        ops_mod.IncrementalSyncService, "_start_date", lambda *a, **kw: date(2026, 12, 1)
+    )
+
+    class _StubSecMaster:
+        def prepare(self, *, actor="system"):
+            t = tasks.create("sync", spec={"as_of": "2026-12-27"}, message="sec")
+            return t, True
+
+        def run(self, task_id):
+            tasks.update(
+                task_id,
+                status="succeeded",
+                progress=100,
+                result_json={"dataset": "security_master", "status": "succeeded", "as_of": "2026-12-27"},
+                completed_at="2026-12-27T08:00:24+00:00",
+            )
+            return tasks.get(task_id)
+
+    real_inc = ops_mod.IncrementalSyncService(
+        database=db,
+        settings=settings,
+        provider=_FakeProvider(),
+        tasks=tasks,
+        operation_lock=op_lock,
+        audit=audit,
+    )
+    sched = DailySyncScheduleService(
+        database=db,
+        tasks=tasks,
+        audit=audit,
+        sync_service=real_inc,
+        security_master_service=_StubSecMaster(),
+    )
+    sched.update(
+        enabled=True,
+        run_time="16:00",
+        cadence="every_day",
+        targets=["security_master", "incremental_sync"],
+        confirm=True,
+    )
+
+    # NONE of the non-qualifying rows above may trigger deduplication on either path!
+    assert sched.has_succeeded_dataset_today("incremental_sync", as_of_day) is False
+
+    # Running security_master followed by incremental_sync in the SAME schedule run MUST execute incremental_sync.
+    tm1, _ = sched.request_manual_run(
+        confirm=True,
+        now=datetime(2026, 12, 25, 8, 5, tzinfo=UTC),
+        targets=["security_master", "incremental_sync"],
+        force=False,
+    )
+    res1 = sched.run(tm1["task_id"])
+    assert res1["status"] == "succeeded"
+    assert "incremental_sync" not in res1["result"]["deduplicated_targets"]
+    assert res1["result"]["deduplicated_targets"] == ["security_master"]
+    assert res1["result"]["stages"]["incremental_sync"].get("deduplicated") is False
+
+    # Same-run fresh security_master -> incremental_sync on a clean date must also run incremental_sync.
+    clean_day = date(2026, 12, 27)
+    clean_str = clean_day.isoformat()
+    _seed_task(
+        status="succeeded",
+        spec={"as_of": clean_str},
+        result_json={"dataset": "security_master", "status": "succeeded", "as_of": clean_str},
+        completed_at=f"{clean_str}T08:00:20+00:00",
+    )
+    assert sched.has_succeeded_dataset_today("incremental_sync", clean_day) is False
+    tm_clean, _ = sched.request_manual_run(
+        confirm=True,
+        now=datetime(2026, 12, 27, 8, 5, tzinfo=UTC),
+        targets=["security_master", "incremental_sync"],
+        force=False,
+    )
+    res_clean = sched.run(tm_clean["task_id"])
+    assert res_clean["status"] == "succeeded"
+    assert res_clean["result"]["deduplicated_targets"] == []
+    assert res_clean["result"]["stages"]["incremental_sync"].get("deduplicated") is False
+
+    # Now a genuine full succeeded incremental_sync exists -> BOTH standalone AND schedule skip when force=False.
+    assert sched.has_succeeded_dataset_today("incremental_sync", as_of_day) is True
+    skip_standalone = real_inc.run(as_of=as_of_day, force=False)
+    assert skip_standalone.get("deduplicated") is True
+
+    # Verify daily_scheduled_sync with overall status='partial' (market_heat partial, incremental_sync genuinely succeeded)
+    # still deduplicates standalone sync!
+    _seed_task(
+        status="failed",
+        result_json={
+            "dataset": "daily_scheduled_sync",
+            "status": "partial",
+            "as_of": "2026-12-26",
+            "succeeded_targets": ["incremental_sync"],
+            "partial_targets": ["market_heat"],
+            "failed_targets": [],
+            "deduplicated_targets": [],
+        },
+        completed_at="2026-12-26T08:05:00+00:00",
+    )
+    skip_from_partial_sched = real_inc.run(as_of=date(2026, 12, 26), force=False)
+    assert skip_from_partial_sched.get("deduplicated") is True
+
+
+def test_10c_fix_p1_1_benchmark_timeliness_csi300_published_sse(tmp_path: Path) -> None:
+    """P1-1: check_benchmark_timeliness uses csi000300, published_benchmark_daily_bar, and SSE-only trading_calendar."""
+    settings = _settings(tmp_path / "p11_bm")
+    db = LocalDatabase(path=settings.duckdb_path, layout=DataLayout.from_root(settings.data_dir))
+    db.initialize()
+    svc = DailySyncScheduleService(
+        database=db,
+        tasks=OperationTaskRepository(db),
+        audit=OperationAuditRepository(db),
+    )
+
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO benchmark_master (benchmark_id, symbol, name, source, source_batch_id)
+            VALUES ('INDEX.csi000300', 'csi000300', '沪深300', 'test', 'b0')
+            """
+        )
+        # Published on 2026-12-22; quarantined (unpublished) on 2026-12-23 must be ignored!
+        conn.execute(
+            """
+            INSERT INTO benchmark_daily_bar (
+                benchmark_id, trade_date, close, source, source_batch_id, quality_status
+            ) VALUES
+                ('INDEX.csi000300', '2026-12-22', 4005.0, 'test', 'b0', 'published'),
+                ('INDEX.csi000300', '2026-12-23', 4010.0, 'test', 'b1', 'rejected')
+            """
+        )
+        # Seed ALL THREE exchanges (SSE, SZSE, BSE) to prove lag is NOT triple-counted.
+        for ex in ("SSE", "SZSE", "BSE"):
+            for d in ("2026-12-22", "2026-12-23", "2026-12-24"):
+                conn.execute(
+                    """
+                    INSERT INTO trading_calendar (exchange, trade_date, is_open, source, source_batch_id)
+                    VALUES (?, ?, TRUE, 'test', 'b0')
+                    """,
+                    [ex, d],
+                )
+
+    bm_lag = svc.check_benchmark_timeliness(date(2026, 12, 24))
+    assert bm_lag["symbol"] == "csi000300"
+    assert bm_lag["latest_trade_date"] == "2026-12-22"
+    assert bm_lag["lag_trading_days"] == 2
+    assert bm_lag["timely"] is False
+
+    bm_ok = svc.check_benchmark_timeliness(date(2026, 12, 22))
+    assert bm_ok["symbol"] == "csi000300"
+    assert bm_ok["latest_trade_date"] == "2026-12-22"
+    assert bm_ok["lag_trading_days"] == 0
+    assert bm_ok["timely"] is True
+
+    # Missing SSE calendar coverage beyond 2026-12-24 must downgrade honestly instead of claiming lag=0.
+    bm_missing_cal = svc.check_benchmark_timeliness(date(2026, 12, 28))
+    assert bm_missing_cal["lag_trading_days"] == 2
+    with db.connect() as conn:
+        conn.execute("DELETE FROM trading_calendar WHERE exchange = 'SSE' AND trade_date > '2026-12-22'")
+    bm_no_cal = svc.check_benchmark_timeliness(date(2026, 12, 24))
+    assert bm_no_cal["lag_trading_days"] is None
+    assert bm_no_cal["timely"] is False
+
 
 
 

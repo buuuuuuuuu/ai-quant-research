@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -507,13 +508,109 @@ class HeatStore:
             warnings=warnings,
         )
 
-    @staticmethod
-    def _merge_snapshots(base: dict, supplement: dict) -> dict:
-        """Merge missing pools and stock fields from `supplement` into `base` without downgrading."""
+    _ISO_DATETIME_RE = re.compile(
+        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$"
+    )
+
+    @classmethod
+    def _parse_valid_iso(cls, value: object) -> tuple[datetime, str] | None:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text or not cls._ISO_DATETIME_RE.fullmatch(text):
+            return None
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SHANGHAI)
+        return dt, text
+
+    @classmethod
+    def _later_iso(cls, base_val: object, supp_val: object) -> str | None:
+        b_parsed = cls._parse_valid_iso(base_val)
+        s_parsed = cls._parse_valid_iso(supp_val)
+        if b_parsed is None:
+            return s_parsed[1] if s_parsed is not None else None
+        if s_parsed is None:
+            return b_parsed[1]
+        return s_parsed[1] if s_parsed[0] >= b_parsed[0] else b_parsed[1]
+
+    @classmethod
+    def _resolve_supplement_timestamps(
+        cls,
+        supplement: dict,
+        *,
+        fallback_time: str | None = None,
+    ) -> tuple[str | None, str | None, list[str]]:
+        """Validate supplement fetched_at/available_at (requiring explicit time component).
+
+        On missing, date-only, or invalid timestamps with `fallback_time` provided,
+        conservatively returns `fallback_time` and records warnings.
+        """
+        warnings_extra: list[str] = []
+        raw_fetched = supplement.get("fetched_at")
+        raw_avail = supplement.get("available_at")
+        parsed_fetched = cls._parse_valid_iso(raw_fetched)
+        parsed_avail = cls._parse_valid_iso(raw_avail)
+
+        for field, raw_val, parsed_val in (
+            ("fetched_at", raw_fetched, parsed_fetched),
+            ("available_at", raw_avail, parsed_avail),
+        ):
+            is_missing = raw_val is None or (isinstance(raw_val, str) and not raw_val.strip())
+            if is_missing:
+                if fallback_time is not None:
+                    warnings_extra.append(f"补采数据的 {field} 缺失，已保守使用本次修复时间")
+            elif parsed_val is None:
+                warnings_extra.append(
+                    f"补采数据的 {field} 非法（须含明确时间部分），已保守使用本次修复时间"
+                )
+
+        supp_fetched = parsed_fetched[1] if parsed_fetched is not None else fallback_time
+        if parsed_avail is not None:
+            supp_avail = parsed_avail[1]
+        elif fallback_time is not None:
+            supp_avail = cls._later_iso(supp_fetched, fallback_time)
+        else:
+            supp_avail = supp_fetched
+        if supp_fetched is not None:
+            supp_avail = cls._later_iso(supp_avail, supp_fetched)
+        return supp_fetched, supp_avail, warnings_extra
+
+    @classmethod
+    def _merge_snapshots(
+        cls,
+        base: dict,
+        supplement: dict,
+        *,
+        fallback_time: str | None = None,
+    ) -> dict:
+        """Merge missing pools and stock fields from `supplement` into `base` without downgrading.
+
+        Preserves original `market_time`, while advancing `fetched_at`/`available_at` to the
+        real acquisition/availability time. When `fallback_time` is provided (e.g. during
+        `repair_archive(snapshot_override=...)`), missing, date-only, or invalid supplement
+        timestamps conservatively use `fallback_time` with warnings instead of inheriting old times.
+        """
         merged = dict(base)
-        for key in ("benchmark", "market_time", "fetched_at", "available_at"):
+        for key in ("benchmark", "market_time"):
             if merged.get(key) is None and supplement.get(key) is not None:
                 merged[key] = supplement[key]
+        supp_fetched, supp_avail, warnings_extra = cls._resolve_supplement_timestamps(
+            supplement, fallback_time=fallback_time
+        )
+
+        if supp_fetched is not None:
+            merged["fetched_at"] = cls._later_iso(merged.get("fetched_at"), supp_fetched)
+        if supp_avail is not None:
+            merged["available_at"] = cls._later_iso(merged.get("available_at"), supp_avail)
+        # Guarantee available_at is never earlier than fetched_at when both exist.
+        if merged.get("fetched_at") is not None:
+            merged["available_at"] = cls._later_iso(
+                merged.get("available_at"), merged.get("fetched_at")
+            )
         if supplement.get("source") and not merged.get("source"):
             merged["source"] = supplement["source"]
         if supplement.get("stocks"):
@@ -548,7 +645,9 @@ class HeatStore:
                 merged[pool_key] = pool_merged
         merged["warnings"] = list(
             dict.fromkeys(
-                list(merged.get("warnings") or []) + list(supplement.get("warnings") or [])
+                list(merged.get("warnings") or [])
+                + list(supplement.get("warnings") or [])
+                + warnings_extra
             )
         )
         return merged
@@ -568,12 +667,22 @@ class HeatStore:
 
         base_archive = self.archive.snapshot_from_archive(day, "close")
         local_snap = self._snapshot_from_local(day) if self.path(day).exists() else None
+        repair_now = datetime.now(SHANGHAI).isoformat(timespec="seconds")
         if snapshot_override is not None:
-            snapshot = (
-                self._merge_snapshots(base_archive, snapshot_override)
-                if base_archive is not None
-                else dict(snapshot_override)
-            )
+            if base_archive is not None:
+                snapshot = self._merge_snapshots(
+                    base_archive, snapshot_override, fallback_time=repair_now
+                )
+            else:
+                snapshot = dict(snapshot_override)
+                supp_fetched, supp_avail, warnings_extra = self._resolve_supplement_timestamps(
+                    snapshot, fallback_time=repair_now
+                )
+                snapshot["fetched_at"] = supp_fetched
+                snapshot["available_at"] = supp_avail
+                snapshot["warnings"] = list(
+                    dict.fromkeys(list(snapshot.get("warnings") or []) + warnings_extra)
+                )
         elif base_archive is not None:
             snapshot = (
                 self._merge_snapshots(base_archive, local_snap) if local_snap else base_archive

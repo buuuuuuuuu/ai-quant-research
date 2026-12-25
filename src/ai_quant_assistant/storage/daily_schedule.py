@@ -18,7 +18,11 @@ from ai_quant_assistant.providers.market_heat import FeedError
 from ai_quant_assistant.storage.database import LocalDatabase
 from ai_quant_assistant.storage.market_heat import HeatStore
 from ai_quant_assistant.storage.monitoring import OperationAuditRepository
-from ai_quant_assistant.storage.operations import IncrementalSyncService
+from ai_quant_assistant.storage.operations import (
+    INCREMENTAL_SYNC_DATASET,
+    IncrementalSyncService,
+    is_succeeded_full_incremental_sync,
+)
 from ai_quant_assistant.storage.security_master_refresh import SecurityMasterRefreshService
 from ai_quant_assistant.storage.task_repository import OperationTaskRepository
 
@@ -666,66 +670,69 @@ class DailySyncScheduleService:
             return False
         as_of_str = as_of.isoformat()
         with self.database.connect(read_only=True) as connection:
-            rows = connection.execute(
-                """
-                SELECT result_json FROM operation_task
-                WHERE task_type = 'sync'
-                  AND status IN ('succeeded', 'failed')
-                  AND result_json IS NOT NULL
-                  AND json_extract_string(result_json, '$.dataset') = ?
-                  AND json_extract_string(result_json, '$.as_of') = ?
-                ORDER BY completed_at DESC
-                LIMIT 20
-                """,
-                [self.dataset, as_of_str],
-            ).fetchall()
-            standalone_sync = False
-            if target_code == "incremental_sync":
-                s_row = connection.execute(
+            if target_code == INCREMENTAL_SYNC_DATASET:
+                rows = connection.execute(
                     """
-                    SELECT 1 FROM operation_task
+                    SELECT status, result_json, spec_json FROM operation_task
                     WHERE task_type = 'sync'
-                      AND status = 'succeeded'
+                      AND status IN ('succeeded', 'failed')
                       AND result_json IS NOT NULL
-                      AND COALESCE(json_extract_string(result_json, '$.dataset'), '') != ?
-                      AND COALESCE(json_extract_string(result_json, '$.status'), 'succeeded') = 'succeeded'
-                      AND COALESCE(json_extract_string(result_json, '$.scope'), 'full') = 'full'
+                      AND json_extract_string(result_json, '$.as_of') = ?
                       AND (
-                          spec_json IS NULL
-                          OR json_array_length(COALESCE(json_extract(spec_json, '$.symbols'), json('[]'))) = 0
+                          json_extract_string(result_json, '$.dataset') IN (?, ?)
+                          OR json_extract_string(result_json, '$.dataset') IS NULL
                       )
-                      AND (
-                          json_extract_string(result_json, '$.as_of') = ?
-                          OR (
-                              json_extract_string(result_json, '$.as_of') IS NULL
-                              AND CAST(completed_at AT TIME ZONE 'Asia/Shanghai' AS DATE) = CAST(? AS DATE)
-                          )
-                      )
-                    LIMIT 1
+                      AND COALESCE(json_extract_string(result_json, '$.scope'), '') != 'partial'
+                    ORDER BY completed_at DESC
                     """,
-                    [self.dataset, as_of_str, as_of_str],
-                ).fetchone()
-                standalone_sync = s_row is not None
-        if standalone_sync:
-            return True
-        for (raw,) in rows:
+                    [as_of_str, INCREMENTAL_SYNC_DATASET, self.dataset],
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT status, result_json, spec_json FROM operation_task
+                    WHERE task_type = 'sync'
+                      AND status IN ('succeeded', 'failed')
+                      AND result_json IS NOT NULL
+                      AND json_extract_string(result_json, '$.as_of') = ?
+                      AND json_extract_string(result_json, '$.dataset') = ?
+                    ORDER BY completed_at DESC
+                    """,
+                    [as_of_str, self.dataset],
+                ).fetchall()
+        for row_status, raw_result, raw_spec in rows:
+            if target_code == INCREMENTAL_SYNC_DATASET:
+                if is_succeeded_full_incremental_sync(
+                    raw_result, raw_spec, as_of_str, task_status=str(row_status)
+                ):
+                    return True
+                continue
             try:
-                payload = json.loads(raw) if isinstance(raw, str) else raw
+                payload = json.loads(raw_result) if isinstance(raw_result, str) else raw_result
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or payload.get("dataset") != self.dataset:
                 continue
-            if target_code in (payload.get("succeeded_targets") or []):
+            if (
+                target_code in (payload.get("succeeded_targets") or [])
+                and target_code not in (payload.get("partial_targets") or [])
+                and target_code not in (payload.get("failed_targets") or [])
+                and target_code not in (payload.get("deduplicated_targets") or [])
+            ):
                 return True
         return False
 
     def check_benchmark_timeliness(
-        self, as_of: date, *, benchmark_symbol: str = "INDEX.csi000300"
+        self, as_of: date, *, benchmark_symbol: str | None = None
     ) -> dict[str, Any]:
-        """Check whether CSI 300 benchmark daily bars are up to date for `as_of`."""
+        """Check whether CSI 300 published benchmark daily bars are up to date for `as_of`."""
+        resolved_symbol = benchmark_symbol or (
+            getattr(getattr(self.sync_service, "settings", None), "sync_benchmark_symbol", None)
+            or "csi000300"
+        )
         if not self.database.path.is_file():
             return {
-                "symbol": benchmark_symbol,
+                "symbol": resolved_symbol,
                 "as_of": as_of.isoformat(),
                 "latest_trade_date": None,
                 "lag_trading_days": None,
@@ -737,51 +744,142 @@ class DailySyncScheduleService:
                 row = connection.execute(
                     """
                     SELECT MAX(b.trade_date)
-                    FROM benchmark_daily_bar b
+                    FROM published_benchmark_daily_bar b
                     JOIN benchmark_master m ON m.benchmark_id = b.benchmark_id
                     WHERE m.symbol = ? AND b.trade_date <= ?
                     """,
-                    [benchmark_symbol, as_of],
+                    [resolved_symbol, as_of],
                 ).fetchone()
                 latest = row[0] if row else None
                 if latest is None:
                     return {
-                        "symbol": benchmark_symbol,
+                        "symbol": resolved_symbol,
                         "as_of": as_of.isoformat(),
                         "latest_trade_date": None,
                         "lag_trading_days": None,
                         "timely": False,
-                        "note": f"未找到 {benchmark_symbol} 行情记录。",
+                        "note": f"未找到 {resolved_symbol} 已发布行情记录。",
                     }
-                cal_row = connection.execute(
-                    """
-                    SELECT COUNT(*) FROM trading_calendar
-                    WHERE is_open AND trade_date > ? AND trade_date <= ?
-                    """,
-                    [latest, as_of],
-                ).fetchone()
-                lag_days = int(cal_row[0]) if cal_row else None
+                if latest >= as_of:
+                    lag_days: int | None = 0
+                    coverage_note = f"沪深300基准已同步至 {latest.isoformat()}。"
+                else:
+                    cal_rows = connection.execute(
+                        """
+                        SELECT trade_date, previous_open_date, next_open_date, session_no
+                        FROM trading_calendar
+                        WHERE exchange = 'SSE' AND is_open = TRUE
+                          AND trade_date >= ? AND trade_date <= ?
+                        ORDER BY trade_date
+                        """,
+                        [latest, as_of],
+                    ).fetchall()
+                    if not cal_rows or cal_rows[0][0] != latest:
+                        lag_days = None
+                        coverage_note = (
+                            f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                            f"但上交所交易日历缺少 {latest.isoformat()} 开市锚点记录，无法判断连续性与滞后天数。"
+                        )
+                    else:
+                        contiguous = True
+                        for idx in range(1, len(cal_rows)):
+                            prev_tdate, _, prev_next, prev_sess = cal_rows[idx - 1]
+                            tdate, prev_open, _, sess_no = cal_rows[idx]
+                            prev_ok = prev_open is not None and prev_open == prev_tdate
+                            next_ok = prev_next is not None and prev_next == tdate
+                            sess_ok = (
+                                sess_no is not None
+                                and prev_sess is not None
+                                and sess_no == prev_sess + 1
+                            )
+                            if not (prev_ok or next_ok or sess_ok):
+                                contiguous = False
+                                break
+                            if prev_open is not None and prev_open != prev_tdate:
+                                contiguous = False
+                                break
+                            if prev_next is not None and prev_next != tdate:
+                                contiguous = False
+                                break
+                            if (
+                                sess_no is not None
+                                and prev_sess is not None
+                                and sess_no != prev_sess + 1
+                            ):
+                                contiguous = False
+                                break
+                        if not contiguous:
+                            lag_days = None
+                            coverage_note = (
+                                f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                f"但上交所交易日历在 [{latest.isoformat()}, {as_of.isoformat()}] 区间存在"
+                                "链条断裂或中间缺失，无法判断滞后天数。"
+                            )
+                        else:
+                            last_tdate, _, last_next, _ = cal_rows[-1]
+                            open_lag = len(cal_rows) - 1
+                            if last_tdate == as_of:
+                                lag_days = open_lag
+                                coverage_note = (
+                                    f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                )
+                            elif last_next is not None and last_next > as_of:
+                                lag_days = open_lag
+                                coverage_note = (
+                                    f"沪深300基准已同步至 {latest.isoformat()}"
+                                    f"（截至 {as_of.isoformat()} 区间内均为休市日，下一开市日 {last_next.isoformat()}）。"
+                                    if open_lag == 0
+                                    else f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                )
+                            elif last_next is not None and last_next <= as_of:
+                                lag_days = None
+                                coverage_note = (
+                                    f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                    f"但上交所交易日历缺少 {last_next.isoformat()} 记录（中间缺失），无法判断滞后天数。"
+                                )
+                            else:
+                                closed_count = int(
+                                    connection.execute(
+                                        """
+                                        SELECT COUNT(DISTINCT trade_date) FROM trading_calendar
+                                        WHERE exchange = 'SSE' AND is_open = FALSE
+                                          AND trade_date > ? AND trade_date <= ?
+                                        """,
+                                        [last_tdate, as_of],
+                                    ).fetchone()[0]
+                                )
+                                if closed_count == (as_of - last_tdate).days:
+                                    lag_days = open_lag
+                                    coverage_note = (
+                                        f"沪深300基准已同步至 {latest.isoformat()}"
+                                        f"（截至 {as_of.isoformat()} 区间内均为休市日）。"
+                                        if open_lag == 0
+                                        else f"沪深300基准滞后至 {latest.isoformat()}（落后 {open_lag} 个上交所交易日）。"
+                                    )
+                                else:
+                                    lag_days = None
+                                    coverage_note = (
+                                        f"沪深300基准最新已发布至 {latest.isoformat()}，"
+                                        f"但上交所交易日历末端仅覆盖至 {last_tdate.isoformat()}（覆盖不足），"
+                                        f"无法判断 {as_of.isoformat()} 是否为休市日或缺失交易日。"
+                                    )
         except Exception as exc:  # noqa: BLE001
             return {
-                "symbol": benchmark_symbol,
+                "symbol": resolved_symbol,
                 "as_of": as_of.isoformat(),
                 "latest_trade_date": None,
                 "lag_trading_days": None,
                 "timely": False,
                 "note": f"核查沪深300基准失败：{exc}",
             }
-        timely = latest >= as_of or (lag_days == 0)
+        timely = lag_days == 0
         return {
-            "symbol": benchmark_symbol,
+            "symbol": resolved_symbol,
             "as_of": as_of.isoformat(),
             "latest_trade_date": latest.isoformat() if hasattr(latest, "isoformat") else str(latest),
             "lag_trading_days": lag_days,
             "timely": timely,
-            "note": (
-                f"沪深300基准已同步至 {latest.isoformat()}。"
-                if timely
-                else f"沪深300基准滞后至 {latest.isoformat()}（落后 {lag_days} 个交易日）。"
-            ),
+            "note": coverage_note,
         }
 
     def request_manual_run(
@@ -962,6 +1060,8 @@ class DailySyncScheduleService:
                     ),
                 )
                 stage_out["duration_ms"] = int((time.monotonic() - stage_t0) * 1000)
+                if stage_out.get("deduplicated") and code not in deduplicated_targets:
+                    deduplicated_targets.append(code)
                 stage_results[code] = stage_out
 
             # Strictly disjoint partitions: succeeded / partial / failed never overlap.
@@ -1094,16 +1194,22 @@ class DailySyncScheduleService:
                         "error": text[:500],
                     }
                 status = str(outcome.get("status") or "succeeded")
+                deduplicated = bool(outcome.get("deduplicated"))
                 failed_datasets = outcome.get("failed_datasets") or []
                 return {
                     "code": code,
                     "label": label,
                     "status": "succeeded" if status == "succeeded" else "partial" if status == "partial" else "failed",
                     "task_id": outcome.get("task_id"),
+                    "deduplicated": deduplicated,
                     "message": (
-                        "核心增量同步完成"
-                        if status == "succeeded"
-                        else f"部分数据集同步失败：{', '.join(failed_datasets)}"
+                        str(outcome.get("message") or "今日已完成增量同步，跳过重复执行")
+                        if deduplicated
+                        else (
+                            "核心增量同步完成"
+                            if status == "succeeded"
+                            else f"部分数据集同步失败：{', '.join(failed_datasets)}"
+                        )
                     ),
                     "error": (
                         None

@@ -191,7 +191,7 @@ class HeatFeed:
             "filter": '(ISNEW="1")(SECURITY_TYPE_CODE="058001001")',
             "quoteColumns": ",".join(
                 f"{field}~01~SECURITY_CODE~{field}"
-                for field in ("f3", "f6", "f124", "f100", "f14", "f21")
+                for field in ("f2", "f3", "f6", "f8", "f124", "f100", "f14", "f21")
             ),
         }
         rows = {}
@@ -428,9 +428,13 @@ class HeatFeed:
                 price = _number(r.get("f2"))
             except FEED_ERRORS:
                 price = None
+            if price is not None and price <= 0:
+                price = None
             try:
                 turn = _number(r.get("f8"))
             except FEED_ERRORS:
+                turn = None
+            if turn is not None and turn < 0:
                 turn = None
             name = str(r["f14"])
             sector = r.get("f100")
